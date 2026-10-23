@@ -114,6 +114,11 @@ covered. The `partial_results` fixture fault returns the first floor-half of
 the configured documents (zero documents when the fixture has only one), and
 is recorded as a distinct injected observation from `empty_results`.
 
+## Later M3 Python worker target
+The following cross-language dispatch model is a later M3 target, not part of
+M3.3. M3.3 currently runs registered Rust handlers in the coordinator process;
+the persisted M3.3 lifecycle and lease behavior are specified above.
+
 ## M3 workflow lifecycle
 States: `CREATED`, `QUEUED`, `RUNNING`, `WAITING`, `RETRYING`, `COMPLETED`, `FAILED`, `CANCELLED`.
 - A Rust stable-toolchain service uses Tokio for bounded orchestration, Axum for HTTP APIs, SQLx for PostgreSQL transactions/migrations, and Serde/serde_json for versioned contracts.
@@ -124,6 +129,78 @@ States: `CREATED`, `QUEUED`, `RUNNING`, `WAITING`, `RETRYING`, `COMPLETED`, `FAI
 - Expired lease may cause re-dispatch; duplicate delivery is expected and must be handled.
 - Terminal states reject further transitions; cancellation of already committed external effects is not guaranteed.
 - Bound asynchronous concurrency, shut down gracefully, and define cancellation-safe behavior around transactions and worker dispatch.
+
+M3.1 provides the Rust workspace and stateless Axum service. M3.2 adds an
+explicit PostgreSQL persistence mode using SQLx and embedded versioned
+migrations. Stateless mode remains the default. Persistent startup fails if
+database connection or requested migration behavior fails; it never silently
+falls back to memory. Readiness checks PostgreSQL only in persistent mode,
+while liveness stays independent.
+
+### M3.2 persisted lifecycle
+
+Workflow and step statuses use the lifecycle `PENDING → RUNNING →
+COMPLETED|FAILED|CANCELLED`, with `PENDING → CANCELLED` also allowed. The
+transition matrix is enforced centrally in `agentrix-core`; terminal states
+cannot transition. Same-state requests are no-ops only when their expected
+version matches the current version. A stale expected version conflicts.
+
+Creating a workflow atomically writes the workflow, initial steps, and
+`workflow.created`/`step.created` events. The workflow creation event receives
+sequence 1; step creation events follow the input step order. Every state
+transition locks the workflow row, validates current status and expected
+version, updates state/version, then appends an event in the same transaction.
+Step transitions lock the parent workflow before the step row, serializing all
+per-workflow event sequence allocation. A step may transition only while its
+parent workflow is RUNNING; workflow changes do not cascade to child steps.
+Any failure rolls the transaction back.
+Event sequences are authoritative ordering; PostgreSQL timestamps are
+`TIMESTAMPTZ` values using the database clock.
+
+PostgreSQL is the source of truth. Restart does not reset or fail nonterminal
+runs and does not execute/reschedule any work. M3.2 only creates and queries
+workflow metadata, steps, and events; it does not schedule, execute, lease,
+retry, or communicate with Python workers. Python continues to own agents and
+local test/simulation behavior.
+
+### M3.3 sequential execution and recovery
+
+M3.3 adds an explicitly enabled in-process Rust worker pool over PostgreSQL.
+Each executable step has a persisted ordinal and a code-registered handler ID.
+Only the first non-completed step in a workflow is eligible; no later step
+receives implicit workflow state or earlier outputs. A handler receives only
+its own persisted JSON input and returns bounded JSON output. Empty workflows
+are rejected by executable submission; metadata-only mode continues to allow
+empty workflows and does not schedule them.
+
+A claim transaction locks one eligible workflow with `SKIP LOCKED`, then the
+step row, creates a durable attempt, assigns a worker and database-time lease,
+increments the step's fencing token, and writes events. The workflow and step
+become `RUNNING` on the first claim. At most one live lease can exist per
+workflow. Workers poll PostgreSQL; no in-memory queue is authoritative.
+
+Heartbeats extend a lease only when step, worker, attempt, fencing token, and
+unexpired database-time lease still match. A result transaction checks those
+same values and lease validity under the workflow/step locks before persisting
+the output and completion event. The final completed step completes the
+workflow in that transaction. A stale or expired worker cannot commit.
+
+An expired `RUNNING` step remains `RUNNING`: recovery marks its prior attempt
+`ABANDONED`, appends a reclaim event, and starts a new attempt with a larger
+fencing token and lease. This is at-least-once handler execution. A process or
+database failure after an external side effect but before result commit can
+cause that side effect to repeat; fencing protects Agentrix state, not external
+systems. No exactly-once external-effect guarantee is made.
+
+Handler errors, panics, invalid/oversized outputs, and cooperative handler
+timeouts fail the step and workflow under the initial policy; unstarted later
+steps are cancelled. Only lease expiry is automatically reclaimed. Workflow
+cancellation prevents new claims, cancels pending steps, invalidates a running
+step's lease/token, and makes its eventual result commit fail. Cancellation
+cannot undo external effects already made. On shutdown workers stop claiming
+and drain active handlers only until the configured deadline; work not committed
+by then remains leased until expiry. Coordinator restart resumes pending or
+expired work without resetting completed steps.
 
 ## Crash matrix
 | Failure point | Observed risk | Required handling |

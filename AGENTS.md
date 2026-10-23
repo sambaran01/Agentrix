@@ -42,8 +42,8 @@ Build **Agentrix**, a local-first AI-agent reliability platform. Read `README.md
 7. Report changed files, evidence, risks, and next task.
 
 ## Rust implementation gates (M3+ only)
-- Use `cargo fmt`, `cargo clippy`, and `cargo test` for Rust changes; add Rust CI gates only when M3 implementation begins.
-- Add integration tests for crash boundaries, retries, stale leases, fencing, and recovery. Do not add Rust tooling requirements to current M1/M2 Python CI.
+- Use `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --workspace` for Rust changes. M3.1 adds an independent Rust CI job; keep the Python job and its dependency installation Rust-free.
+- Add integration tests for crash boundaries, retries, stale leases, fencing, and recovery as those capabilities are implemented.
 
 ## Current Python commands (M1/M2)
 - `uv sync --all-packages`

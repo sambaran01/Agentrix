@@ -1,29 +1,38 @@
-# PostgreSQL design — planned M3, not needed in M1
+# PostgreSQL durable workflow state (M3.2–M3.3)
 
 ## Source-of-truth model
-M3 durable workflow persistence will be implemented in Rust using SQLx and versioned SQLx migrations. PostgreSQL remains authoritative; Python workers report outcomes to the Rust coordinator and do not write scheduling truth directly. Redis Streams, when added in M6, is not a persistence layer.
+PostgreSQL is the authoritative store for Rust coordinator workflow state.
+SQLx applies embedded versioned migrations. M3.2 persists workflow metadata,
+steps, and append-only events; M3.3 adds sequential execution metadata and
+attempt history. M3.3 runs registered Rust handlers in-process. A future Python
+worker protocol must report outcomes to the Rust coordinator and must not write
+scheduling truth directly. Redis Streams, when added in M6, is not a persistence
+layer.
 
-Suggested relational entities:
-- `workflows(id, definition_version, status, created_at, updated_at, version)`
-- `steps(id, workflow_id, logical_key, status, attempt_count, ...)`
-- `attempts(id, step_id, lease_token, worker_id, deadline, status, ...)`
-- `events(id, workflow_id, sequence, type, payload_redacted, created_at)`
-- `action_records(id, workflow_id, step_id, idempotency_key, provider_ref, status, ...)`
-- `checkpoints(id, workflow_id, step_id, schema_version, payload, ...)`
-- `approvals(id, workflow_id, action_id, status, expires_at, actor, ...)` (M4)
+Current tables are `workflow_runs`, `workflow_steps`, `workflow_events`, and
+`workflow_step_attempts`. Workflow rows persist name, status, JSON input/output,
+safe error code, timestamps, and version. Step rows persist parent run, declared
+ordinal, name, registered handler ID, status, JSON input/output, safe error
+code, timestamps/version, lease owner/expiration, heartbeat, fencing token, and
+current attempt ID. Attempt rows preserve worker, attempt number, fencing token,
+status, lease/heartbeat timestamps, completion time, and safe error code. Event
+rows use a per-workflow unique sequence, optional step ID, transition/event type,
+status values, timestamp, and JSON metadata. SQL migration names and checks are
+in `crates/agentrix-coordinator/migrations/`.
 
-Names and columns are **design candidates**, not committed migrations. Do not add Rust dependencies or migrations until M3 implementation begins.
+Action records, checkpoints, approvals, tenant isolation, and an outbox are not
+implemented by M3.3 and remain future design work.
 
 ## Constraints and transactions
-- Unique `(workflow_id, sequence)` for event ordering.
-- Unique idempotency key scoped to provider/action where supported.
-- Optimistic `version` or row locks for legal workflow transitions.
-- Lease claims atomic in PostgreSQL; fencing token checked on completion.
-- Persist state transition and event in the same transaction.
-- Outbox table for external delivery notifications if required; Redis cannot replace durable commit.
+- Unique `(workflow_run_id, sequence)` enforces per-run event ordering.
+- Unique step ordinal, name, attempt number, and fencing token constraints prevent ambiguous order/attempt identities.
+- Workflow row locks serialize per-workflow state changes and event allocation; claims use `FOR UPDATE SKIP LOCKED` and database time.
+- Lease ownership, current attempt, unexpired lease, and fencing token are checked inside heartbeat/result transactions.
+- State/result/attempt changes and matching event writes commit or roll back together.
+- Redis cannot replace PostgreSQL as durable state or authorize a claim.
 
 ## Crash-after-commit ambiguity
-A database action record does not magically atomically commit a third-party payment. Persist intent before dispatch, pass provider idempotency key, and reconcile provider outcome after uncertainty. If provider lacks idempotency/query capability, surface `UNKNOWN` and require human/manual resolution rather than unsafe automatic retry.
+A database lease or result record does not atomically commit a third-party side effect. M3.3 may execute a handler again after lease expiry, including after an external effect succeeded but before result persistence. Fencing protects PostgreSQL state only; external operations need their own idempotency or reconciliation contract. M3.3 does not provide external-effect reconciliation or exactly-once guarantees.
 
 ## Operations
 Versioned migrations, indexes on active workflow status and lease expiry, backup/restore tests, retention/redaction policy, bounded payloads, and performance plans. Define RLS/tenant isolation before multi-user deployment.

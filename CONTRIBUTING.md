@@ -5,7 +5,7 @@ Agentrix uses Python for M1–M2 agent testing and a Rust control plane from M3 
 ## Development environments
 **M1–M2 Python:** Python 3.12+, uv, and Git. Use the Python setup and checks in `README.md`. No Rust, PostgreSQL, or Redis setup is required for these milestones.
 
-**M3+ Rust:** install the stable Rust toolchain and Cargo when implementing Rust services. Run `cargo fmt`, `cargo clippy`, and `cargo test` for Rust changes. These checks become required CI gates with M3 implementation; do not add them to current Python-only M1/M2 CI. Do not pin Rust dependency versions or create a Cargo workspace before Rust implementation starts.
+**M3+ Rust:** install the stable Rust toolchain and Cargo when working on Rust services. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --workspace`. The Rust CI job is independent from Python CI; the M1–M2 Python job does not require Cargo. Keep dependency versions compatible with stable and preserve the committed `Cargo.lock`.
 
 ## Workflow
 1. Open an issue or describe the change and milestone.

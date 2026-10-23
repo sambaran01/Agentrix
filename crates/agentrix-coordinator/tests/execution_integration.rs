@@ -1,0 +1,1165 @@
+mod support;
+
+use std::{
+    net::{SocketAddr, TcpListener},
+    process::{Child, Command, Stdio},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use agentrix_coordinator::execution::{
+    ExecutionConfig, HandlerError, WorkerPool, WorkerReadiness, reference_handlers,
+};
+use agentrix_coordinator::persistence::{
+    PersistenceError, StepCreate, WorkflowCreate, WorkflowRepository,
+};
+use agentrix_coordinator::{app::build_router_with_execution, config::AppConfig};
+use agentrix_core::{
+    RunId, StepId, WorkerId,
+    workflow::{AttemptStatus, StepStatus, WorkflowStatus},
+};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Notify,
+    time::{sleep, timeout},
+};
+use tower::ServiceExt;
+
+async fn create_workflow(repository: &WorkflowRepository, count: usize) -> (RunId, Vec<StepId>) {
+    let run_id = RunId::new();
+    let steps: Vec<_> = (0..count)
+        .map(|ordinal| StepCreate {
+            id: StepId::new(),
+            name: format!("step-{ordinal}"),
+            handler_id: Some("json.identity".to_owned()),
+            input: Some(json!({"ordinal": ordinal})),
+        })
+        .collect();
+    let step_ids = steps.iter().map(|step| step.id).collect();
+    repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: format!("execution-{run_id}"),
+            input: json!({}),
+            steps,
+        })
+        .await
+        .unwrap();
+    (run_id, step_ids)
+}
+
+#[tokio::test]
+async fn sequential_claims_persist_results_and_complete_workflow_in_order() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 3).await;
+    let first_worker = WorkerId::new();
+    let second_worker = WorkerId::new();
+    let lease_duration = Duration::from_secs(30);
+
+    let first = database
+        .repository
+        .claim_next_step(first_worker, lease_duration)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.step_id, step_ids[0]);
+    assert_eq!(first.input, Some(json!({"ordinal": 0})));
+    assert!(
+        database
+            .repository
+            .claim_next_step(second_worker, lease_duration)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    database
+        .repository
+        .complete_step(&first, json!({"result": 0}))
+        .await
+        .unwrap();
+    let second = database
+        .repository
+        .claim_next_step(second_worker, lease_duration)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.step_id, step_ids[1]);
+    database
+        .repository
+        .complete_step(&second, json!({"result": 1}))
+        .await
+        .unwrap();
+    let third = database
+        .repository
+        .claim_next_step(first_worker, lease_duration)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.step_id, step_ids[2]);
+    database
+        .repository
+        .complete_step(&third, json!({"result": 2}))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(
+        steps.iter().map(|step| step.status).collect::<Vec<_>>(),
+        [
+            StepStatus::Completed,
+            StepStatus::Completed,
+            StepStatus::Completed,
+        ]
+    );
+    assert_eq!(steps[0].output, Some(json!({"result": 0})));
+    assert_eq!(steps[1].output, Some(json!({"result": 1})));
+    let events = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    assert_eq!(events.last().unwrap().event_type, "workflow.completed");
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(run_id, step_ids[0], 10)
+            .await
+            .unwrap()[0]
+            .status,
+        AttemptStatus::Succeeded
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn execution_readiness_requires_database_and_live_worker_pool() {
+    let database = support::TestDatabase::migrated().await;
+    let config = AppConfig::from_pairs([
+        ("AGENTRIX_PERSISTENCE_MODE", "postgres".to_owned()),
+        ("AGENTRIX_DATABASE_URL", database.connection_url()),
+        ("AGENTRIX_EXECUTION_MODE", "enabled".to_owned()),
+    ])
+    .unwrap();
+    let handlers = reference_handlers().unwrap();
+    let unavailable = build_router_with_execution(
+        config.clone(),
+        Some(database.repository.clone()),
+        handlers.clone(),
+        WorkerReadiness::default(),
+    );
+    let response = unavailable
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let workers = WorkerPool::start(
+        database.repository.clone(),
+        handlers.clone(),
+        ExecutionConfig {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(20),
+            lease_duration: Duration::from_secs(6),
+            heartbeat_interval: Duration::from_secs(1),
+            handler_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_secs(2),
+        },
+    )
+    .unwrap();
+    let readiness = workers.readiness();
+    let available = build_router_with_execution(
+        config,
+        Some(database.repository.clone()),
+        handlers,
+        readiness.clone(),
+    );
+    let response = available
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(workers.shutdown().await);
+    assert!(!readiness.is_ready());
+    let response = available
+        .oneshot(
+            Request::builder()
+                .uri("/health/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn expired_lease_reclaim_fences_stale_worker_and_preserves_attempt_history() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 1).await;
+    let step_id = step_ids[0];
+    let old_claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(step_id.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let new_claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_claim.attempt_number, 2);
+    assert!(new_claim.fencing_token > old_claim.fencing_token);
+    assert!(matches!(
+        database
+            .repository
+            .complete_step(&old_claim, json!({"stale": true}))
+            .await,
+        Err(PersistenceError::LeaseLost)
+    ));
+    database
+        .repository
+        .complete_step(&new_claim, json!({"fresh": true}))
+        .await
+        .unwrap();
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, AttemptStatus::Abandoned);
+    assert_eq!(attempts[1].status, AttemptStatus::Succeeded);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn database_disconnect_leaves_work_durable_for_reconnected_worker() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 1).await;
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database.repository.pool().close().await;
+    assert!(matches!(
+        database
+            .repository
+            .renew_lease(&claim, Duration::from_secs(30))
+            .await,
+        Err(PersistenceError::Database)
+    ));
+
+    let options = PgConnectOptions::from_str(&database.connection_url()).unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let reconnected = WorkflowRepository::new(pool);
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(step_ids[0].as_uuid())
+        .execute(reconnected.pool())
+        .await
+        .unwrap();
+    let recovered = reconnected
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.attempt_number, 2);
+    reconnected
+        .complete_step(&recovered, json!({"reconnected": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        reconnected.get_workflow(run_id).await.unwrap().status,
+        WorkflowStatus::Completed
+    );
+    reconnected.close().await;
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_completion_event_rolls_back_attempt_and_step_result() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 1).await;
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION reject_step_completion_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_type = 'step.completed' THEN RAISE EXCEPTION 'injected event failure'; END IF; RETURN NEW; END $$",
+    )
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_step_completion_event BEFORE INSERT ON workflow_events FOR EACH ROW EXECUTE FUNCTION reject_step_completion_event()",
+    )
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+
+    assert!(
+        database
+            .repository
+            .complete_step(&claim, json!({"must_rollback": true}))
+            .await
+            .is_err()
+    );
+    let step = database.repository.list_steps(run_id, 10, 0).await.unwrap()[0].clone();
+    assert_eq!(step.status, StepStatus::Running);
+    assert_eq!(step.output, None);
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_ids[0], 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, AttemptStatus::Running);
+    assert!(
+        !database
+            .repository
+            .list_events(run_id, 100, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.event_type == "step.completed")
+    );
+
+    sqlx::query("DROP TRIGGER reject_step_completion_event ON workflow_events")
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION reject_step_completion_event()")
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    database
+        .repository
+        .complete_step(&claim, json!({"committed": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        database.repository.list_steps(run_id, 10, 0).await.unwrap()[0].output,
+        Some(json!({"committed": true}))
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_workers_cannot_claim_one_step_twice() {
+    let database = support::TestDatabase::migrated().await;
+    let (_run_id, step_ids) = create_workflow(&database.repository, 1).await;
+    let (left, right) = tokio::join!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30)),
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30)),
+    );
+    let claims = [left.unwrap(), right.unwrap()];
+    assert_eq!(claims.iter().filter(|claim| claim.is_some()).count(), 1);
+    let claim = claims.into_iter().flatten().next().unwrap();
+    assert_eq!(claim.step_id, step_ids[0]);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn heartbeat_is_fenced_and_cancellation_invalidates_active_claim() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .renew_lease(&claim, Duration::from_secs(30))
+        .await
+        .unwrap();
+    database.repository.cancel_workflow(run_id).await.unwrap();
+    assert!(matches!(
+        database
+            .repository
+            .renew_lease(&claim, Duration::from_secs(30))
+            .await,
+        Err(PersistenceError::LeaseLost)
+    ));
+    assert!(matches!(
+        database
+            .repository
+            .complete_step(&claim, json!({"late": true}))
+            .await,
+        Err(PersistenceError::LeaseLost)
+    ));
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Cancelled
+    );
+    assert_eq!(
+        database.repository.list_steps(run_id, 10, 0).await.unwrap()[1].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(step_ids.len(), 2);
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(run_id, step_ids[0], 10)
+            .await
+            .unwrap()[0]
+            .status,
+        AttemptStatus::Cancelled
+    );
+    assert!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn handler_failure_fails_workflow_and_cancels_unstarted_steps() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .fail_step(&claim, AttemptStatus::Failed, "handler_failed")
+        .await
+        .unwrap();
+    let workflow = database.repository.get_workflow(run_id).await.unwrap();
+    assert_eq!(workflow.status, WorkflowStatus::Failed);
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(steps[0].status, StepStatus::Failed);
+    assert_eq!(steps[1].status, StepStatus::Cancelled);
+    let events = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap();
+    assert_eq!(events.last().unwrap().event_type, "workflow.failed");
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(run_id, step_ids[0], 10)
+            .await
+            .unwrap()[0]
+            .error_code
+            .as_deref(),
+        Some("handler_failed")
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn running_step_without_lease_is_reclaimable_after_migration() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 1).await;
+    database
+        .repository
+        .transition_workflow(run_id, 1, WorkflowStatus::Running, None, None)
+        .await
+        .unwrap();
+    database
+        .repository
+        .transition_step(run_id, step_ids[0], 1, StepStatus::Running, None, None)
+        .await
+        .unwrap();
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.attempt_number, 1);
+    assert!(claim.fencing_token > 0);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_pool_executes_steps_and_process_restart_resumes_expired_work() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
+    let first_claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .complete_step(&first_claim, json!({"result": "persisted"}))
+        .await
+        .unwrap();
+
+    let abandoned_claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(abandoned_claim.step_id, step_ids[1]);
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(step_ids[1].as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut coordinator = start_executing_coordinator(address, &database.connection_url());
+    wait_until_ready(address, &mut coordinator).await;
+    let empty = http_request(
+        address,
+        "POST",
+        "/v1/workflows",
+        Some(r#"{"name":"empty","input":{},"steps":[]}"#),
+    )
+    .await
+    .unwrap();
+    assert!(empty.starts_with("HTTP/1.1 400"), "{empty}");
+    let missing_handler = http_request(
+        address,
+        "POST",
+        "/v1/workflows",
+        Some(r#"{"name":"missing-handler","input":{},"steps":[{"name":"step","input":{}}]}"#),
+    )
+    .await
+    .unwrap();
+    assert!(
+        missing_handler.starts_with("HTTP/1.1 400"),
+        "{missing_handler}"
+    );
+    let submitted = http_request(
+        address,
+        "POST",
+        "/v1/workflows",
+        Some(r#"{"name":"http-execution","input":{},"steps":[{"name":"copy","handler_id":"json.identity","input":{"submitted":true}}]}"#),
+    )
+    .await
+    .unwrap();
+    assert!(submitted.starts_with("HTTP/1.1 201"), "{submitted}");
+    let response_body = submitted.split("\r\n\r\n").nth(1).unwrap();
+    let submitted_id: serde_json::Value = serde_json::from_str(response_body).unwrap();
+    let submitted_run_id: RunId = submitted_id["id"].as_str().unwrap().parse().unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let recovered = database
+                .repository
+                .get_workflow(run_id)
+                .await
+                .is_ok_and(|workflow| workflow.status == WorkflowStatus::Completed);
+            let submitted_complete = database
+                .repository
+                .get_workflow(submitted_run_id)
+                .await
+                .is_ok_and(|workflow| workflow.status == WorkflowStatus::Completed);
+            if recovered && submitted_complete {
+                break;
+            }
+            assert!(
+                coordinator.0.try_wait().unwrap().is_none(),
+                "coordinator exited before resuming persisted work"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("coordinator resumes expired work within the deadline");
+
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(steps[0].status, StepStatus::Completed);
+    assert_eq!(steps[0].output, Some(json!({"result": "persisted"})));
+    assert_eq!(steps[1].status, StepStatus::Completed);
+    assert_eq!(steps[1].output, Some(json!({"ordinal": 1})));
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_ids[1], 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, AttemptStatus::Abandoned);
+    assert_eq!(attempts[1].status, AttemptStatus::Succeeded);
+    assert!(attempts[1].fencing_token > attempts[0].fencing_token);
+    let events = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    assert_eq!(events.last().unwrap().event_type, "workflow.completed");
+    let submitted_steps = database
+        .repository
+        .list_steps(submitted_run_id, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(submitted_steps[0].output, Some(json!({"submitted": true})));
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(submitted_run_id, submitted_steps[0].id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    stop_coordinator(&mut coordinator);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_pool_persists_handler_panics_and_enforces_handler_deadlines() {
+    let database = support::TestDatabase::migrated().await;
+    let (panic_run_id, _) = create_workflow(&database.repository, 1).await;
+    let (timeout_run_id, _) = create_workflow(&database.repository, 1).await;
+    let (missing_run_id, _) = create_workflow(&database.repository, 1).await;
+    let (invalid_input_run_id, _) = create_workflow(&database.repository, 1).await;
+    let panic_step = database
+        .repository
+        .list_steps(panic_run_id, 10, 0)
+        .await
+        .unwrap()[0]
+        .id;
+    let timeout_step = database
+        .repository
+        .list_steps(timeout_run_id, 10, 0)
+        .await
+        .unwrap()[0]
+        .id;
+    let missing_step = database
+        .repository
+        .list_steps(missing_run_id, 10, 0)
+        .await
+        .unwrap()[0]
+        .id;
+    let invalid_input_step = database
+        .repository
+        .list_steps(invalid_input_run_id, 10, 0)
+        .await
+        .unwrap()[0]
+        .id;
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.panic' WHERE id = $1")
+        .bind(panic_step.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.wait' WHERE id = $1")
+        .bind(timeout_step.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.missing' WHERE id = $1")
+        .bind(missing_step.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.typed' WHERE id = $1")
+        .bind(invalid_input_step.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let mut handlers = reference_handlers().unwrap();
+    handlers.register("test.panic", panic_handler).unwrap();
+    handlers.register("test.wait", wait_forever).unwrap();
+    handlers
+        .register("test.typed", typed_string_handler)
+        .unwrap();
+    let config = ExecutionConfig {
+        concurrency: 4,
+        poll_interval: Duration::from_millis(20),
+        lease_duration: Duration::from_secs(6),
+        heartbeat_interval: Duration::from_secs(1),
+        handler_timeout: Duration::from_secs(1),
+        shutdown_timeout: Duration::from_secs(2),
+    };
+    let workers = WorkerPool::start(database.repository.clone(), handlers, config).unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let panic_workflow = database
+                .repository
+                .get_workflow(panic_run_id)
+                .await
+                .unwrap();
+            let timeout_workflow = database
+                .repository
+                .get_workflow(timeout_run_id)
+                .await
+                .unwrap();
+            let missing_workflow = database
+                .repository
+                .get_workflow(missing_run_id)
+                .await
+                .unwrap();
+            let invalid_input_workflow = database
+                .repository
+                .get_workflow(invalid_input_run_id)
+                .await
+                .unwrap();
+            if panic_workflow.status == WorkflowStatus::Failed
+                && timeout_workflow.status == WorkflowStatus::Failed
+                && missing_workflow.status == WorkflowStatus::Failed
+                && invalid_input_workflow.status == WorkflowStatus::Failed
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("handler failure outcomes are durably persisted");
+    assert_eq!(
+        database
+            .repository
+            .list_steps(panic_run_id, 10, 0)
+            .await
+            .unwrap()[0]
+            .error_code
+            .as_deref(),
+        Some("handler_panicked")
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_steps(timeout_run_id, 10, 0)
+            .await
+            .unwrap()[0]
+            .error_code
+            .as_deref(),
+        Some("handler_timeout")
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_steps(missing_run_id, 10, 0)
+            .await
+            .unwrap()[0]
+            .error_code
+            .as_deref(),
+        Some("handler_not_found")
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_steps(invalid_input_run_id, 10, 0)
+            .await
+            .unwrap()[0]
+            .error_code
+            .as_deref(),
+        Some("invalid_input")
+    );
+    assert!(workers.shutdown().await);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn bounded_worker_pool_executes_multiple_workflows_without_losing_order() {
+    let database = support::TestDatabase::migrated().await;
+    let mut created = Vec::with_capacity(4);
+    for count in 0..4 {
+        created.push(create_workflow(&database.repository, count + 1).await);
+    }
+    let config = ExecutionConfig {
+        concurrency: 3,
+        poll_interval: Duration::from_millis(20),
+        lease_duration: Duration::from_secs(6),
+        heartbeat_interval: Duration::from_secs(1),
+        handler_timeout: Duration::from_secs(2),
+        shutdown_timeout: Duration::from_secs(2),
+    };
+    let workers = WorkerPool::start(
+        database.repository.clone(),
+        reference_handlers().unwrap(),
+        config,
+    )
+    .unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut all_completed = true;
+            for (run_id, _) in &created {
+                all_completed &= database
+                    .repository
+                    .get_workflow(*run_id)
+                    .await
+                    .is_ok_and(|workflow| workflow.status == WorkflowStatus::Completed);
+            }
+            if all_completed {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bounded workers complete every submitted workflow");
+    for (run_id, step_ids) in &created {
+        let steps = database
+            .repository
+            .list_steps(*run_id, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(steps.len(), step_ids.len());
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.status == StepStatus::Completed)
+        );
+        assert!(
+            steps
+                .windows(2)
+                .all(|pair| pair[0].ordinal < pair[1].ordinal)
+        );
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.output.clone())
+                .collect::<Vec<_>>(),
+            steps
+                .iter()
+                .map(|step| step.input.clone())
+                .collect::<Vec<_>>()
+        );
+        let events = database
+            .repository
+            .list_events(*run_id, 100, None)
+            .await
+            .unwrap();
+        let claim_order: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "step.lease_claimed")
+            .map(|event| event.step_id.unwrap())
+            .collect();
+        let completion_order: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "step.completed")
+            .map(|event| event.step_id.unwrap())
+            .collect();
+        assert_eq!(claim_order, *step_ids);
+        assert_eq!(completion_order, *step_ids);
+    }
+    assert!(workers.shutdown().await);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancellation_aborts_active_handler_and_prevents_following_claims() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.blocked' WHERE id = $1")
+        .bind(steps[0].id.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let handler_dropped = Arc::new(Notify::new());
+    let mut handlers = reference_handlers().unwrap();
+    let handler_started = Arc::clone(&started);
+    let handler_dropped_signal = Arc::clone(&handler_dropped);
+    handlers
+        .register("test.blocked", move |_input: Value| {
+            let handler_started = Arc::clone(&handler_started);
+            let handler_dropped_signal = Arc::clone(&handler_dropped_signal);
+            async move {
+                let _drop_signal = NotifyOnDrop(handler_dropped_signal);
+                handler_started.notify_one();
+                std::future::pending::<Result<Value, HandlerError>>().await
+            }
+        })
+        .unwrap();
+    let config = ExecutionConfig {
+        concurrency: 1,
+        poll_interval: Duration::from_millis(20),
+        lease_duration: Duration::from_secs(6),
+        heartbeat_interval: Duration::from_secs(1),
+        handler_timeout: Duration::from_secs(30),
+        shutdown_timeout: Duration::from_secs(2),
+    };
+    let workers = WorkerPool::start(database.repository.clone(), handlers, config).unwrap();
+    started.notified().await;
+    database.repository.cancel_workflow(run_id).await.unwrap();
+    timeout(Duration::from_secs(3), handler_dropped.notified())
+        .await
+        .expect("worker aborts handler after the cancellation invalidates its lease");
+    assert!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_steps(run_id, 10, 0)
+            .await
+            .unwrap()
+            .iter()
+            .map(|step| step.status)
+            .collect::<Vec<_>>(),
+        [StepStatus::Cancelled, StepStatus::Cancelled]
+    );
+    assert!(workers.shutdown().await);
+    assert_eq!(step_ids.len(), 2);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn shutdown_deadline_aborts_active_handler_and_leaves_step_reclaimable() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.blocked' WHERE id = $1")
+        .bind(steps[0].id.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let handler_dropped = Arc::new(Notify::new());
+    let mut handlers = reference_handlers().unwrap();
+    let handler_started = Arc::clone(&started);
+    let handler_dropped_signal = Arc::clone(&handler_dropped);
+    handlers
+        .register("test.blocked", move |_input: Value| {
+            let handler_started = Arc::clone(&handler_started);
+            let handler_dropped_signal = Arc::clone(&handler_dropped_signal);
+            async move {
+                let _drop_signal = NotifyOnDrop(handler_dropped_signal);
+                handler_started.notify_one();
+                std::future::pending::<Result<Value, HandlerError>>().await
+            }
+        })
+        .unwrap();
+    let config = ExecutionConfig {
+        concurrency: 1,
+        poll_interval: Duration::from_millis(20),
+        lease_duration: Duration::from_secs(6),
+        heartbeat_interval: Duration::from_secs(1),
+        handler_timeout: Duration::from_secs(30),
+        shutdown_timeout: Duration::from_secs(1),
+    };
+    let workers = WorkerPool::start(database.repository.clone(), handlers, config).unwrap();
+    started.notified().await;
+    assert!(!workers.shutdown().await);
+    timeout(Duration::from_secs(2), handler_dropped.notified())
+        .await
+        .expect("shutdown deadline drops the active handler task");
+
+    let steps_after_shutdown = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(steps_after_shutdown[0].status, StepStatus::Running);
+    assert_eq!(steps_after_shutdown[1].status, StepStatus::Pending);
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(run_id, step_ids[0], 10)
+            .await
+            .unwrap()[0]
+            .status,
+        AttemptStatus::Running
+    );
+
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(step_ids[0].as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    let recovered = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.step_id, step_ids[0]);
+    assert_eq!(recovered.attempt_number, 2);
+    database
+        .repository
+        .complete_step(&recovered, json!({"recovered": true}))
+        .await
+        .unwrap();
+    let next = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.step_id, step_ids[1]);
+    database
+        .repository
+        .complete_step(&next, json!({"next": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
+    database.cleanup().await;
+}
+
+fn start_executing_coordinator(address: SocketAddr, database_url: &str) -> CoordinatorProcess {
+    CoordinatorProcess(
+        Command::new(env!("CARGO_BIN_EXE_agentrix-coordinator"))
+            .env("AGENTRIX_HTTP_ADDR", address.to_string())
+            .env("AGENTRIX_PERSISTENCE_MODE", "postgres")
+            .env("AGENTRIX_DATABASE_URL", database_url)
+            .env("AGENTRIX_DATABASE_MIGRATION_MODE", "verify")
+            .env("AGENTRIX_EXECUTION_MODE", "enabled")
+            .env("AGENTRIX_WORKER_CONCURRENCY", "2")
+            .env("AGENTRIX_LOG_FORMAT", "json")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start execution-enabled coordinator against isolated schema"),
+    )
+}
+
+struct CoordinatorProcess(Child);
+
+impl Drop for CoordinatorProcess {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn stop_coordinator(coordinator: &mut CoordinatorProcess) {
+    let _ = coordinator.0.kill();
+    let _ = coordinator.0.wait();
+}
+
+async fn http_request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<String, std::io::Error> {
+    let mut stream = TcpStream::connect(address).await?;
+    let body = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    Ok(response)
+}
+
+async fn wait_until_ready(address: SocketAddr, coordinator: &mut CoordinatorProcess) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = http_request(address, "GET", "/health/ready", None).await
+                && response.starts_with("HTTP/1.1 200")
+            {
+                break;
+            }
+            assert!(
+                coordinator.0.try_wait().unwrap().is_none(),
+                "execution-enabled coordinator exited before becoming ready"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("execution-enabled coordinator becomes ready");
+}
+
+async fn panic_handler(_: Value) -> Result<Value, HandlerError> {
+    panic!("test handler panic")
+}
+
+async fn wait_forever(_: Value) -> Result<Value, HandlerError> {
+    std::future::pending::<Result<Value, HandlerError>>().await
+}
+
+async fn typed_string_handler(input: String) -> Result<String, HandlerError> {
+    Ok(input)
+}
+
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}

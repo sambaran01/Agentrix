@@ -31,7 +31,7 @@ injection, capture/replay, and regression reuse. **M2.6:** cross-milestone
 integration hardening, security review, acceptance testing, release verification,
 and CI readiness. Multi-run baseline management and broader provenance comparison
 remain deferred follow-up work, not implemented M2.6 capabilities.
-**M3:** Rust durable workflow state and orchestration (Tokio/Axum), SQLx/PostgreSQL transactions and recovery, lease-based scheduling with fencing, retry/cancel, and a versioned HTTP/JSON protocol to Python workers.
+**M3:** Rust durable workflow state and orchestration (Tokio/Axum), SQLx/PostgreSQL transactions and recovery, lease-based scheduling with fencing, retry/cancel, and eventually a versioned HTTP/JSON protocol to Python workers. M3.3 currently supports sequential registered Rust handlers only; Python dispatch, advanced retries, and external-effect reconciliation are later M3 work.
 **M4:** Rust-backed policy/approval enforcement and audit.
 **M5:** OpenTelemetry instrumentation, Rust query APIs, and a React/TypeScript dashboard backed by real data.
 **M6:** Rust distributed coordination with Redis Streams as non-authoritative delivery hints, multiworker execution, and measured benchmarks.

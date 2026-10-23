@@ -15,16 +15,19 @@ flowchart TD
     SDK -->|Versioned HTTP/JSON workflow API - M3| API
 
     subgraph Control[Control plane - Rust, M3]
-        API[Axum backend API]
-        Scheduler[Tokio coordinator and scheduler]
+        API[Axum health/version and workflow API - M3.1-M3.3]
+        Scheduler[Tokio scheduler, bounded worker pool and lease manager - M3.3]
+        Handlers[Registered in-process Rust step handlers - M3.3]
         API <--> Scheduler
+        Scheduler --> Handlers
     end
-    Scheduler <--> PG[(PostgreSQL authoritative state - M3)]
+    API <--> PG[(PostgreSQL authoritative state - M3.2)]
+    Scheduler <--> PG
 
     subgraph Execution[Execution plane - Python]
-        Worker[Python agent workers - M3]
+        Worker[Python agent workers - later M3]
     end
-    Scheduler <-->|Versioned HTTP/JSON - M3| Worker
+    Scheduler <-->|Versioned HTTP/JSON - later M3| Worker
     Scheduler <-.->|Wake-up and delivery hints only - M6| Redis[(Redis Streams)]
 
     subgraph Observability[Observability plane - M5]
@@ -70,32 +73,37 @@ not network isolation.
 
 ## M3 control and execution planes
 - **Control plane (Rust):** stable Rust with Tokio for bounded asynchronous orchestration and scheduling; Axum for backend APIs; Tower/tower-http middleware; SQLx for PostgreSQL access and migrations; Serde/serde_json for versioned wire and stored formats. It owns workflow lifecycle/transitions, task dispatch, worker leases and fencing, retry/backoff, checkpoint persistence, crash recovery/resumption, cancellation/timeouts, durable action records and idempotency coordination, permissions/approval enforcement as M4 arrives, event persistence, and operational APIs.
-- **Execution plane (Python):** Python SDK/agent adapters and Python workers execute agent steps, tools, and model integrations. Workers report outcomes with workflow/step/attempt identifiers and fencing tokens; they do not own scheduling truth.
+- **Execution plane (Python):** Python SDK/agent adapters own AI-agent execution, tools, and model integrations. A versioned Python worker protocol is a later M3 phase; M3.3 currently runs only registered in-process Rust step handlers. Workers do not own scheduling truth.
 - **Service boundary:** coordinator and workers communicate over a versioned HTTP/JSON protocol. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
 - **Persistence plane (PostgreSQL):** authoritative workflows, step states, leases, action records, event ordering, checkpoints, and audit. Rust uses transactional SQLx operations; recovery derives from committed database state.
 - **Coordination plane (Redis Streams, M6):** wake-up/delivery hints for distributed workers, never authoritative state. Every delivery must be reconciled against PostgreSQL state and fencing.
 - **Observability plane (M5):** Rust and Python emit OpenTelemetry signals; React/TypeScript dashboard reads actual run/workflow data through Rust query APIs. Telemetry and UI are not workflow truth.
 
+M3.1 establishes the Cargo workspace, typed shared identifiers, and an Axum
+service with configuration, health/version routes, tracing, and bounded
+graceful shutdown. M3.2 adds explicit PostgreSQL persistence mode, transactional
+workflow/step state transitions, append-only events, and create/read APIs. M3.3
+adds an explicitly enabled sequential executor: bounded Tokio workers claim
+registered Rust handlers through PostgreSQL leases and fenced transactions.
+Stateless and metadata-only modes remain available. Execution readiness checks
+PostgreSQL and local worker-pool availability. Python agent/worker integration,
+advanced retries, checkpoints, and distributed coordination are not included.
+The Python SDK and all M1–M2 execution paths remain unchanged.
+
 ```mermaid
 stateDiagram-v2
-    [*] --> CREATED
-    CREATED --> QUEUED
-    QUEUED --> RUNNING
+    [*] --> PENDING
+    PENDING --> RUNNING
+    PENDING --> CANCELLED
     RUNNING --> COMPLETED
-    RUNNING --> WAITING
-    WAITING --> QUEUED
-    RUNNING --> RETRYING
-    RETRYING --> QUEUED
     RUNNING --> FAILED
     RUNNING --> CANCELLED
-    QUEUED --> CANCELLED
-    WAITING --> CANCELLED
     COMPLETED --> [*]
     FAILED --> [*]
     CANCELLED --> [*]
 ```
 
-Transitions are proposed, subject to `docs/EXECUTION_MODEL.md`; terminal states are immutable. The Rust service must bound async concurrency, shut down gracefully, and make cancellation behavior explicit around database transactions and worker dispatch.
+Persisted M3 workflow transitions are defined in `docs/EXECUTION_MODEL.md`; terminal states are immutable. Step attempts separately record RUNNING, SUCCEEDED, FAILED, ABANDONED, CANCELLED, or TIMED_OUT.
 
 ## Failure boundaries
 - Worker crash before effect: retry can be safe with claim fencing.

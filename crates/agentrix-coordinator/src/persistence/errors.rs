@@ -1,0 +1,56 @@
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PersistenceError {
+    #[error("database operation failed")]
+    Database,
+    #[error("database migration failed")]
+    Migration,
+    #[error("workflow run was not found")]
+    NotFound,
+    #[error("step identifier is duplicated")]
+    DuplicateStepId,
+    #[error("step name is duplicated within this workflow")]
+    DuplicateStepName,
+    #[error("workflow or step name is invalid")]
+    InvalidName,
+    #[error("step handler identifier is invalid or unavailable")]
+    InvalidHandler,
+    #[error("current step lease is no longer valid")]
+    LeaseLost,
+    #[error("executable workflows require at least one step")]
+    EmptyExecutableWorkflow,
+    #[error("workflow execution is not available")]
+    ExecutionUnavailable,
+    #[error("lease duration is outside the supported range")]
+    InvalidLeaseDuration,
+    #[error("workflow payload exceeds the configured limit")]
+    PayloadTooLarge,
+    #[error("workflow has too many steps")]
+    TooManySteps,
+    #[error("requested state transition is invalid")]
+    InvalidTransition,
+    #[error("state version conflict")]
+    VersionConflict,
+    #[error("pagination parameters are invalid")]
+    InvalidPagination,
+    #[error("error code must be a safe lowercase identifier")]
+    InvalidErrorCode,
+    #[error("persisted state contains an unsupported status")]
+    CorruptState,
+}
+
+impl From<sqlx::Error> for PersistenceError {
+    fn from(error: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(database_error) = &error
+            && database_error.code().as_deref() == Some("23505")
+        {
+            return match database_error.constraint() {
+                Some("workflow_steps_pkey") => Self::DuplicateStepId,
+                Some("workflow_steps_unique_name") => Self::DuplicateStepName,
+                _ => Self::Database,
+            };
+        }
+        Self::Database
+    }
+}

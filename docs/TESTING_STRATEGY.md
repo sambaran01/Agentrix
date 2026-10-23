@@ -132,8 +132,35 @@ run `pip check`, inspect entry points, and exercise the installed console script
 Audit locked dependencies. Use exact repo configuration. No claims of green
 checks before running; hosted workflow completion is a separate result.
 
-## M3 Rust gates
-When Rust implementation begins, run `cargo fmt`, `cargo clippy`, and `cargo test` for Rust changes. Add Rust CI jobs only with M3; current M1/M2 CI remains Python-only. Integration tests must cover coordinator/worker HTTP/JSON compatibility, PostgreSQL transaction boundaries, crashes, retries, lease expiry, stale-worker fencing, graceful shutdown, and recovery. M6 tests additionally cover duplicate Redis Streams delivery against PostgreSQL truth.
+## M3.1–M3.3 Rust gates
+The independent Rust CI job uses stable Rust and runs:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --locked --workspace`
+- `cargo build --locked --workspace`
+
+The Python CI job remains independent and does not install Cargo. M3.1 tests
+cover canonical typed-ID parsing/serialization, safe configuration defaults and
+invalid values, stable JSON health/version/error contracts, concurrent router
+requests, and bounded graceful shutdown with an active request. M3.2 PostgreSQL
+tests run against a disposable PostgreSQL service and use unique per-test
+schemas; they require AGENTRIX_TEST_DATABASE_URL naming an agentrix_test
+database and fail rather than silently skip when it is absent. They cover
+migration apply/verify, transactional creation and rollback, status transitions,
+terminal immutability, optimistic conflicts, concurrent transitions, event
+ordering, JSON persistence, repository/process restart, API pagination, and
+readiness degradation. M3.3 execution tests additionally verify sequential
+claim/commit, event and attempt history, concurrent claim exclusion, lease
+renewal/expiry, fencing-token monotonicity, stale commit rejection, handler
+failure/panic/timeout, multiple workflows, cancellation, and an execution-enabled
+coordinator process resuming expired work without rerunning a completed step.
+Run that dedicated suite with
+`cargo test --locked -p agentrix-coordinator --test execution_integration -- --test-threads=1`.
+It uses the same isolated `agentrix_test` database and never silently skips.
+M3.4+ tests will cover Python worker protocol compatibility and additional
+failure/reconciliation policies. M6 tests additionally cover duplicate Redis
+Streams delivery against PostgreSQL truth.
 
 ## Test design rules
 Use deterministic reference agents and simulators, fixed seeds, bounded waits, and isolated temporary directories. Do not require paid LLM APIs or network for core CI. Separate measured benchmarks from synthetic expected outputs.

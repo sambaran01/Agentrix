@@ -133,6 +133,46 @@ observed; it does not prove the cited text supports the generated claim.
 
 Scenario timeouts and tool-call limits are optional. A synchronous agent can block the runner past its deadline, and an async agent can suppress cancellation. At run finalization, unfinished calls through the registered simulation-tool boundary are detected, recorded, cancelled, and prevented from committing to the closed simulation session; the run is reported as `ERROR` if the agent otherwise returned successfully. A handler that suppresses cancellation may continue running, and code outside the registered tool boundary is not tracked or controlled. Completed fire-and-forget calls are represented in the event log, but the runner cannot determine whether their results were consumed; agent authors must await tool calls and handle their errors. These limits are cooperative safeguards, not process isolation or a security boundary.
 
+## M3.1–M3.3 coordinator
+The coordinator binds to a loopback address only. `AGENTRIX_HTTP_ADDR` may
+select another loopback address/port, but non-loopback addresses are rejected
+until authentication is implemented. Configuration errors name the variable
+and expected shape without echoing the supplied value. Health and version
+responses expose only status, service name, and crate version; persistent
+readiness reports required PostgreSQL connectivity, and execution readiness
+also requires the in-process worker pool. It does not claim Python worker or
+external-service readiness. HTTP request tracing records method,
+matched route label, status, and latency; unknown paths are normalized to
+`/unmatched`. Query strings, headers, and bodies are omitted. Client
+errors use fixed messages and do not contain paths or environment values.
+
+The persistent workflow API remains unauthenticated and is safe only while
+bound to loopback; local processes can read workflow metadata and event history.
+No input/output payload is reflected by HTTP responses. PostgreSQL credentials
+are accepted only through `AGENTRIX_DATABASE_URL`, redacted from configuration
+debug output, and not logged. Error fields store only validated safe error
+codes, not raw exception messages. JSON request size, aggregate workflow
+payload, step count, and database statement time are bounded. These limits do
+not provide multi-tenant isolation or protect against other local processes
+with database credentials.
+
+The graceful shutdown deadline is best effort; requests still active at the
+deadline may be terminated. The API has no authentication, rate limiting, or
+multi-tenant authorization.
+
+M3.3 executes only explicitly registered Rust handler functions. Handler IDs
+are validated identifiers, not code or module paths; database content cannot
+load executable code. The coordinator binary currently registers only the
+local `json.identity` reference handler. Custom handlers are trusted in-process
+code, not sandboxed. Tokio task abort and handler deadlines do not undo external
+effects, and blocking code or operations delegated to other threads/processes
+may outlive cancellation. An expired lease may rerun a handler, so external
+side effects can happen more than once; fencing rejects stale Agentrix result
+commits but cannot fence an external system. Keep handlers idempotent or use
+external provider idempotency/reconciliation. Shutdown may leave an active
+lease to expire. PostgreSQL remains authoritative, but this does not provide
+multi-tenant isolation or safe remote access.
+
 ## M3–M4 controls
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.
 - SQLx state transitions and event writes use explicit PostgreSQL transactions; lease fencing is checked on every worker completion. Redis Streams never authorizes work or replaces PostgreSQL truth.

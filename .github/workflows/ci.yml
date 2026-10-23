@@ -166,3 +166,42 @@ jobs:
           "$extras_python" -c "import langgraph, openai"
           "$extras_cli" --help
       - run: uv run pytest
+
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentrix_ci_password
+          POSTGRES_DB: agentrix_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentrix_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      AGENTRIX_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          cache: true
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Rust Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run PostgreSQL persistence integration tests
+        run: cargo test --locked -p agentrix-coordinator --test postgres_integration -- --test-threads=1
+      - name: Run PostgreSQL execution and recovery integration tests
+        run: cargo test --locked -p agentrix-coordinator --test execution_integration -- --test-threads=1
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+      - name: Build Rust workspace
+        run: cargo build --locked --workspace

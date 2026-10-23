@@ -53,7 +53,7 @@ Python remains responsible for the SDK, AI agent and LLM integrations, LangGraph
 Compared with the former Go plan, Rust imposes greater ownership/lifetime, async, compile-time, and onboarding complexity and may lengthen implementation cycles; Go can be simpler for teams familiar with its deployment and concurrency model. Rust provides memory-safety and type-system tools, but neither language is automatically faster or more reliable for every workload. Performance, resource use, and operational behavior must be measured in the actual M6 benchmark. Memory safety does not replace authorization, transaction design, idempotency, reconciliation, fencing, or security review.
 
 ### Milestone impact
-M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator, PostgreSQL persistence, and Python workers over HTTP/JSON. M4 adds Rust-backed permission and approval enforcement; M5 adds Rust query APIs, OpenTelemetry, and the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
+M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator and PostgreSQL persistence. M3.3 starts with sequential in-process Rust handlers; a later M3 phase may connect Python workers over HTTP/JSON. M4 adds Rust-backed permission and approval enforcement; M5 adds Rust query APIs, OpenTelemetry, and the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
 
 ## Pending owner decisions
 - Choose license for the fresh repository.
@@ -400,3 +400,173 @@ remain examples and are not embedded in the wheel.
 M2.6 changes tests, CI, consistency documentation, and two bounded safety paths;
 it does not add product execution features or begin M3. All previous milestone
 statuses remain unchanged. M3 remains not started.
+
+## ADR-021 — M3.1 Rust Coordinator Foundation (2026-10-23)
+**Status:** Accepted for M3.1 infrastructure. This begins Rust implementation
+without changing Python M1–M2 ownership or behavior.
+
+### Context
+M1–M2 are locally verified Python tooling for agent testing and replay. M3 must
+introduce the Rust control plane incrementally without prematurely adding a
+database, scheduler, worker protocol, or durable execution claims. Developers
+need a reproducible Rust workspace, safe local service startup, and stable health
+contracts before durable workflow work begins.
+
+### Decision
+Create a Cargo workspace with two crates only. `agentrix-core` contains shared
+UUID-backed `WorkflowId`, `RunId`, `StepId`, and `WorkerId` types, strict canonical
+parsing/Serde serialization, and typed parse errors; it has no HTTP dependencies.
+`agentrix-coordinator` owns configuration, Axum routes, sanitized API errors,
+request tracing, logging setup, and bounded graceful shutdown. The workspace
+uses stable Rust and commits `Cargo.lock`; dependency resolution is compatible
+with Rust 1.85 or newer. The local implementation uses Tokio, Axum, Serde,
+serde_json, thiserror, anyhow, tracing/tracing-subscriber, and tower-http.
+
+The process exposes `GET /health/live`, `GET /health/ready`, and `GET /version`.
+Readiness means only that the stateless coordinator can serve HTTP. The default
+bind is `127.0.0.1:8080`; M3.1 rejects non-loopback binds because it has no
+authentication. `AGENTRIX_*` settings are parsed and validated before binding.
+Ctrl+C is handled on Windows and Unix; SIGTERM is handled on Unix. Active
+requests are drained only until the configured shutdown deadline.
+
+Add an independent stable-Rust CI job for formatting, Clippy, tests, and build.
+The Python job remains unchanged and does not require Cargo. PostgreSQL/SQLx,
+workflow persistence, scheduling, worker communication, leases, retries, and
+distributed execution remain unimplemented.
+
+### Tradeoffs and limits
+The separate workspace preserves the existing uv project and Python package
+metadata. UUIDs give a stable cross-language identifier representation, while
+the strict parser accepts only lowercase hyphenated strings. The coordinator is
+health-only and stateless; its readiness is not dependency readiness. Loopback
+binding limits accidental exposure but is not a substitute for authentication
+once business routes exist. Shutdown timeout is best effort; work still active
+at the deadline may be dropped. A Cargo lockfile makes crate resolution
+reproducible but does not pin the stable compiler itself.
+
+### Milestone impact
+M3.1 established workspace and service infrastructure. At the time ADR-021 was
+accepted, M3.2–M3.6 had not started; see the roadmap for current status. Python
+continues to own agent execution, testing, simulation, and the SDK. No
+PostgreSQL, Redis, Python/Rust protocol, durable workflow behavior, or M4–M6
+capability was introduced by that M3.1 decision.
+
+## ADR-022 — M3.2 PostgreSQL Persistence and Workflow State (2026-10-23)
+**Status:** Accepted for M3.2 persistence foundation only.
+
+### Context
+M3.1 provides a stateless, loopback-only Rust coordinator. Durable workflow
+metadata now needs a transactional source of truth before scheduling or worker
+execution begins. Persistence must preserve strict lifecycle state, events,
+and restart visibility without implying that unfinished workflows can run.
+
+### Decision
+Use PostgreSQL as the authoritative store and SQLx 0.8.6 with embedded,
+versioned SQL migrations. SQL statements are parameterized and runtime checked;
+the project does not require a live database to compile. PostgreSQL integration
+tests run against a dedicated disposable test database and isolated schema per
+test. Migrations can be applied at startup or verified for exact applied
+versions/checksums.
+
+Persistent mode requires explicit `AGENTRIX_PERSISTENCE_MODE=postgres` and
+`AGENTRIX_DATABASE_URL`; stateless mode remains the M3.1 default. A database
+URL without explicit persistence configuration fails rather than being ignored
+or falling back to memory. Liveness stays process-only; persistent readiness
+checks PostgreSQL. PostgreSQL timestamps use `TIMESTAMPTZ`, while unique per-run
+event sequence numbers establish ordering.
+
+Workflow and step lifecycle transitions are centrally validated in
+`agentrix-core`. A transaction locks the workflow row (and then the target step
+row for step changes), checks expected version and transition legality, updates
+status/version, and appends the event atomically. Same-state requests with the
+current version are no-ops; stale versions conflict. Initial workflow, steps,
+and creation events are inserted atomically. Event history is append-only at
+the database level.
+
+The minimal HTTP surface creates and reads workflow metadata, steps, and events.
+It does not expose transition mutation endpoints, input/output data, or SQL.
+Workflow status writes remain repository APIs until a later task designs an
+authenticated transition contract. HTTP remains bound to loopback and
+unauthenticated; local processes are trusted.
+
+### Tradeoffs and limits
+SQLx runtime-checked queries avoid requiring a build-time database, but make
+real PostgreSQL integration tests essential. A per-workflow row lock serializes
+event allocation and transitions, prioritizing correctness over maximizing
+parallel transitions within one workflow. The database statement timeout bounds
+each server-side statement, not the total wall-clock duration of a multi-step
+transaction. Payload limits cap each workflow aggregate at 1 MiB and initial
+steps at 256. State transitions can mark workflow status without automatically
+coordinating child steps; M3.2 does not execute/cascade work. A step transition
+is permitted only while its parent workflow is RUNNING.
+
+PostgreSQL preserves nonterminal records after restart, but M3.2 deliberately
+does not recover, schedule, retry, or fail them. The HTTP API is unauthenticated,
+has no multi-tenant isolation, and is safe only on loopback. Error persistence
+accepts only constrained safe error codes, not exception messages. Database
+credentials stay in environment configuration and are redacted from Debug
+output; external process/environment exposure remains outside this boundary.
+
+### Milestone impact
+M3.2 added schema, repository state transitions, create/read APIs, dependency
+health, PostgreSQL tests, and CI database service. It did not implement
+scheduling, worker execution, leases, retries, fencing, checkpointing, recovery
+policy, Python integration, or distributed execution. At ADR-022 acceptance,
+M3.3–M3.6 had not started; M3.3's later scope is documented in ADR-023. M1–M2
+and M3.1 contracts remain intact.
+
+## ADR-023 — M3.3 Sequential Durable Step Execution (2026-10-23)
+**Status:** Accepted for the initial M3.3 execution engine.
+
+### Context
+M3.2 stores workflow metadata and transitions but intentionally does not
+execute work. M3.3 needs to schedule a bounded set of simple sequential steps
+without making an in-memory queue authoritative, while surviving coordinator
+and worker crashes and rejecting results from stale owners.
+
+### Decision
+Use an explicitly enabled Tokio worker pool in the Rust coordinator. PostgreSQL
+remains the source of work and the authority for run/step status, attempt
+history, leases, fencing generations, and event sequences. A worker transaction
+locks an eligible workflow and its first non-completed step, creates a durable
+attempt, assigns a database-clock lease, increments a per-step fencing token,
+and appends claim/recovery events. Steps are sequential by declared ordinal;
+each handler receives only its persisted JSON input. Earlier outputs are not
+implicitly injected into later inputs.
+
+Handlers are registered explicitly in Rust under validated stable identifiers.
+The database stores only handler identifiers and data, never executable code.
+The built-in service registers `json.identity` for local verification; library
+embedders can construct a registry for trusted in-process handlers. The worker
+pool is bounded, heartbeats renew only the matching unexpired owner/attempt/token,
+and result/failure commits validate the same lease inside the state/event
+transaction. Cancellation updates PostgreSQL first, cancels pending work, and
+invalidates any active fencing generation. Unfinished leases expire and may be
+reclaimed after restart.
+
+Expired `RUNNING` steps remain in `RUNNING` state while the old attempt becomes
+`ABANDONED`; a new attempt receives a greater fencing token. Handler errors,
+panics, oversized/invalid outputs, and cooperative deadlines fail the workflow
+under the initial policy. No automatic retry policy exists beyond reclaiming
+expired leases. Workflows submitted in execution mode must contain at least one
+step and every step must reference a registered handler; metadata-only mode
+retains empty or handler-less workflows.
+
+### Tradeoffs and limits
+This is at-least-once handler execution. A handler may perform an external side
+effect and crash before its result commits, so a later attempt can repeat that
+effect. Fencing protects PostgreSQL state, not external providers; exactly-once
+effects require provider idempotency or reconciliation, neither of which M3.3
+provides. A lease expiry is not evidence that an old process stopped executing.
+Tokio cancellation cannot undo side effects or guarantee termination of
+blocking work. Handlers are trusted code, not sandboxed. Only sequential steps
+are supported; no DAGs, output interpolation, checkpoints, Python dispatch,
+advanced retries, or distributed queue are included. Workers poll PostgreSQL,
+trading query load for simple durable discovery instead of introducing Redis.
+
+### Milestone impact
+M3.3 adds execution-specific schema for ordinals, handler IDs, leases, fencing,
+and attempts; repository claim/heartbeat/commit/cancel operations; a local
+worker pool and execution-enabled HTTP mode; attempts/cancel APIs; PostgreSQL
+recovery tests; and CI coverage. M3.4–M3.6 remain not started. M1–M2 and
+M3.1–M3.2 contracts remain preserved.

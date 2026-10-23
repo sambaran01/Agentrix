@@ -4,7 +4,7 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and eventually durably executing AI agents**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; a Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; later milestones add permissioned tools and approvals, a local observability UI, and distributed workers.
 
-> **Status: M1 and M2 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, and offline model/retrieval fixtures. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md).
+> **Status: M1–M2 and M3.1–M3.3 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential workflow execution and lease recovery. M3.4–M3.6 remain not started. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -24,7 +24,7 @@ A demo agent may succeed under ideal conditions but duplicate a payment after a 
 6. Opt in to recording registered-tool interactions with `agentrix test <scenario.yaml> --record` or `await app.run(scenario, record=True)` (M2.1), then replay with `agentrix replay <recording-id>` (M2.2).
 7. Compare strict replay interactions and output with `agentrix regress <recording-id>` (M2.3); assertion and final-state comparisons remain unavailable.
 8. Optionally adapt a compiled LangGraph graph with `agentrix[langgraph]` (M2.4); graph calls to managed tools use the same simulation, recording, replay, and regression boundary.
-9. Execute durable workflows and inspect them in a local UI (M3–M5).
+9. Execute sequential Rust-registered durable workflow steps locally (M3.3); future milestones add Python workers, approvals, and a local UI.
 
 M1.6 returns a final scenario status and typed invocation outcome, evaluates assertions only against actual run evidence, and persists a redacted, bounded report atomically. M1.7 completes the offline scenario CLI and reproducible refund demonstrations. M2.1 adds opt-in, versioned recording at Agentrix's registered-tool boundary; M2.2 adds strict replay through that boundary without invoking tool handlers; M2.3 compares replayed interactions and output against source evidence; M2.4 optionally adapts compiled LangGraph graphs; M2.5 adds managed model/retrieval calls and offline RAG reliability scenarios.
 
@@ -34,7 +34,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 |---|---|---|
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
-| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | Not started |
+| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.3 complete locally; M3.4–M3.6 not started |
 | M4 | Tool permissions, approvals, audit and isolation | Not started |
 | M5 | OpenTelemetry and React dashboard | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
@@ -44,7 +44,7 @@ See [M2 release readiness](docs/M2_RELEASE_READINESS.md) for audited limitations
 
 ## Architecture
 
-M1–M2 remain Python-first for the SDK, agent integrations, scenario validation, local testing, simulation, evaluation, recording, and replay. M3 introduces a Rust control plane (Tokio and Axum) that persists durable workflow state in PostgreSQL and communicates with Python agent workers over versioned HTTP/JSON. Redis Streams is added only in M6 as non-authoritative coordination. LangGraph/LangChain remain optional Python adapters, not foundational dependencies.
+M1–M2 remain Python-first for the SDK, agent integrations, scenario validation, local testing, simulation, evaluation, recording, and replay. M3 establishes a Rust control plane (Tokio and Axum) with PostgreSQL-backed workflow state; M3.3 runs registered Rust step handlers, while a Python worker protocol is a later M3 phase. Redis Streams is added only in M6 as non-authoritative coordination. LangGraph/LangChain remain optional Python adapters, not foundational dependencies.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [product specification](docs/PRODUCT_SPEC.md), and [technology stack](docs/TECH_STACK.md).
 
@@ -208,6 +208,226 @@ fail the command.
 ### Agent plugins
 
 The CLI resolves `scenario.agent` against installed Python entry points in the `agentrix.agents` group. Each selected entry point must load a synchronous registration function that calls `app.register_agent(...)` and explicitly registers any simulated tools it needs. Installed Python code is trusted code: this mechanism is not a sandbox. Do not run scenarios that select agent packages you do not trust.
+
+## Rust coordinator foundation (M3.1)
+
+M3.1 adds a stable-Rust Cargo workspace and a stateless Axum coordinator. The
+`agentrix-core` crate contains shared typed UUID identifiers; the
+`agentrix-coordinator` binary loads configuration, serves health/version routes,
+and emits structured request logs. It does not persist workflows, schedule
+steps, connect to PostgreSQL, or start Python workers. `health/ready` reports
+only that this coordinator process can serve requests.
+
+Install the stable Rust toolchain with [rustup](https://rustup.rs/) and Cargo.
+No Docker, PostgreSQL, Redis, or Python package changes are required to start
+the coordinator.
+
+**Windows PowerShell:**
+
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace
+cargo run -p agentrix-coordinator
+```
+
+In a second PowerShell window:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health/live
+Invoke-RestMethod http://127.0.0.1:8080/health/ready
+Invoke-RestMethod http://127.0.0.1:8080/version
+```
+
+**Linux/macOS:**
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace
+cargo run -p agentrix-coordinator
+```
+
+In a second terminal, run `curl http://127.0.0.1:8080/health/live`,
+`curl http://127.0.0.1:8080/health/ready`, or
+`curl http://127.0.0.1:8080/version`.
+
+Stateless health responses are `{"status":"live"}` and `{"status":"ready"}`. The
+version response is `{"service":"agentrix-coordinator","version":"0.1.0"}`
+(the version follows the coordinator crate metadata). Unknown routes and
+unsupported methods return a stable JSON error envelope. The service binds only
+to a loopback IP; remote binding is rejected until authentication is
+implemented.
+
+Configuration is environment-only and validated before binding:
+
+| Variable | Default | Allowed values |
+|---|---|---|
+| `AGENTRIX_HTTP_ADDR` | `127.0.0.1:8080` | Loopback IP and valid port |
+| `AGENTRIX_SERVICE_NAME` | `agentrix-coordinator` | Non-empty, at most 128 Unicode characters, no leading/trailing whitespace or control characters |
+| `AGENTRIX_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error` |
+| `AGENTRIX_ENVIRONMENT` | `local` | `local`, `development`, `test`, `production` |
+| `AGENTRIX_SHUTDOWN_TIMEOUT_SECS` | `30` | Integer from 1 through 300 |
+| `AGENTRIX_LOG_FORMAT` | `pretty` | `pretty` or `json` |
+| `AGENTRIX_PERSISTENCE_MODE` | `stateless` | `stateless` or `postgres`; PostgreSQL must be explicit |
+| `AGENTRIX_DATABASE_URL` | Unset | PostgreSQL URL required in persistent mode; never logged |
+| `AGENTRIX_DATABASE_POOL_SIZE` | `16` | Integer from 1 through 100 |
+| `AGENTRIX_DATABASE_CONNECT_TIMEOUT_SECS` | `5` | Integer from 1 through 300 |
+| `AGENTRIX_DATABASE_OPERATION_TIMEOUT_SECS` | `10` | Integer from 1 through 300; PostgreSQL statement timeout |
+| `AGENTRIX_DATABASE_MIGRATION_MODE` | `apply` | `apply` or `verify` |
+| `AGENTRIX_EXECUTION_MODE` | `disabled` | `disabled` or `enabled`; enabled requires PostgreSQL persistence |
+| `AGENTRIX_WORKER_CONCURRENCY` | `4` | Integer from 1 through 64 |
+| `AGENTRIX_WORKER_POLL_INTERVAL_MS` | `250` | Integer from 20 through 5,000 |
+| `AGENTRIX_WORKFLOW_LEASE_SECS` | `30` | Integer from 3 through 600 |
+| `AGENTRIX_WORKFLOW_HEARTBEAT_SECS` | `5` | Integer from 1 through 199 and less than one third of lease duration |
+| `AGENTRIX_STEP_HANDLER_TIMEOUT_SECS` | `300` | Integer from 1 through 3,600 |
+
+For example, set `$env:AGENTRIX_LOG_FORMAT = "json"` in PowerShell or
+`export AGENTRIX_LOG_FORMAT=json` on Linux/macOS for structured JSON logs. Logs
+include request method, matched route label, status, and latency; unknown paths
+are normalized to `/unmatched`. Query strings, headers, and bodies are omitted.
+If startup reports an address-in-use error, choose another
+loopback port, for example `127.0.0.1:8081`; malformed environment values fail
+startup instead of falling back silently. Ctrl+C is supported on Windows and
+Unix. Unix additionally handles SIGTERM. Shutdown drains active requests until
+the configured deadline; requests still active at the deadline may be dropped.
+
+## PostgreSQL workflow state (M3.2)
+
+Stateless mode remains the default and requires no PostgreSQL. Persistent mode
+is explicit and never falls back to memory:
+
+**Windows PowerShell**
+
+```powershell
+$env:AGENTRIX_PERSISTENCE_MODE = "postgres"
+$env:AGENTRIX_DATABASE_URL = "postgres://agentrix:YOUR_PASSWORD@127.0.0.1:5432/agentrix"
+$env:AGENTRIX_DATABASE_MIGRATION_MODE = "apply"
+cargo run -p agentrix-coordinator
+```
+
+**Linux/macOS**
+
+```sh
+export AGENTRIX_PERSISTENCE_MODE=postgres
+export AGENTRIX_DATABASE_URL='postgres://agentrix:YOUR_PASSWORD@127.0.0.1:5432/agentrix'
+export AGENTRIX_DATABASE_MIGRATION_MODE=apply
+cargo run -p agentrix-coordinator
+```
+
+Create the database and user through your local PostgreSQL installation before
+starting the service. Keep credentials in environment/secret management; the
+coordinator redacts the URL in debug output and never logs it. `apply`
+(the default) runs embedded SQLx migrations; `verify` requires the
+exact migration versions and checksums to be installed. Pool size defaults to
+16 (1–100), connect timeout to 5 seconds, and database statement timeout to 10
+seconds (both configurable from 1–300 seconds). Database timestamps are
+`TIMESTAMPTZ`; event sequence, not timestamp, defines order.
+
+The local, unauthenticated workflow API is available only on the loopback-bound
+coordinator:
+
+```http
+POST /v1/workflows
+Content-Type: application/json
+
+{"name":"refund-check","input":{"order_id":"order-123"},"steps":[{"name":"lookup","input":{"source":"fixture"}}]}
+```
+
+The response returns generated run/step identifiers through workflow metadata,
+status, timestamps, and versions. Read with `GET /v1/workflows/{run-id}`,
+`GET /v1/workflows/{run-id}/steps?limit=50&offset=0`, and
+`GET /v1/workflows/{run-id}/events?limit=50&after_sequence=0`. Events are
+ordered by sequence. HTTP responses deliberately omit workflow/step input and
+output payloads. Request JSON is bounded; workflow aggregate JSON is limited
+to 1 MiB and each workflow to 256 steps.
+
+Creation writes the run, initial steps, and creation events in one transaction.
+In metadata-only mode, M3.2 transitions remain repository-level operations:
+PENDING → RUNNING/CANCELLED and RUNNING → COMPLETED/FAILED/CANCELLED.
+PostgreSQL is authoritative; restart preserves queryable metadata and events.
+
+### Sequential execution (M3.3)
+
+Execution is deliberately opt-in and requires PostgreSQL:
+
+**Windows PowerShell**
+
+```powershell
+$env:AGENTRIX_PERSISTENCE_MODE = "postgres"
+$env:AGENTRIX_DATABASE_URL = "postgres://agentrix:YOUR_PASSWORD@127.0.0.1:5432/agentrix"
+$env:AGENTRIX_EXECUTION_MODE = "enabled"
+$env:AGENTRIX_WORKER_CONCURRENCY = "2"
+cargo run -p agentrix-coordinator
+```
+
+**Linux/macOS**
+
+```sh
+export AGENTRIX_PERSISTENCE_MODE=postgres
+export AGENTRIX_DATABASE_URL='postgres://agentrix:YOUR_PASSWORD@127.0.0.1:5432/agentrix'
+export AGENTRIX_EXECUTION_MODE=enabled
+export AGENTRIX_WORKER_CONCURRENCY=2
+cargo run -p agentrix-coordinator
+```
+
+Execution-mode submissions must have at least one step, and every step must
+include a registered handler ID. The coordinator binary includes the local
+`json.identity` handler, which returns its input as output:
+
+```http
+POST /v1/workflows
+Content-Type: application/json
+
+{"name":"copy-demo","input":{},"steps":[{"name":"copy","handler_id":"json.identity","input":{"message":"hello"}}]}
+```
+
+The in-process Tokio worker pool runs steps sequentially by declared order.
+Each handler receives only its own JSON input; later steps do not implicitly
+receive earlier outputs. Inspect status and ordered events using the existing
+GET routes, then inspect attempts with
+`GET /v1/workflows/{run-id}/steps/{step-id}/attempts`. Cancel a nonterminal run
+with `POST /v1/workflows/{run-id}/cancel`.
+
+Workers claim with PostgreSQL leases and fencing tokens. Expired claims may be
+executed again after restart, while already completed steps remain complete.
+This is at-least-once handler execution: external effects may repeat after a
+crash before result commit. Fencing protects persisted Agentrix state, not
+external services. Handler errors/panics/timeouts fail the workflow and cancel
+unstarted steps. Workflow cancellation invalidates active claims but cannot undo
+side effects. No DAG scheduling, advanced retry policy, Python handler protocol,
+or distributed worker queue is implemented. The local HTTP API remains
+unauthenticated and loopback-only; custom Rust handlers are trusted code, not a
+sandbox.
+
+In persistent mode /health/live remains independent of PostgreSQL, while
+/health/ready returns 503 when the database cannot be reached. Execution mode
+also requires an active in-process worker pool for readiness. It does not claim
+Python worker or distributed scheduler readiness. Local unauthenticated
+processes can use the API; do not expose it remotely.
+
+### PostgreSQL integration tests
+
+Rust workspace tests include database-backed acceptance tests. Provide a
+dedicated disposable PostgreSQL database named `agentrix_test`; the test
+helper rejects other database names and creates/cleans isolated schemas per
+test. Never point these tests at a user or production database.
+
+**Windows PowerShell**
+
+```powershell
+$env:AGENTRIX_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+cargo test --workspace
+```
+
+**Linux/macOS**
+
+```sh
+export AGENTRIX_TEST_DATABASE_URL='postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test'
+cargo test --workspace
+```
+
+CI provisions its own disposable PostgreSQL service and runs the same
+integration suite. Unit tests do not require PostgreSQL, but the full workspace
+test command fails visibly if this dedicated database setting is missing.
 
 ## Safety and correctness boundaries
 

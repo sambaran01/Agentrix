@@ -1,0 +1,156 @@
+use std::future::pending;
+
+use agentrix_coordinator::{
+    app::{build_router_with_execution, build_router_with_repository},
+    config::{AppConfig, PersistenceMode, WorkflowExecutionMode},
+    execution::{WorkerPool, reference_handlers},
+    lifecycle::{ShutdownOutcome, serve_with_shutdown},
+    logging::initialize_tracing,
+    persistence::{MigrationMode, WorkflowRepository, create_pool},
+};
+use anyhow::Context;
+use tokio::{net::TcpListener, signal};
+use tracing::{error, info, warn};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = AppConfig::from_env()?;
+    config.validate()?;
+    initialize_tracing(&config)?;
+
+    let repository = match (&config.persistence_mode, &config.database) {
+        (PersistenceMode::Stateless, None) => None,
+        (PersistenceMode::Postgres, Some(database_config)) => {
+            let pool = create_pool(database_config)
+                .await
+                .context("connect to required PostgreSQL persistence")?;
+            let repository = WorkflowRepository::new(pool);
+            match database_config.migration_mode {
+                MigrationMode::Apply => repository
+                    .apply_migrations()
+                    .await
+                    .context("apply PostgreSQL migrations")?,
+                MigrationMode::Verify => repository
+                    .verify_migrations()
+                    .await
+                    .context("verify PostgreSQL migrations")?,
+            }
+            repository
+                .ping()
+                .await
+                .context("check required PostgreSQL persistence")?;
+            Some(repository)
+        }
+        _ => anyhow::bail!("invalid persistence configuration"),
+    };
+
+    let listener = TcpListener::bind(config.http_bind_address)
+        .await
+        .with_context(|| format!("bind coordinator on {}", config.http_bind_address))?;
+    let local_address = listener
+        .local_addr()
+        .context("read coordinator listener address")?;
+
+    let mut worker_pool = None;
+    let mut handler_registry = None;
+    let mut worker_readiness = None;
+    if config.execution_mode == WorkflowExecutionMode::Enabled {
+        let handlers = reference_handlers().context("register built-in Rust step handlers")?;
+        let repository = repository
+            .clone()
+            .context("execution mode requires PostgreSQL persistence")?;
+        let mut execution_config = config.execution.clone();
+        execution_config.shutdown_timeout = config.shutdown_timeout;
+        let pool = WorkerPool::start(repository, handlers.clone(), execution_config)
+            .context("start bounded PostgreSQL workflow workers")?;
+        worker_readiness = Some(pool.readiness());
+        handler_registry = Some(handlers);
+        worker_pool = Some(pool);
+    }
+
+    info!(
+        service = %config.service_name,
+        bind_address = %local_address,
+        environment = %config.runtime_environment,
+        "coordinator.started"
+    );
+
+    let shutdown_timeout = config.shutdown_timeout;
+    let service_name = config.service_name.clone();
+    let worker_shutdown = worker_pool.as_ref().map(WorkerPool::shutdown_sender);
+    let shutdown_signal = async move {
+        shutdown_signal().await;
+        if let Some(sender) = worker_shutdown {
+            sender.send_replace(true);
+        }
+    };
+    let app = match (handler_registry, worker_readiness) {
+        (Some(handlers), Some(readiness)) => {
+            build_router_with_execution(config.clone(), repository.clone(), handlers, readiness)
+        }
+        _ => build_router_with_repository(config, repository),
+    };
+    let result = serve_with_shutdown(listener, app, shutdown_signal, shutdown_timeout).await;
+
+    if let Some(pool) = worker_pool {
+        if !pool.shutdown().await {
+            warn!("worker shutdown exceeded its deadline; unfinished leases will expire");
+        }
+    }
+
+    match result {
+        Ok(ShutdownOutcome::Graceful) => {
+            info!(service = %service_name, "coordinator.stopped");
+            Ok(())
+        }
+        Ok(ShutdownOutcome::DeadlineExceeded) => {
+            warn!(
+                service = %service_name,
+                timeout_seconds = shutdown_timeout.as_secs(),
+                "coordinator.stopped_after_shutdown_deadline"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            error!(error = %error, "coordinator server failed");
+            Err(error).context("serve coordinator")
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            if let Err(error) = signal::ctrl_c().await {
+                warn!(error = %error, "could not register Ctrl+C handler");
+                pending::<()>().await;
+            }
+        };
+        let terminate = async {
+            match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(error) => {
+                    warn!(error = %error, "could not register SIGTERM handler");
+                    pending::<()>().await;
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = ctrl_c => info!("shutdown signal received: Ctrl+C"),
+            _ = terminate => info!("shutdown signal received: SIGTERM"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = signal::ctrl_c().await {
+            warn!(error = %error, "could not register Ctrl+C handler");
+            pending::<()>().await;
+        }
+        info!("shutdown signal received: Ctrl+C");
+    }
+}

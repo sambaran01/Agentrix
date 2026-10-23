@@ -1,0 +1,85 @@
+use agentrix_coordinator::execution::handlers::{HandlerError, StepHandlerRegistry};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddInput {
+    left: i64,
+    right: i64,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+struct AddOutput {
+    sum: i64,
+}
+
+#[tokio::test]
+async fn registry_runs_registered_typed_handler() {
+    let mut registry = StepHandlerRegistry::new();
+    registry
+        .register("math.add", |input: AddInput| async move {
+            Ok::<_, HandlerError>(AddOutput {
+                sum: input.left + input.right,
+            })
+        })
+        .unwrap();
+
+    let output = registry
+        .execute("math.add", json!({"left": 2, "right": 3}))
+        .await
+        .unwrap();
+    assert_eq!(output, json!({"sum": 5}));
+}
+
+#[test]
+fn registry_rejects_duplicate_and_invalid_handler_identifiers() {
+    let mut registry = StepHandlerRegistry::new();
+    registry
+        .register("math.add", |_: Value| async {
+            Ok::<_, HandlerError>(json!({}))
+        })
+        .unwrap();
+
+    assert!(
+        registry
+            .register("math.add", |_: Value| async {
+                Ok::<_, HandlerError>(json!({}))
+            })
+            .is_err()
+    );
+    assert!(
+        registry
+            .register("../unsafe", |_: Value| async {
+                Ok::<_, HandlerError>(json!({}))
+            })
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn registry_rejects_missing_handler_and_invalid_typed_input_without_echoing_values() {
+    let mut registry = StepHandlerRegistry::new();
+    registry
+        .register("math.add", |input: AddInput| async move {
+            Ok::<_, HandlerError>(AddOutput {
+                sum: input.left + input.right,
+            })
+        })
+        .unwrap();
+
+    assert_eq!(
+        registry
+            .execute("missing", json!({}))
+            .await
+            .unwrap_err()
+            .code(),
+        "handler_not_found"
+    );
+    let invalid = registry
+        .execute("math.add", json!({"left": "secret", "right": 3}))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), "invalid_input");
+    assert!(!invalid.to_string().contains("secret"));
+}
