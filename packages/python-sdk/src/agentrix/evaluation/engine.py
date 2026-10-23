@@ -6,6 +6,8 @@ from typing import cast
 from agentrix.evaluation.models import AssertionResult
 from agentrix.scenarios.models import (
     Assertion,
+    CitationsSupportedAssertion,
+    FinalOutputAssertion,
     FinalStateAssertion,
     JsonObject,
     JsonValue,
@@ -20,6 +22,9 @@ def evaluate_assertions(
     state: JsonObject,
     effects: Sequence[EffectRecord],
     events: Sequence[SimulationEvent],
+    *,
+    output: JsonObject | None = None,
+    retrieved_document_ids: Sequence[str] = (),
 ) -> tuple[AssertionResult, ...]:
     """Evaluate every configured assertion without executing user expressions."""
     results: list[AssertionResult] = []
@@ -75,6 +80,70 @@ def evaluate_assertions(
                     observed_present=observed_present,
                     message=message,
                     path=tuple(assertion.path),
+                )
+            )
+            continue
+
+        if isinstance(assertion, FinalOutputAssertion):
+            observed_present, observed = (
+                (False, None)
+                if output is None
+                else _resolve_path(output, assertion.path)
+            )
+            passed = observed_present and _json_equal(assertion.equals, observed)
+            location = _format_path(assertion.path)
+            results.append(
+                AssertionResult(
+                    assertion_type="final_output",
+                    passed=passed,
+                    expected=assertion.equals,
+                    observed=observed,
+                    observed_present=observed_present,
+                    message=(
+                        f"Agent-output path {location} matches the expected value."
+                        if passed
+                        else f"Agent-output path {location} is missing or differs."
+                    ),
+                    path=tuple(assertion.path),
+                )
+            )
+            continue
+
+        if isinstance(assertion, CitationsSupportedAssertion):
+            observed_present, observed = (
+                (False, None)
+                if output is None
+                else _resolve_path(output, assertion.path)
+            )
+            valid_shape = isinstance(observed, list) and all(
+                isinstance(item, str) for item in observed
+            )
+            citations = cast(list[str], observed) if valid_shape else []
+            observed_ids = set(retrieved_document_ids)
+            unsupported = tuple(item for item in citations if item not in observed_ids)
+            passed = (
+                observed_present
+                and valid_shape
+                and not unsupported
+                and (bool(citations) or not assertion.require_citation)
+            )
+            results.append(
+                AssertionResult(
+                    assertion_type="citations_supported",
+                    passed=passed,
+                    expected="citations refer only to observed retrieval documents",
+                    observed=observed,
+                    observed_present=observed_present,
+                    message=(
+                        "Citations refer only to document IDs observed in this run."
+                        if passed
+                        else (
+                            "Citations are missing, malformed, unsupported, or "
+                            "required but absent."
+                        )
+                    ),
+                    path=tuple(assertion.path),
+                    evidence_document_ids=tuple(sorted(observed_ids)),
                 )
             )
             continue

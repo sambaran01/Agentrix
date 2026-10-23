@@ -2,6 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from agentrix import (
     Agentrix,
     ExecutionContext,
@@ -9,6 +11,8 @@ from agentrix import (
     RunStatus,
     ToolExecutionError,
 )
+from agentrix.reports.reader import read_run_report
+from agentrix.reports.writer import ReportWriteError, RunReportWriter
 from agentrix.scenarios import Scenario
 
 
@@ -193,6 +197,9 @@ def test_final_state_assertion_fails_for_missing_path(tmp_path: Path) -> None:
     assert result.assertions[0].passed is False
     assert result.assertions[0].observed_present is False
     assert "missing" in result.assertions[0].message
+    report = read_run_report(result.run_id, tmp_path)
+    assert report.assertions[0].observed_present is False
+    assert report.assertions[0].observed is None
 
 
 def test_json_null_is_distinct_from_missing_and_types_are_not_coerced(
@@ -397,3 +404,106 @@ def test_report_size_limit_prevents_oversized_artifact(tmp_path: Path) -> None:
     assert result.report_path is None
     assert result.report_error is not None
     assert result.report_error.code == "report_write_failed"
+
+
+def test_report_writer_rejects_symlinked_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = Agentrix(report_dir=tmp_path / "source")
+    app.register_agent("test-agent", lambda input_data, context: {"ok": True})
+    result = asyncio.run(app.run(make_scenario()))
+    assert result.report_path is not None
+    report = RunReport.model_validate_json(
+        Path(result.report_path).read_text(encoding="utf-8")
+    )
+
+    report_root = tmp_path / "target"
+    run_directory = report_root / result.run_id
+    run_directory.mkdir(parents=True)
+    original_is_symlink = Path.is_symlink
+
+    def report_directory_is_symlink(path: Path) -> bool:
+        return path == run_directory or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", report_directory_is_symlink)
+    writer = RunReportWriter(report_root)
+
+    with pytest.raises(ReportWriteError, match="symbolic link"):
+        writer.write(report)
+
+    assert not (run_directory / "report.json").exists()
+
+
+def test_report_writer_rejects_symlinked_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = Agentrix(report_dir=tmp_path / "source")
+    app.register_agent("test-agent", lambda input_data, context: {"ok": True})
+    result = asyncio.run(app.run(make_scenario()))
+    assert result.report_path is not None
+    report = RunReport.model_validate_json(
+        Path(result.report_path).read_text(encoding="utf-8")
+    )
+
+    report_root = tmp_path / "linked-root"
+    report_root.mkdir()
+    original_is_symlink = Path.is_symlink
+
+    def report_root_is_symlink(path: Path) -> bool:
+        return path == report_root or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", report_root_is_symlink)
+
+    with pytest.raises(ReportWriteError, match="symbolic link"):
+        RunReportWriter(report_root).write(report)
+
+
+def test_report_reader_rejects_symlinked_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = Agentrix(report_dir=tmp_path / "source")
+    app.register_agent("test-agent", lambda input_data, context: {"ok": True})
+    result = asyncio.run(app.run(make_scenario()))
+    assert result.report_path is not None
+    report_root = tmp_path / "linked-root"
+    report_root.mkdir()
+    run_directory = report_root / result.run_id
+    run_directory.mkdir()
+    (run_directory / "report.json").write_bytes(Path(result.report_path).read_bytes())
+    original_is_symlink = Path.is_symlink
+
+    def report_root_is_symlink(path: Path) -> bool:
+        return path == report_root or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", report_root_is_symlink)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        read_run_report(result.run_id, report_root)
+
+
+def test_report_artifacts_reject_symlinked_root_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = Agentrix(report_dir=tmp_path / "source")
+    app.register_agent("test-agent", lambda input_data, context: {"ok": True})
+    result = asyncio.run(app.run(make_scenario()))
+    assert result.report_path is not None
+    linked_parent = tmp_path / "linked-parent"
+    report_root = linked_parent / "reports"
+    run_directory = report_root / result.run_id
+    run_directory.mkdir(parents=True)
+    (run_directory / "report.json").write_bytes(Path(result.report_path).read_bytes())
+    original_is_symlink = Path.is_symlink
+
+    def parent_is_symlink(path: Path) -> bool:
+        return path == linked_parent or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", parent_is_symlink)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        read_run_report(result.run_id, report_root)
+    report = RunReport.model_validate_json(
+        Path(result.report_path).read_text(encoding="utf-8")
+    )
+    with pytest.raises(ReportWriteError, match="symbolic link"):
+        RunReportWriter(report_root).write(report)

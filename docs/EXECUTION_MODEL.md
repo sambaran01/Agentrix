@@ -22,11 +22,97 @@ Async timeouts use `asyncio.timeout` to request cooperative cancellation. Cancel
 ## Event envelope
 The M1.5 in-memory event record contains `event_id`, `run_id`, monotonic `sequence`, `event_type`, `tool_name`, `invocation_id`, optional `attempt_id`, optional `effect_id`, optional idempotency key, and safe error metadata. Fault events identify the configured behavior; limit events include the invocation number and configured limit. It has no persisted envelope or timestamp yet. Sequence number is authoritative for ordering inside a run; later serialized event formats must be versioned and redact payloads.
 
+## M2.1 recording lifecycle
+Recording is opt-in and observes only invocations made through the run's
+registered-tool boundary. A per-run capture assigns each interaction sequence at
+the same synchronous boundary where `tool.invoked` is appended, before any async
+lock wait; this preserves observed invocation order for concurrent callers.
+Terminal outcomes include read-only and mutating responses, idempotent replay,
+fault-injected timeout/service errors, handler errors, limit errors, and
+cancellation. The interaction's `effect_ids` are selected from committed ledger
+records by invocation ID, so a timeout-after-commit retains only real commits and
+an idempotent replay adds no effect evidence.
+
+`COMPLETE` means all calls begun through this managed boundary have a terminal
+record and capture limits omitted none. A tool still active when the session is
+sealed is marked unfinished and makes the recording `INCOMPLETE`; capture or
+artifact-write failure is `FAILED`. Assertion failure, agent failure, or timeout
+does not alone make a recording incomplete when all observed calls terminated.
+Completeness is not scenario success and does not imply all external agent work
+was observed or that redacted payloads can be replayed. Request/response payload
+availability is represented separately.
+
+New schema-v1 recordings also include canonical agent input and the
+`canonicalization_version`; both additions are optional for reading older
+recordings. Input uses the same sensitive-field redaction and payload limits as
+other captured JSON. Missing or unavailable input is readable but cannot replay.
+
+## M2.2 replay lifecycle
+Replay first validates the recording, requires `COMPLETE` capture, supported
+canonicalization, and available exact inputs/requests/keys/successful responses.
+It then resolves the recorded agent identifier and invokes it with a replay-only
+`ToolAccess`. A single lock-protected cursor consumes the contiguous recorded
+sequence; tool name, canonical arguments, and idempotency key must match before
+the recorded response/error is returned. A mismatch permanently poisons the
+cursor, and a successful agent return with unused expected calls is divergence.
+Concurrent calls are ordered by managed-boundary arrival; execution scheduler
+order is not promised deterministic.
+
+`ReplayResult` distinguishes `REPLAYED`, `DIVERGED`, and `AGENT_ERROR`. Replayed
+timeout/service/handler errors are raised in typed tool-error classes so agents
+can handle them as in normal runs. The replay boundary does not invoke registered
+handlers, make new effects, mutate a simulation state, or restore historical
+effects. Historical effect IDs are reported separately; final state and scenario
+assertions cannot be reconstructed from M2.1 recordings. Replay does not apply
+the source timeout limit, and cancellation of async agent code is cooperative;
+synchronous agents that block the event loop cannot be stopped safely.
+
 ## Typical tool sequence
 `tool.invoked → tool.attempt_started → [tool.effect_committed] → tool.response | tool.error`.
 Before-execution timeouts and simulated service errors terminate at `tool.error` without invoking the handler. `timeout_after_commit` emits any actual effect before timeout error and no success response. A retry has a distinct attempt ID and may create a second effect unless the simulated provider recognizes the same idempotency key.
 
 `max_tool_calls` counts invocations at the registered tool boundary, not handler attempts. Every request through that boundary consumes budget, including failures, injected faults, and idempotent replays. An over-limit request gets an invocation plus a limit error and no attempt; direct external calls are unobserved and outside this limit.
+
+## M2.4 LangGraph execution
+`LangGraphAgent` adapts a compiled graph's public asynchronous `ainvoke` to the
+existing Agentrix callable protocol. Each run receives a deep-copied initial
+state merged with the scenario-derived mapped input and a deep-copied config;
+Agentrix does not reuse graph state between runs. Input/output mappers are
+explicit and do not assume a `messages` key. LangGraph nodes can access
+`ExecutionContext` through the public graph `context`/`Runtime` interface or use
+`make_agentrix_tools()` with a `ToolNode`; wrappers resolve context from the
+current invocation, not a process-global variable.
+
+The adapter propagates graph exceptions and cancellation. Existing runner
+timeouts still use cooperative async cancellation and do not undo effects that
+already committed. Non-null external checkpointers are rejected; Agentrix cannot
+isolate, reset, or audit a user's external checkpoint store. Graph-internal
+transitions are not recorded. The existing interaction recorder, sequential
+strict replay cursor, and regression engine observe only managed-tool calls.
+
+## M2.5 model and retrieval calls
+`ExecutionContext.models.generate(provider_name, request)` and
+`ExecutionContext.retrievers.search(retriever_name, request)` are separate
+managed boundaries in the same per-run session as simulated tools. Calls receive
+their own boundary identifier and operation (`model/generate` or
+`retriever/search`), consume the matching per-run call budget, and use the same
+run-local deterministic fault schedule. Model inference and retrieved documents
+are observations, not committed business effects. Retrieval IDs exposed to the
+citation assertion are the actual document IDs returned through the managed
+retriever.
+
+The managed service session serializes provider/retriever dispatch within a run
+after assigning the capture sequence at boundary entry. For concurrent calls,
+that observed entry order is the recording order; no deterministic cross-run or
+task-scheduler order is guaranteed. Cancellation propagates through the async
+boundary. Provider errors are converted to safe typed errors; cancellation is
+not interpreted as a valid model response. Request, response, and retrieval
+payloads have strict 256 KiB bounds. `max_model_calls` and
+`max_retrieval_calls` count managed requests, including injected faults and
+rejected over-limit requests; direct agent calls bypassing these APIs are not
+covered. The `partial_results` fixture fault returns the first floor-half of
+the configured documents (zero documents when the fixture has only one), and
+is recorded as a distinct injected observation from `empty_results`.
 
 ## M3 workflow lifecycle
 States: `CREATED`, `QUEUED`, `RUNNING`, `WAITING`, `RETRYING`, `COMPLETED`, `FAILED`, `CANCELLED`.

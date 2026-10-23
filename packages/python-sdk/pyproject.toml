@@ -5,12 +5,19 @@ description = "Local-first reliability testing for AI agents."
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7", "typer>=0.12,<1"]
 
+[project.optional-dependencies]
+langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.6,<2"]
+openai = ["openai>=3.0,<4"]
+
 [project.scripts]
 agentrix = "agentrix.cli:main"
 
 [project.entry-points."agentrix.agents"]
 unsafe-refund = "agentrix.examples.refund_agents:register_unsafe_refund"
 safe-refund = "agentrix.examples.refund_agents:register_safe_refund"
+langgraph-unsafe-refund = "agentrix.examples.langgraph_refund:register_langgraph_unsafe_refund"
+langgraph-safe-refund = "agentrix.examples.langgraph_refund:register_langgraph_safe_refund"
+support-policy-rag = "agentrix.examples.support_policy_rag:register_support_policy_rag"
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14"]

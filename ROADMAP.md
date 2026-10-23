@@ -19,13 +19,21 @@
 - [x] M1.5 Deterministic fault injection and registered-tool invocation limits. Local checks pass: fault occurrence/reset, timeout/effect ordering, retries/idempotency, sync/async/concurrent calls, Ruff, format, mypy, CLI smoke checks, and pytest (95 passed); `uv sync` unavailable in the shell.
 - [x] M1.6 Deterministic assertions and JSON run reports under `.agentrix/runs/`. Local checks pass: effect-ledger counting, strict final-state comparison, status classification, redaction, bounded atomic report persistence, Ruff, mypy, and pytest (109 passed); `uv` is unavailable in the shell.
 - [x] M1.7 End-to-end refund examples, CLI `test`/`report`, nonzero failure exit code, docs, local tests, and Python CI gates. Local checks pass; hosted CI pending.
-**Exit:** Valid/invalid scenario checks; refund happy-path and timeout-after-commit tests; duplicate-effect assertion catches a real duplicate; local lint/type/tests and CLI E2E tests pass. `uv sync` is unverified in this environment because `uv` is unavailable; hosted CI status remains pending.
-**Risks:** Framework tool interception; ambiguous timeout semantics; non-deterministic reference agent. **Deferred:** LLM replay, Rust durable infrastructure, PostgreSQL, dashboard, remote workers.
+**Exit:** Valid/invalid scenario checks; refund happy-path and timeout-after-commit tests; duplicate-effect assertion catches a real duplicate; local lint/type/tests and CLI E2E tests pass. Final audit passed 123 tests, verified clean locked uv synchronization, and ran both demos and report reads from a freshly installed wheel; hosted CI status remains pending.
+**Risks:** Framework tool interception, optional cooperative limits, and nondeterminism in developer-provided agents. **Deferred:** LLM replay, Rust durable infrastructure, PostgreSQL, dashboard, remote workers.
 
-## M2 — Recording, replay, regression [NOT STARTED]
-**Tasks:** event envelopes and capture hooks; strict model/tool replay with missing-record failure; divergence detection; run comparison; prompt/model/scenario version association; optional LangGraph adapter; regression CLI.
-**Exit:** A captured failing run replays with no live calls; changing an agent decision produces a reported divergence; regression suite fails CI on deterministic assertion regression.
-**Risks:** incomplete adapter capture; privacy leakage. **Deferred:** durable coordinator.
+## M2 — Recording, replay, regression [COMPLETE LOCALLY; HOSTED CI PENDING]
+**Tasks:**
+- [x] M2.1 Versioned execution recording and managed-tool capture. Local acceptance checks pass: safe/unsafe CLI runs, ordered interaction/effect evidence, bounded canonical JSON, redaction, atomic persistence, and the full Python quality suite.
+- [x] M2.2 Strict recorded interaction replay. Local acceptance checks pass: exact unsafe-refund replay with 2 historical effects and no handler calls; safe-refund replay fails closed on redacted idempotency keys; divergence, typed outcomes, reader safety, Ruff, mypy, and pytest (187 passed).
+- [x] M2.3 Strict-replay regression comparison and drift detection. Local acceptance checks pass: exact/divergent interactions, output diff/type/missing-value checks, unavailable assertion/state evidence, CLI status/JSON, Ruff, mypy, and pytest (213 passed).
+- [x] M2.4 Optional native LangGraph adapter using Agentrix-managed tools, faults, recording, replay, and regression. Local acceptance checks pass: optional core dependency boundary, state isolation, managed ToolNode calls, safe/unsafe refund demos, recording/replay/regression, Ruff, mypy, and pytest.
+- [x] M2.5 LLM provider/retrieval managed boundaries, deterministic offline RAG testing, provider fault injection, recording, strict replay, and regression evidence. Local acceptance checks pass: core-only imports, mocked OpenAI adapter, grounded/insufficient-evidence RAG CLI runs, schema-v2 capture, strict replay, regression MATCH, Ruff, mypy, and pytest (291 passed).
+- [x] M2.6 End-to-end integration hardening, acceptance testing, security review, clean packaging/installed CLI verification, and CI readiness. Local checks pass; hosted CI is not verified (GitHub Actions API returned 404 under the available connection).
+**Exit:** Offline refund, recording/replay/regression, LangGraph, and RAG acceptance workflows pass; strict replay remains fail-closed; clean core/all-extras wheel installations and installed CLI are verified; package checks, Python quality checks, and documentation links pass; no unresolved P0/P1 defects remain. Hosted CI status is tracked separately.
+**Risks:** prompt/document privacy, name-based redaction gaps, trusted plugins and direct network calls outside managed boundaries, provider API drift, and unavailable redacted captures. **Deferred:** durable coordinator.
+
+**Deferred M2 follow-up:** Multi-run baseline management and broader prompt/model/scenario provenance comparison are not implemented by M2.6 and remain future work; this hardening milestone does not imply those capabilities exist.
 
 ## M3 — Durable workflow execution [NOT STARTED]
 **Tasks:** Rust durable execution engine using stable Rust, Tokio, Axum, SQLx, and PostgreSQL; legal state transitions; transactional task claims/leases with fencing; versioned HTTP/JSON Python worker protocol; checkpoint/retry/cancel/recovery; idempotency-aware action records; restart tests.

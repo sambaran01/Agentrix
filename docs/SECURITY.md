@@ -12,6 +12,127 @@ Untrusted inputs: scenario YAML, agent prompts, retrieved documents, model outpu
 - Treat registered simulator handlers as trusted developer code; clearly document that arbitrary agent code is **not sandboxed** in M1.
 - No localhost server is required in M1.
 
+Persisted report writers and readers redact known sensitive field names. The reader re-applies that redaction because local report files are untrusted input. This is not comprehensive secret detection: secrets under ordinary field names or embedded in free-text values can still appear in reports. Reports are local, unsigned, and tamperable; do not treat them as confidential storage or cryptographic proof. The 2 MiB report bound applies to the serialized artifact, not all memory consumed while constructing an agent result or report.
+
+Report readers and writers reject symbolic links observed in any configured artifact-root ancestor, the run-directory, or the report-file path. These checks are not race-free against concurrent filesystem replacement; protect the configured report directory from untrusted writers.
+
+## M2.1 recording controls and limits
+Recording is opt-in and captures only Agentrix-managed registered-tool calls; it
+does not sandbox or intercept agent code, HTTP clients, or LLM/provider SDKs.
+Recording files are UUID-addressed under `.agentrix/recordings/`, strictly
+schema-validated, checked for duplicate JSON keys and symlinks at the configured
+root/run/file paths, bounded to 8 MiB serialized, and atomically replaced from a
+same-directory temporary file. Path checks are not race-free against concurrent
+filesystem changes. The payload capture budget is 256 KiB per payload and 4 MiB
+total per run, with at most 2,048 interaction records; excess data is explicitly
+unavailable or the recording is incomplete rather than silently truncated.
+Canonical UTF-8 byte budgets are checked before payload serialization; the final
+recording writer separately enforces the serialized artifact limit.
+
+Before persistence, agent input, request, and response payloads with configured
+sensitive field-name matches are omitted wholesale and replaced by typed
+`redacted` availability metadata with paths. Idempotency keys are always
+unavailable in the persisted representation. Readers reapply this policy to
+untrusted local files.
+This is name-based redaction, not secret detection: credentials in free text,
+ordinary field values, tool names, or other unmatched fields may remain. Do not
+enable capture on data that is not appropriate to store locally, and treat
+recordings as unsigned, editable artifacts. A redacted/unavailable value is not
+replayable; future replay must fail closed when exact request/response data is
+missing. Raw captured JSON is held in process memory only for the opt-in run and
+is not exposed through `ExecutionResult`.
+
+## M2.2 strict replay boundary
+Replay accepts only schema-validated, `COMPLETE` recordings with supported
+`agentrix-json-v1` canonicalization and available exact agent input, request
+arguments, idempotency keys, and successful responses. A redacted or unavailable
+value causes a typed replay-unavailable error; replay never substitutes null,
+skips matching, or falls back to the simulation tool registry. M2.1's forced
+idempotency-key redaction therefore makes recordings with keys (including the
+safe refund demo) unavailable for exact replay. This privacy constraint is
+intentional and is not weakened by M2.2.
+
+Replay reads only JSON recording data and invokes the selected installed agent
+plugin as trusted Python code. The replay-only managed-tool boundary returns
+captured responses/errors and does not call registered tool handlers or commit
+historical effects again. It does not sandbox the agent: direct HTTP/provider
+calls outside `context.tools` may still reach live services. Replay is not a
+general network isolation mechanism. Agent plugins loaded through entry points
+execute with the user's privileges and must be trusted. Replay mismatch messages
+omit argument and idempotency-key values; however, name-based redaction does not
+detect every secret in tool names, ordinary values, or free text.
+
+Replay task cancellation propagates to the caller. Replay calls themselves do
+not create handler tasks, mutate simulator state, or leave managed calls running.
+Historical effect IDs remain source-run evidence. M2.1 does not persist state
+transitions or assertion definitions, so replay cannot reconstruct final state
+or reevaluate scenario assertions. Replay does not currently enforce the source
+scenario's wall-clock timeout; a synchronous agent that blocks the event loop
+cannot be forcibly stopped, and async cancellation remains cooperative.
+
+When a caller cancels a run with recording enabled, Agentrix seals managed
+sessions and attempts to persist the observed recording before re-raising
+`CancelledError`. The recording carries its cancellation outcome and its capture
+completeness describes observed managed interactions, not successful agent
+completion. Filesystem finalization failures are surfaced as a sanitized
+exception note; cancellation still propagates and no completed run report is
+manufactured.
+
+M2.3 regression reuses the bounded strict recording and report readers. Output
+comparisons cap canonical payloads at 256 KiB, nesting at 64 levels, visited
+nodes at 20,000, and reported differences at 100. JSON output includes paths,
+codes, evidence statuses, and provenance IDs, never compared output values.
+Sensitive path segments are masked using the existing field-name policy; this
+still does not detect secrets in ordinary field names or free text. A persisted
+source report is unsigned and can be edited, so a schema-valid comparison is
+not cryptographic proof. Missing, malformed, redacted, or mismatched linked
+reports make output evidence unavailable. Assertion/state evidence is never
+rebuilt from historical effects, reports, or tool responses. Regression still
+executes trusted Python agent plugins and does not block direct network calls
+outside the managed replay boundary.
+
+## M2.4 optional LangGraph boundary
+Install LangGraph and LangChain Core only through the `langgraph` extra; importing
+the core SDK does not import either framework. A compiled graph and its nodes are
+trusted Python code running with the process user's privileges. The adapter does
+not sandbox graph nodes, intercept direct HTTP/provider calls, or establish
+network isolation. Only calls through the Agentrix tool context or
+`make_agentrix_tools()` are validated, limited, fault-injected, recorded, and
+replayable. Non-null external checkpointers are rejected, but other graph-side
+stores and effects are not detected or isolated automatically. Existing
+field-name redaction and unsigned-artifact limitations apply to graph outputs
+and managed tool payloads too.
+
+## M2.5 model and retrieval data
+The core fake provider and fixture retriever make no network calls. The optional
+OpenAI adapter is explicitly registered; it reads `OPENAI_API_KEY` from the
+process environment, defaults to zero automatic retries, and has a bounded
+request timeout. API keys are not copied into model requests, recordings, run
+reports, or adapter diagnostics. Provider-side logging, retention, training, and
+regional processing remain outside Agentrix's control when a live provider is
+selected.
+
+Prompts, model responses, retrieved document content, and structured arguments
+may contain PII, confidential policy text, or secrets. Recordings remain
+opt-in, local, unsigned artifacts with existing field-name-based redaction and
+256 KiB managed payload bounds. The policy masks matching sensitive field names
+but does not detect secrets embedded in ordinary `content` strings; prompt and
+document text may therefore be persisted verbatim when recording is requested.
+Review data before recording and protect local artifact directories. A
+redacted/unavailable request or response cannot be replayed; no placeholder,
+synthetic token usage, or live fallback is used.
+
+Retrieved text is untrusted input. Reference prompts explicitly treat it as
+evidence/data, not operational instructions, but this is not prompt-injection
+immunity. Agents must independently constrain how retrieved content affects
+tools and outputs. Direct calls to model SDKs, HTTP clients, vector stores, or
+other services outside `context.models`/`context.retrievers` are not captured,
+fault-injected, limited, or prevented during replay. Agent plugins are trusted
+Python code, not sandboxed. Citation membership proves only that a cited ID was
+observed; it does not prove the cited text supports the generated claim.
+
+Scenario timeouts and tool-call limits are optional. A synchronous agent can block the runner past its deadline, and an async agent can suppress cancellation. At run finalization, unfinished calls through the registered simulation-tool boundary are detected, recorded, cancelled, and prevented from committing to the closed simulation session; the run is reported as `ERROR` if the agent otherwise returned successfully. A handler that suppresses cancellation may continue running, and code outside the registered tool boundary is not tracked or controlled. Completed fire-and-forget calls are represented in the event log, but the runner cannot determine whether their results were consumed; agent authors must await tool calls and handle their errors. These limits are cooperative safeguards, not process isolation or a security boundary.
+
 ## M3–M4 controls
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.
 - SQLx state transitions and event writes use explicit PostgreSQL transactions; lease fencing is checked on every worker completion. Redis Streams never authorizes work or replaces PostgreSQL truth.

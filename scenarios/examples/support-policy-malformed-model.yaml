@@ -1,0 +1,19 @@
+schema_version: 1
+id: support-policy-malformed-model-001
+agent: support-policy-rag
+input:
+  query: "Is this order eligible for a refund under the current policy?"
+simulation:
+  initial_state: {}
+  faults:
+    - target_type: model
+      target: offline
+      occurrence: 1
+      behavior: malformed_output
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: answered
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1

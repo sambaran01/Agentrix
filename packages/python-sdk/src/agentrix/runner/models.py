@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agentrix.adapters.context import AgentOutput
 from agentrix.evaluation.models import AssertionResult
+from agentrix.recording.models import RecordingCompleteness, RecordingFailure
 from agentrix.scenarios.models import JsonObject
 from agentrix.simulation.effects import EffectRecord
 from agentrix.simulation.events import SimulationEvent
@@ -35,6 +36,7 @@ class ExecutionErrorCode(StrEnum):
     INVALID_OUTPUT = "invalid_output"
     TIMEOUT = "timeout"
     REPORT_WRITE_FAILED = "report_write_failed"
+    UNFINISHED_TOOL_CALLS = "unfinished_tool_calls"
 
 
 class ExecutionError(BaseModel):
@@ -64,5 +66,11 @@ class ExecutionResult(BaseModel):
     simulation_state: JsonObject = Field(default_factory=dict)
     effects: tuple[EffectRecord, ...] = ()
     events: tuple[SimulationEvent, ...] = ()
+    managed_call_counts: dict[str, int] = Field(default_factory=dict)
+    retrieved_document_ids: tuple[str, ...] = ()
     report_path: str | None = None
     report_error: ExecutionError | None = None
+    recording_id: str | None = None
+    recording_path: str | None = None
+    recording_completeness: RecordingCompleteness | None = None
+    recording_error: RecordingFailure | None = None

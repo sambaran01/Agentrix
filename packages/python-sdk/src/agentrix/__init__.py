@@ -2,7 +2,7 @@
 
 __version__ = "0.1.0"
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -21,6 +21,78 @@ from agentrix.adapters import (
 )
 from agentrix.adapters.protocols import AgentCallable
 from agentrix.evaluation import AssertionResult
+from agentrix.managed import (
+    DeterministicFakeProvider,
+    DuplicateModelProviderError,
+    DuplicateRetrieverError,
+    FixtureRetriever,
+    GenerationParameters,
+    MalformedModelResponseError,
+    MalformedRetrievalResponseError,
+    ManagedCallError,
+    ManagedCallLimitError,
+    ModelMessage,
+    ModelProvider,
+    ModelProviderError,
+    ModelProviderRegistry,
+    ModelRequest,
+    ModelResponse,
+    ModelToolCall,
+    ModelToolDefinition,
+    OpenAIProvider,
+    OptionalProviderDependencyError,
+    ProviderConfigurationError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+    RetrievalDocument,
+    RetrievalError,
+    RetrievalRequest,
+    RetrievalResponse,
+    RetrievalTimeoutError,
+    Retriever,
+    RetrieverConfigurationError,
+    RetrieverRegistry,
+    TokenUsage,
+)
+from agentrix.recording import (
+    CapturedPayload,
+    Recording,
+    RecordingCompleteness,
+    RecordingErrorDetails,
+    RecordingExecutionMetadata,
+    RecordingFailure,
+    RecordingInteraction,
+    RecordingInvocationOutcome,
+    RecordingOutcome,
+    RecordingReadError,
+    RecordingRunStatus,
+    RecordingWriteError,
+)
+from agentrix.recording.reader import read_recording
+from agentrix.regression import (
+    ComparisonStatus,
+    EvidenceCategory,
+    EvidenceComparison,
+    EvidenceStatus,
+    RegressionDiagnostic,
+    RegressionDifference,
+    RegressionError,
+    RegressionResult,
+    RegressionRunner,
+)
+from agentrix.replay import (
+    ReplayError,
+    ReplayFailure,
+    ReplayIncompleteError,
+    ReplayMismatch,
+    ReplayMismatchError,
+    ReplayOutcome,
+    ReplayRecordedServiceError,
+    ReplayRecordedTimeoutError,
+    ReplayRecordedToolError,
+    ReplayResult,
+    ReplayUnavailableError,
+)
 from agentrix.reports import RunReport
 from agentrix.runner import (
     ExecutionError,
@@ -60,10 +132,27 @@ from agentrix.simulation.reference_tools import (
 class Agentrix:
     """Composable facade for registered agents and local scenario runs."""
 
-    def __init__(self, *, report_dir: str | Path = Path(".agentrix/runs")) -> None:
+    def __init__(
+        self,
+        *,
+        report_dir: str | Path = Path(".agentrix/runs"),
+        recording_dir: str | Path = Path(".agentrix/recordings"),
+    ) -> None:
         self.agents = AgentRegistry()
         self.tools = ToolRegistry()
-        self.runner = LocalRunner(self.agents, self.tools, report_dir=report_dir)
+        self.model_providers = ModelProviderRegistry()
+        self.retrievers = RetrieverRegistry()
+        self.runner = LocalRunner(
+            self.agents,
+            self.tools,
+            self.model_providers,
+            self.retrievers,
+            report_dir=report_dir,
+            recording_dir=recording_dir,
+        )
+        self.regression_runner = RegressionRunner(
+            self.agents, recording_dir=recording_dir, report_dir=report_dir
+        )
 
     def register_agent(self, name: str, agent: Agent) -> None:
         """Register a synchronous or asynchronous Python agent by unique name."""
@@ -84,6 +173,14 @@ class Agentrix:
         """Register a strict Pydantic-validated simulated tool handler."""
         self.tools.register(name, arguments_model, handler, idempotent=idempotent)
 
+    def register_model_provider(self, name: str, provider: ModelProvider) -> None:
+        """Register one explicitly selected model provider implementation."""
+        self.model_providers.register(name, provider)
+
+    def register_retriever(self, name: str, retriever: Retriever) -> None:
+        """Register one explicitly selected retrieval implementation."""
+        self.retrievers.register(name, retriever)
+
     def register_reference_tools(self, *, idempotent_refunds: bool = False) -> None:
         """Register deterministic order lookup and refund tools."""
         _register_reference_tools(self.tools, idempotent_refunds=idempotent_refunds)
@@ -93,9 +190,25 @@ class Agentrix:
         scenario: Scenario,
         *,
         tool_handles: Mapping[str, ToolHandle] | None = None,
+        record: bool = False,
     ) -> ExecutionResult:
-        """Run the agent, evaluate assertions, and persist a versioned report."""
-        return await self.runner.run(scenario, tool_handles=tool_handles)
+        """Run a scenario; optionally capture managed tool interactions."""
+        return await self.runner.run(scenario, tool_handles=tool_handles, record=record)
+
+    async def replay(self, recording_id: str) -> ReplayResult:
+        """Replay the recorded agent using only captured managed interactions."""
+        return await self.runner.replay(recording_id)
+
+    async def regress(
+        self,
+        recording_id: str,
+        *,
+        required_categories: Collection[EvidenceCategory] | None = None,
+    ) -> RegressionResult:
+        """Strictly replay and compare available evidence with the source run."""
+        return await self.regression_runner.regress(
+            recording_id, required_categories=required_categories
+        )
 
 
 __all__ = [
@@ -105,11 +218,23 @@ __all__ = [
     "AgentRegistrationError",
     "AgentRegistry",
     "Agentrix",
+    "DeterministicFakeProvider",
+    "DuplicateModelProviderError",
+    "DuplicateRetrieverError",
+    "FixtureRetriever",
+    "GenerationParameters",
+    "MalformedModelResponseError",
+    "MalformedRetrievalResponseError",
     "AssertionResult",
+    "CapturedPayload",
+    "ComparisonStatus",
     "DuplicateAgentError",
     "DuplicateToolError",
     "EffectProposal",
     "EffectRecord",
+    "EvidenceCategory",
+    "EvidenceComparison",
+    "EvidenceStatus",
     "ExecutionContext",
     "ExecutionError",
     "ExecutionErrorCode",
@@ -120,8 +245,58 @@ __all__ = [
     "JsonObject",
     "JsonValue",
     "LocalRunner",
+    "ManagedCallError",
+    "ManagedCallLimitError",
+    "ModelMessage",
+    "ModelProvider",
+    "ModelProviderError",
+    "ModelProviderRegistry",
+    "ModelRequest",
+    "ModelResponse",
+    "ModelToolCall",
+    "ModelToolDefinition",
+    "OpenAIProvider",
+    "OptionalProviderDependencyError",
     "RunStatus",
     "RunReport",
+    "Recording",
+    "RecordingCompleteness",
+    "RecordingErrorDetails",
+    "RecordingExecutionMetadata",
+    "RecordingFailure",
+    "RecordingInvocationOutcome",
+    "RecordingInteraction",
+    "RecordingOutcome",
+    "RecordingRunStatus",
+    "RecordingReadError",
+    "RecordingWriteError",
+    "ReplayError",
+    "ReplayFailure",
+    "ReplayIncompleteError",
+    "ReplayMismatch",
+    "ReplayMismatchError",
+    "ReplayOutcome",
+    "ReplayRecordedServiceError",
+    "ReplayRecordedTimeoutError",
+    "ReplayRecordedToolError",
+    "ReplayResult",
+    "ReplayUnavailableError",
+    "ProviderConfigurationError",
+    "ProviderRateLimitError",
+    "ProviderTimeoutError",
+    "RetrievalDocument",
+    "RetrievalError",
+    "RetrievalRequest",
+    "RetrievalResponse",
+    "RetrieverConfigurationError",
+    "RetrievalTimeoutError",
+    "Retriever",
+    "RetrieverRegistry",
+    "RegressionDiagnostic",
+    "RegressionDifference",
+    "RegressionError",
+    "RegressionResult",
+    "RegressionRunner",
     "SimulatedServiceError",
     "Scenario",
     "ScenarioValidationError",
@@ -140,6 +315,8 @@ __all__ = [
     "ToolRegistry",
     "ToolHandle",
     "ToolTimeoutError",
+    "TokenUsage",
     "__version__",
     "load_scenario",
+    "read_recording",
 ]

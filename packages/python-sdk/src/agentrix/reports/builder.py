@@ -14,6 +14,16 @@ from agentrix.scenarios.models import Scenario
 
 def build_run_report(result: ExecutionResult, scenario: Scenario) -> RunReport:
     assertions = tuple(_redact_assertion(assertion) for assertion in result.assertions)
+    uses_managed_evidence = (
+        scenario.limits.max_model_calls is not None
+        or scenario.limits.max_retrieval_calls is not None
+        or any(result.managed_call_counts.values())
+        or bool(result.retrieved_document_ids)
+        or any(
+            assertion.assertion_type in ("final_output", "citations_supported")
+            for assertion in result.assertions
+        )
+    )
     events = tuple(
         event.model_copy(
             update={
@@ -37,6 +47,7 @@ def build_run_report(result: ExecutionResult, scenario: Scenario) -> RunReport:
         for effect in result.effects
     )
     return RunReport(
+        report_schema_version=2 if uses_managed_evidence else 1,
         run_id=result.run_id,
         scenario_id=result.scenario_id,
         scenario_schema_version=scenario.schema_version,
@@ -51,8 +62,20 @@ def build_run_report(result: ExecutionResult, scenario: Scenario) -> RunReport:
         events=events,
         effects=effects,
         assertions=assertions,
+        managed_call_counts=(
+            result.managed_call_counts if uses_managed_evidence else None
+        ),
+        retrieved_document_ids=(
+            result.retrieved_document_ids if uses_managed_evidence else None
+        ),
         execution_limits=ReportExecutionLimits(
             max_tool_calls=scenario.limits.max_tool_calls,
+            max_model_calls=(
+                scenario.limits.max_model_calls if uses_managed_evidence else None
+            ),
+            max_retrieval_calls=(
+                scenario.limits.max_retrieval_calls if uses_managed_evidence else None
+            ),
             timeout_seconds=scenario.limits.timeout_seconds,
         ),
         error=result.error,
@@ -76,4 +99,5 @@ def _redact_assertion(assertion: AssertionResult) -> AssertionResult:
         updates["path"] = tuple(
             "[REDACTED]" if is_sensitive_name(segment) else segment for segment in path
         )
+        updates["evidence_document_ids"] = None
     return assertion.model_copy(update=updates)

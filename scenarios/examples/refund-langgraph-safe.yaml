@@ -1,0 +1,26 @@
+schema_version: 1
+id: refund-langgraph-safe-001
+agent: langgraph-safe-refund
+input:
+  order_id: "123"
+  intent: refund
+simulation:
+  initial_state:
+    orders:
+      "123":
+        paid: true
+        refunded: false
+  faults:
+    - tool: refund_order
+      occurrence: 1
+      behavior: timeout_after_commit
+assertions:
+  - type: max_tool_effects
+    tool: refund_order
+    max: 1
+  - type: final_state
+    path: [orders, "123", refund_count]
+    equals: 1
+limits:
+  max_tool_calls: 10
+  timeout_seconds: 10

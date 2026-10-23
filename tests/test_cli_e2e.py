@@ -50,6 +50,15 @@ def test_reference_agents_are_declared_as_installable_entry_points() -> None:
     assert entry_points[plugins.AGENT_ENTRY_POINT_GROUP] == {
         "unsafe-refund": "agentrix.examples.refund_agents:register_unsafe_refund",
         "safe-refund": "agentrix.examples.refund_agents:register_safe_refund",
+        "langgraph-unsafe-refund": (
+            "agentrix.examples.langgraph_refund:register_langgraph_unsafe_refund"
+        ),
+        "langgraph-safe-refund": (
+            "agentrix.examples.langgraph_refund:register_langgraph_safe_refund"
+        ),
+        "support-policy-rag": (
+            "agentrix.examples.support_policy_rag:register_support_policy_rag"
+        ),
     }
 
 
@@ -162,6 +171,82 @@ def test_report_command_displays_report_and_json_output(
     assert "PASSED" in human.output
     assert "refund_order" in human.output
     assert json.loads(machine.output)["run_id"] == run_id
+
+
+def test_report_command_redacts_sensitive_fields_from_modified_reports(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _install_entry_points(monkeypatch, "safe-refund")
+    scenario_path = REPOSITORY_ROOT / "scenarios/examples/refund-safe.yaml"
+    execution = runner.invoke(
+        app, ["test", str(scenario_path), "--runs-dir", str(tmp_path)]
+    )
+    report_path = _report_path(execution.output, tmp_path)
+    run_id = report_path.parent.name
+    document = json.loads(report_path.read_text(encoding="utf-8"))
+    document["agent_output"]["api_token"] = "output-secret"
+    document["final_state"]["api_key"] = "state-secret"
+    document["events"][0]["metadata"]["password"] = "event-secret"
+    document["effects"][0]["metadata"]["client_secret"] = "effect-secret"
+    document["effects"][0]["idempotency_key"] = "idempotency-secret"
+    assertion = document["assertions"][1]
+    assertion["path"] = ["profile", "ssn"]
+    assertion["expected"] = "expected-secret"
+    assertion["observed"] = "observed-secret"
+    assertion["message"] = "ssn assertion-secret"
+    report_path.write_text(json.dumps(document), encoding="utf-8")
+
+    result = runner.invoke(
+        app, ["report", run_id, "--runs-dir", str(tmp_path), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert all(
+        secret not in result.output
+        for secret in (
+            "output-secret",
+            "state-secret",
+            "event-secret",
+            "effect-secret",
+            "idempotency-secret",
+            "expected-secret",
+            "observed-secret",
+            "assertion-secret",
+        )
+    )
+    redacted_report = json.loads(result.output)
+    assert redacted_report["agent_output"]["api_token"] == "[REDACTED]"
+    assert redacted_report["final_state"]["api_key"] == "[REDACTED]"
+    assert redacted_report["events"][0]["metadata"]["password"] == "[REDACTED]"
+    assert redacted_report["effects"][0]["metadata"]["client_secret"] == "[REDACTED]"
+    assert redacted_report["effects"][0]["idempotency_key"] == "[REDACTED]"
+    assert redacted_report["assertions"][1]["path"] == ["profile", "[REDACTED]"]
+    assert redacted_report["assertions"][1]["expected"] == "[REDACTED]"
+    assert redacted_report["assertions"][1]["observed"] == "[REDACTED]"
+    assert redacted_report["assertions"][1]["message"] == "Assertion details redacted."
+
+
+def test_report_command_rejects_inconsistent_run_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _install_entry_points(monkeypatch, "safe-refund")
+    scenario_path = REPOSITORY_ROOT / "scenarios/examples/refund-safe.yaml"
+    execution = runner.invoke(
+        app, ["test", str(scenario_path), "--runs-dir", str(tmp_path)]
+    )
+    report_path = _report_path(execution.output, tmp_path)
+    document = json.loads(report_path.read_text(encoding="utf-8"))
+    document["invocation_outcome"] = "error"
+    document["status"] = "PASSED"
+    report_path.write_text(json.dumps(document), encoding="utf-8")
+
+    result = runner.invoke(
+        app, ["report", report_path.parent.name, "--runs-dir", str(tmp_path)]
+    )
+
+    assert result.exit_code == 2
+    assert "does not match schema" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_report_rejects_unsafe_run_ids_and_missing_reports(tmp_path: Path) -> None:

@@ -2,11 +2,15 @@
 
 import json
 from pathlib import Path
+from typing import cast
 
 from pydantic import ValidationError
 
+from agentrix.artifacts import contains_symlink_component
 from agentrix.reports.models import RunReport
+from agentrix.reports.redaction import redact_report
 from agentrix.reports.writer import MAX_REPORT_BYTES, is_canonical_run_id
+from agentrix.scenarios.models import JsonObject
 
 
 class ReportReadError(ValueError):
@@ -28,14 +32,15 @@ def read_run_report(
     *,
     max_report_bytes: int = MAX_REPORT_BYTES,
 ) -> RunReport:
-    """Read and validate a bounded schema-v1 report without loading code."""
+    """Read and validate supported bounded report schemas without loading code."""
     if not is_canonical_run_id(run_id):
         raise ReportReadError("Invalid run ID; expected a canonical UUID.")
     if type(max_report_bytes) is not int or max_report_bytes <= 0:
         raise ValueError("max_report_bytes must be a positive integer")
-    run_directory = Path(report_dir) / run_id
+    root = Path(report_dir)
+    run_directory = root / run_id
     path = run_directory / "report.json"
-    if run_directory.is_symlink() or path.is_symlink():
+    if contains_symlink_component(path):
         raise ReportReadError("Run report path must not be a symbolic link.")
     try:
         with path.open("rb") as report_file:
@@ -54,14 +59,25 @@ def read_run_report(
     if not isinstance(document, dict):
         raise ReportReadError("Run report must contain a JSON object.")
     version = document.get("report_schema_version")
-    if type(version) is not int or version != 1:
+    if type(version) is not int or version not in (1, 2):
         raise ReportReadError(
-            "Unsupported report schema version; this CLI reads version 1."
+            "Unsupported report schema version; this CLI reads versions 1 and 2."
         )
     try:
         report = RunReport.model_validate_json(payload)
     except (RecursionError, ValidationError):
-        raise ReportReadError("Run report does not match schema version 1.") from None
+        raise ReportReadError(
+            "Run report does not match schema version or declared shape."
+        ) from None
     if report.run_id != run_id:
         raise ReportReadError("Run report ID does not match its requested path.")
-    return report
+    try:
+        redacted_document = redact_report(
+            cast(JsonObject, report.model_dump(mode="json"))
+        )
+        redacted_payload = json.dumps(redacted_document, allow_nan=False)
+        return RunReport.model_validate_json(redacted_payload)
+    except (RecursionError, TypeError, ValueError, ValidationError):
+        raise ReportReadError(
+            "Run report does not match schema version or declared shape."
+        ) from None

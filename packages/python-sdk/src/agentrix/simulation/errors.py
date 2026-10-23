@@ -20,6 +20,7 @@ class ToolErrorCode(StrEnum):
     INJECTED_TIMEOUT = "injected_timeout"
     SIMULATED_SERVICE_ERROR = "simulated_service_error"
     TOOL_CALL_LIMIT_EXCEEDED = "tool_call_limit_exceeded"
+    SESSION_CLOSED = "session_closed"
 
 
 class ToolExecutionError(RuntimeError):

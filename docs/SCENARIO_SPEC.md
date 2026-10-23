@@ -41,7 +41,7 @@ limits:
 - `input`: required JSON-compatible object.
 - `simulation`: required object, containing `initial_state` object and optional `faults` list.
 - `assertions`: required nonempty list of typed discriminated unions.
-- `limits`: optional object; positive bounds for registered-tool invocations and wall time.
+- `limits`: optional object; positive bounds for tool, model, retrieval, and wall-time limits. `max_model_calls` and `max_retrieval_calls` count each request crossing their managed boundary, including injected failures and calls rejected after the limit; direct unmanaged provider/retriever calls are outside these budgets.
 
 For the CLI, `agent` selects an installed Python registration function from the `agentrix.agents` entry-point group by exact name. `validate` checks only the scenario contract; it does not import or resolve this plugin. SDK applications retain explicit in-process `register_agent()` semantics. Scenario YAML never contains a module path or Python expression.
 
@@ -55,9 +55,25 @@ For the CLI, `agent` selects an installed Python registration function from the 
 
 An attempt is counted when a registered tool dispatch begins, including attempts skipped by a configured fault. Invalid arguments, unknown tools, and idempotent cache hits do not dispatch attempts. Agent retries are separate attempts. Fault rules are run-local and counters reset for every run. Reject contradictory faults targeting the same tool/occurrence unless a future priority scheme is versioned.
 
+Schema v1 also accepts `target_type: model` and `target_type: retriever`.
+Model behaviors are `provider_timeout`, `provider_error`, `rate_limit`,
+`malformed_output`, and `empty_response`; retrieval behaviors are
+`retrieval_timeout`, `empty_results`, `partial_results`, `stale_document`,
+`malformed_response`, and `backend_error`. Their 1-based occurrence counters are
+per registered provider/retriever identifier and run. Faults never fabricate a
+provider response or a missing source document. `empty_response` and
+`empty_results` are explicit injected observations, and `stale_document` uses
+only an explicitly registered stale fixture. `partial_results` returns the
+first floor-half of the fixture response; a one-document response therefore
+produces an empty subset, while remaining distinct in the recording from an
+injected `empty_results` fault. Model inference/retrieval are not business
+effects.
+
 ## Assertions
 - `max_tool_effects`: `tool` and nonnegative `max`; count committed effects, not attempts.
 - `final_state`: `path` array of string keys, `equals` JSON-compatible value; path missing is a failed assertion, not equal to null.
+- `final_output`: compare a nested structured agent-output path with a JSON value.
+- `citations_supported`: check that output citation IDs occur among documents observed through the managed retrieval boundary. This validates references only; it does not prove factual grounding or semantic correctness.
 - Assertion comparison is recursive and type-strict: `true`, `1`, and `1.0` are distinct values. No coercion or expression evaluation is performed.
 - A run is `PASSED` only when the agent returns valid JSON output and every assertion passes. Assertion results on an error or timed-out run remain diagnostic and cannot make the run pass.
 - Future additions (new schema version or documented compatible extension): tool call order, policies, retrieval metrics.
@@ -69,4 +85,4 @@ Every run deep-copies initial state. Simulator tool handlers are registered in P
 An unsafe refund agent may retry after timeout. If the mock payment provider accepts duplicate non-idempotent requests, two commits must be recorded and the assertion must fail. A provider supporting idempotency keys may return the prior result without a second commit. The simulator must model both behaviors explicitly.
 
 ## Versioning
-Persist scenario version in run report. Reject unknown major versions. Changes to fault timing, path interpretation, or effect accounting require a documented schema version/migration.
+Persist scenario version in run report. Reject unknown major versions. Changes to fault timing, path interpretation, or effect accounting require a documented schema version/migration. Managed model and retrieval payloads are strict JSON and bounded to 256 KiB; model message/tool counts and retrieval result counts are bounded as well.

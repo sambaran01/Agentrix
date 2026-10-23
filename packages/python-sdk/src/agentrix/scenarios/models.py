@@ -66,19 +66,77 @@ type AgentReference = Annotated[str, StringConstraints(min_length=1)]
 
 
 class Fault(ScenarioModel):
-    """A declarative fault rule; this model does not execute it."""
+    """A run-local fault target; legacy `tool` declarations remain supported."""
 
-    tool: str = Field(min_length=1)
+    tool: str | None = Field(default=None, min_length=1)
+    target_type: Literal["tool", "model", "retriever"] = "tool"
+    target: str | None = Field(default=None, min_length=1)
     occurrence: int = Field(gt=0)
     behavior: Literal[
-        "timeout_before_execution", "timeout_after_commit", "error_response"
+        "timeout_before_execution",
+        "timeout_after_commit",
+        "error_response",
+        "provider_timeout",
+        "provider_error",
+        "rate_limit",
+        "malformed_output",
+        "empty_response",
+        "retrieval_timeout",
+        "empty_results",
+        "partial_results",
+        "stale_document",
+        "malformed_response",
+        "backend_error",
     ]
 
-    @field_validator("tool")
+    @field_validator("tool", "target")
     @classmethod
-    def tool_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
+    def target_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
             raise ValueError("must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def target_and_behavior_must_match(self) -> "Fault":
+        if (self.tool is None) == (self.target is None):
+            raise ValueError("provide exactly one of legacy 'tool' or 'target'")
+        if self.target_type != "tool" and (
+            self.tool is not None or self.target is None
+        ):
+            raise ValueError(
+                "model and retriever faults require 'target' and target_type"
+            )
+        allowed = {
+            "tool": {
+                "timeout_before_execution",
+                "timeout_after_commit",
+                "error_response",
+            },
+            "model": {
+                "provider_timeout",
+                "provider_error",
+                "rate_limit",
+                "malformed_output",
+                "empty_response",
+            },
+            "retriever": {
+                "retrieval_timeout",
+                "empty_results",
+                "partial_results",
+                "stale_document",
+                "malformed_response",
+                "backend_error",
+            },
+        }
+        if self.behavior not in allowed[self.target_type]:
+            raise ValueError("fault behavior is not supported for this target_type")
+        return self
+
+    @property
+    def identifier(self) -> str:
+        value = self.tool if self.tool is not None else self.target
+        if value is None:
+            raise ValueError("fault target is missing")
         return value
 
 
@@ -96,16 +154,17 @@ class Simulation(ScenarioModel):
 
     @model_validator(mode="after")
     def fault_targets_must_not_conflict(self) -> "Simulation":
-        rules: dict[tuple[str, int], tuple[str, int]] = {}
+        rules: dict[tuple[str, str, int], tuple[str, int]] = {}
         for index, fault in enumerate(self.faults):
-            target = (fault.tool, fault.occurrence)
+            target = (fault.target_type, fault.identifier, fault.occurrence)
             previous = rules.get(target)
             if previous is not None and previous[0] != fault.behavior:
                 raise ValueError(
                     "conflicting fault rules at "
                     f"simulation.faults[{previous[1]}] and "
                     f"simulation.faults[{index}] target "
-                    f"{fault.tool!r} occurrence {fault.occurrence}"
+                    f"{fault.target_type} {fault.identifier!r} "
+                    f"occurrence {fault.occurrence}"
                 )
             rules[target] = (fault.behavior, index)
         return self
@@ -140,8 +199,40 @@ class FinalStateAssertion(ScenarioModel):
         return value
 
 
+class FinalOutputAssertion(ScenarioModel):
+    """Compare a JSON path in the agent's structured output."""
+
+    type: Literal["final_output"]
+    path: list[str] = Field(min_length=1)
+    equals: JsonValue
+
+    @field_validator("equals", mode="before")
+    @classmethod
+    def expected_value_must_be_json(cls, value: object) -> object:
+        _validate_json_value(value, "assertions.equals", set())
+        return value
+
+
+class CitationsSupportedAssertion(ScenarioModel):
+    """Ensure reported citation IDs came from this run's retrieval results."""
+
+    type: Literal["citations_supported"]
+    path: list[str] = Field(min_length=1)
+    require_citation: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def path_segments_must_not_be_blank(cls, value: list[str]) -> list[str]:
+        if any(not segment.strip() for segment in value):
+            raise ValueError("path segments must not be blank")
+        return value
+
+
 Assertion = Annotated[
-    MaxToolEffectsAssertion | FinalStateAssertion,
+    MaxToolEffectsAssertion
+    | FinalStateAssertion
+    | FinalOutputAssertion
+    | CitationsSupportedAssertion,
     Field(discriminator="type"),
 ]
 
@@ -150,6 +241,8 @@ class ExecutionLimits(ScenarioModel):
     """Optional execution bounds for a local scenario run."""
 
     max_tool_calls: int | None = Field(default=None, gt=0)
+    max_model_calls: int | None = Field(default=None, gt=0)
+    max_retrieval_calls: int | None = Field(default=None, gt=0)
     timeout_seconds: int | float | None = None
 
     @field_validator("max_tool_calls", mode="before")
@@ -157,6 +250,13 @@ class ExecutionLimits(ScenarioModel):
     def max_tool_calls_must_not_be_null(cls, value: object) -> object:
         if value is None:
             raise ValueError("must be a positive integer when provided")
+        return value
+
+    @field_validator("max_model_calls", "max_retrieval_calls", mode="before")
+    @classmethod
+    def managed_limits_must_be_positive_when_set(cls, value: object) -> object:
+        if value is None:
+            return None
         return value
 
     @field_validator("timeout_seconds", mode="before")

@@ -1,0 +1,22 @@
+schema_version: 1
+id: support-policy-stale-001
+agent: support-policy-rag
+input:
+  query: "Is this order eligible for a refund under the current policy?"
+  expected_policy_version: v1
+simulation:
+  initial_state: {}
+  faults:
+    - target_type: retriever
+      target: support-policies
+      occurrence: 1
+      behavior: stale_document
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: insufficient_evidence
+  - type: citations_supported
+    path: [citations]
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1

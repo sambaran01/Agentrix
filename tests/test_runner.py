@@ -1,12 +1,14 @@
 import asyncio
+import json
 import time
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import cast
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
-from agentrix import Agentrix
+from agentrix import Agentrix, EffectProposal, ToolExecutionContext, ToolOutcome
 from agentrix.adapters import (
     AgentNotFoundError,
     DuplicateAgentError,
@@ -14,6 +16,7 @@ from agentrix.adapters import (
 )
 from agentrix.runner import ExecutionContext, InvocationOutcome, RunStatus
 from agentrix.scenarios import Scenario, load_scenario
+from agentrix.simulation.tools import SimulationSession
 
 
 def scenario_with_agent(agent: str = "support-agent", timeout: float = 1) -> Scenario:
@@ -380,6 +383,79 @@ def test_context_rejects_invalid_tool_handle_mapping() -> None:
 def test_context_rejects_invalid_run_metadata() -> None:
     with pytest.raises(ValueError, match="run_id"):
         ExecutionContext(run_id=cast("str", None), agent_name="agent")
+
+
+def test_detached_tool_call_cannot_commit_after_run_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Arguments(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+
+        value: int
+
+    app = Agentrix(report_dir=tmp_path)
+    started = asyncio.Event()
+    cancellation_seen = asyncio.Event()
+    release = asyncio.Event()
+    tool_tasks: list[asyncio.Task[dict[str, object]]] = []
+    sessions: list[SimulationSession] = []
+    original_snapshot_effects = SimulationSession.snapshot_effects
+
+    def capture_session(
+        session: SimulationSession,
+    ) -> tuple[object, ...]:
+        sessions.append(session)
+        return original_snapshot_effects(session)
+
+    monkeypatch.setattr(SimulationSession, "snapshot_effects", capture_session)
+
+    async def slow_tool(
+        arguments: Arguments, context: ToolExecutionContext
+    ) -> ToolOutcome:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await release.wait()
+        return ToolOutcome(
+            output={"ok": True},
+            effects=(EffectProposal(metadata={"value": arguments.value}),),
+        )
+
+    async def agent(
+        input_data: dict[str, object], context: ExecutionContext
+    ) -> dict[str, object]:
+        tool_tasks.append(asyncio.create_task(context.tools.call("slow_tool", value=1)))
+        await started.wait()
+        return {"scheduled": True}
+
+    app.register_tool("slow_tool", Arguments, slow_tool)
+    app.register_agent("support-agent", agent)
+
+    async def run_and_release() -> None:
+        result = await app.run(scenario_with_agent())
+
+        assert result.status is RunStatus.ERROR
+        assert result.invocation_outcome is InvocationOutcome.ERROR
+        assert result.error is not None
+        assert result.error.code == "unfinished_tool_calls"
+        assert result.effects == ()
+        assert result.events[-1].error_code == "session_closed"
+        assert result.report_path is not None
+        report = json.loads(Path(result.report_path).read_text(encoding="utf-8"))
+        assert report["status"] == "ERROR"
+        assert report["effects"] == []
+        assert len(sessions) == 1
+
+        await asyncio.sleep(0)
+        assert cancellation_seen.is_set()
+        release.set()
+        outcomes = await asyncio.gather(*tool_tasks, return_exceptions=True)
+        assert isinstance(outcomes[0], BaseException)
+        assert sessions[0].snapshot_effects() == ()
+
+    asyncio.run(run_and_release())
 
 
 def test_sync_agent_can_return_an_awaitable() -> None:

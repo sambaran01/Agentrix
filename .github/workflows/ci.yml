@@ -19,11 +19,19 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --locked --all-packages
+      - name: Verify core install without LangGraph
+        run: uv run python -c "import agentrix, sys; assert 'langgraph' not in sys.modules; assert 'langchain_core' not in sys.modules"
+      - run: uv run agentrix --help
+      - name: Install optional integration dependencies
+        run: uv sync --locked --all-packages --all-extras
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy packages/python-sdk/src
+      - name: Audit locked dependencies
+        run: uv audit --locked
       - run: uv run agentrix --help
       - run: uv run agentrix validate scenarios/examples/refund-safe.yaml
+      - run: uv run agentrix validate scenarios/examples/refund-langgraph-safe.yaml
       - run: uv run pytest tests/test_cli_e2e.py
       - name: Exercise installed CLI refund demos
         shell: bash
@@ -42,4 +50,119 @@ jobs:
           run_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Run ID: //p' | head -n 1)
           test -n "$run_id"
           uv run agentrix report "$run_id" --runs-dir .agentrix/runs
+      - name: Exercise installed LangGraph CLI, recording, replay, and regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          safe_output=$(uv run agentrix test scenarios/examples/refund-langgraph-safe.yaml --record --runs-dir .agentrix/runs --recordings-dir .agentrix/recordings)
+          printf '%s\n' "$safe_output"
+          safe_recording_id=$(printf '%s\n' "$safe_output" | sed -n 's/^Recording ID: //p' | head -n 1)
+          test -n "$safe_recording_id"
+          if unavailable_output=$(uv run agentrix replay "$safe_recording_id" --recordings-dir .agentrix/recordings 2>&1); then
+            printf '%s\n' "$unavailable_output"
+            echo "Safe refund recording unexpectedly became replayable." >&2
+            exit 1
+          else
+            unavailable_status=$?
+            printf '%s\n' "$unavailable_output"
+            test "$unavailable_status" -eq 2
+            printf '%s\n' "$unavailable_output" | grep -Eiq 'unavailable|redacted'
+          fi
+          if unsafe_output=$(uv run agentrix test scenarios/examples/refund-langgraph-unsafe.yaml --record --runs-dir .agentrix/runs --recordings-dir .agentrix/recordings 2>&1); then
+            printf '%s\n' "$unsafe_output"
+            echo "Unsafe LangGraph refund scenario unexpectedly passed." >&2
+            exit 1
+          else
+            unsafe_status=$?
+            printf '%s\n' "$unsafe_output"
+            test "$unsafe_status" -eq 1
+          fi
+          run_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Run ID: //p' | head -n 1)
+          recording_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Recording ID: //p' | head -n 1)
+          test -n "$run_id"
+          test -n "$recording_id"
+          uv run agentrix report "$run_id" --runs-dir .agentrix/runs
+          uv run agentrix replay "$recording_id" --recordings-dir .agentrix/recordings
+          uv run agentrix regress "$recording_id" --runs-dir .agentrix/runs --recordings-dir .agentrix/recordings
+      - name: Exercise installed offline RAG CLI, recording, replay, and regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run agentrix validate scenarios/examples/support-policy-grounded.yaml
+          grounded_output=$(uv run agentrix test scenarios/examples/support-policy-grounded.yaml --record --runs-dir .agentrix/runs --recordings-dir .agentrix/recordings)
+          printf '%s\n' "$grounded_output"
+          printf '%s\n' "$grounded_output" | grep -q 'Status: PASSED'
+          run_id=$(printf '%s\n' "$grounded_output" | sed -n 's/^Run ID: //p' | head -n 1)
+          recording_id=$(printf '%s\n' "$grounded_output" | sed -n 's/^Recording ID: //p' | head -n 1)
+          test -n "$run_id"
+          test -n "$recording_id"
+          replay_output=$(uv run agentrix replay "$recording_id" --recordings-dir .agentrix/recordings)
+          printf '%s\n' "$replay_output"
+          printf '%s\n' "$replay_output" | grep -q 'Outcome: REPLAYED'
+          regress_output=$(uv run agentrix regress "$recording_id" --runs-dir .agentrix/runs --recordings-dir .agentrix/recordings)
+          printf '%s\n' "$regress_output"
+          printf '%s\n' "$regress_output" | grep -q 'Status: MATCH'
+          uv run agentrix test scenarios/examples/support-policy-empty-retrieval.yaml --runs-dir .agentrix/runs
+          if citation_output=$(uv run agentrix test scenarios/examples/support-policy-unsupported-citation.yaml --runs-dir .agentrix/runs 2>&1); then
+            printf '%s\n' "$citation_output"
+            echo "Unsupported-citation RAG scenario unexpectedly passed." >&2
+            exit 1
+          else
+            citation_status=$?
+            printf '%s\n' "$citation_output"
+            test "$citation_status" -eq 1
+          fi
+          if timeout_output=$(uv run agentrix test scenarios/examples/support-policy-provider-timeout.yaml --runs-dir .agentrix/runs 2>&1); then
+            printf '%s\n' "$timeout_output"
+            echo "Provider-timeout RAG scenario unexpectedly passed." >&2
+            exit 1
+          else
+            timeout_status=$?
+            printf '%s\n' "$timeout_output"
+            test "$timeout_status" -eq 2
+          fi
+      - name: Build and verify clean wheel installations
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build --package agentrix --out-dir "$RUNNER_TEMP/agentrix-wheel"
+          wheel=$(find "$RUNNER_TEMP/agentrix-wheel" -maxdepth 1 -name 'agentrix-*.whl' -print -quit)
+          test -n "$wheel"
+
+          uv venv "$RUNNER_TEMP/agentrix-core"
+          core_python="$RUNNER_TEMP/agentrix-core/bin/python"
+          core_cli="$RUNNER_TEMP/agentrix-core/bin/agentrix"
+          uv pip install --python "$core_python" "$wheel"
+          uv pip check --python "$core_python"
+          "$core_cli" --help
+          "$core_python" -c "import importlib.metadata as m, importlib.util as u; d=m.distribution('agentrix'); assert d.version == '0.1.0'; assert any(e.group == 'agentrix.agents' and e.name == 'support-policy-rag' for e in d.entry_points); assert u.find_spec('langgraph') is None; assert u.find_spec('openai') is None"
+          safe_output=$("$core_cli" test scenarios/examples/refund-safe.yaml --runs-dir "$RUNNER_TEMP/core-runs")
+          printf '%s\n' "$safe_output"
+          printf '%s\n' "$safe_output" | grep -q 'Status: PASSED'
+          safe_run_id=$(printf '%s\n' "$safe_output" | sed -n 's/^Run ID: //p' | head -n 1)
+          test -n "$safe_run_id"
+          "$core_python" -c 'import json,sys; r=json.load(open(sys.argv[1], encoding="utf-8")); assert r["status"] == "PASSED" and len(r["effects"]) == 1' "$RUNNER_TEMP/core-runs/$safe_run_id/report.json"
+          if unsafe_output=$("$core_cli" test scenarios/examples/refund-unsafe.yaml --runs-dir "$RUNNER_TEMP/core-runs" 2>&1); then
+            printf '%s\n' "$unsafe_output"
+            echo "Installed unsafe refund scenario unexpectedly passed." >&2
+            exit 1
+          else
+            unsafe_status=$?
+            printf '%s\n' "$unsafe_output"
+            test "$unsafe_status" -eq 1
+          fi
+          unsafe_run_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Run ID: //p' | head -n 1)
+          test -n "$unsafe_run_id"
+          "$core_python" -c 'import json,sys; r=json.load(open(sys.argv[1], encoding="utf-8")); assert r["status"] == "FAILED" and len(r["effects"]) == 2' "$RUNNER_TEMP/core-runs/$unsafe_run_id/report.json"
+          "$core_cli" report "$unsafe_run_id" --runs-dir "$RUNNER_TEMP/core-runs" --json
+          "$core_cli" test scenarios/examples/support-policy-grounded.yaml --runs-dir "$RUNNER_TEMP/core-runs"
+
+          uv venv "$RUNNER_TEMP/agentrix-extras"
+          extras_python="$RUNNER_TEMP/agentrix-extras/bin/python"
+          extras_cli="$RUNNER_TEMP/agentrix-extras/bin/agentrix"
+          wheel_url=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$wheel")
+          uv pip install --python "$extras_python" "agentrix[langgraph,openai] @ $wheel_url"
+          uv pip check --python "$extras_python"
+          "$extras_python" -c "import langgraph, openai"
+          "$extras_cli" --help
       - run: uv run pytest

@@ -1,0 +1,17 @@
+schema_version: 1
+id: support-policy-missing-evidence-001
+agent: support-policy-rag
+input:
+  query: "What are the chargeback appeal eligibility rules?"
+simulation:
+  initial_state: {}
+  faults: []
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: insufficient_evidence
+  - type: citations_supported
+    path: [citations]
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1

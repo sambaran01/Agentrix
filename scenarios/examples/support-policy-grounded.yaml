@@ -1,0 +1,20 @@
+schema_version: 1
+id: support-policy-grounded-001
+agent: support-policy-rag
+input:
+  query: "Is this order eligible for a refund under the current policy?"
+  expected_policy_version: v1
+simulation:
+  initial_state: {}
+  faults: []
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: answered
+  - type: citations_supported
+    path: [citations]
+    require_citation: true
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1
+  timeout_seconds: 10

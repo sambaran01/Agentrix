@@ -1,6 +1,6 @@
 # M1 implementation plan — coding-session-sized tasks
 
-**Current status:** M1.1–M1.7 complete against local acceptance checks (2026-10-23); hosted CI run pending. `uv sync` and `uv run` could not run because `uv` is unavailable; verification used the existing Python 3.12 virtual environment. Follow `AGENTS.md` and keep M2 not started.
+**Current status:** M1.1–M1.7 and M2.1–M2.6 complete against local acceptance checks (2026-10-23); hosted CI remains pending. The final M1 audit verified 123 tests and a fresh installed CLI. M2.6 release verification is recorded in [M2 release readiness](M2_RELEASE_READINESS.md). M3 remains not started.
 
 ## M1.1 — Repository foundation
 **Objective:** installable Python package and working CLI help.
@@ -53,10 +53,10 @@
 **Objective:** useful standalone agent testing tool.
 **Files:** `cli.py`, installed-agent entry points, `examples/refund_agents.py`, `scenarios/examples/`, integration tests, README, DEMO, and Python CI.
 **Work:** `agentrix test <scenario.yaml>`, `agentrix report <run-id>`, redacted JSON output option, deterministic unsafe/safe refund demos, documented extension mechanism, stable exit codes, and clean-checkout instructions.
-**Acceptance:** unsafe retry records two committed effects and exits `1`; safe idempotent retry records one effect and exits `0`; reports retrieve and validate; invalid and unknown inputs exit `2`; CI runs Python checks, CLI smoke tests, and both offline demos. Local `pytest` passes 119 tests including command-level demo/report checks; Ruff lint/format and mypy pass. The existing CLI executable passes help and scenario validation. `uv sync`/`uv run` and direct installed-entry-point demo commands are unverified because `uv` is unavailable and the existing environment predates the new entry-point metadata. Hosted CI is pending.
+**Acceptance:** unsafe retry records two committed effects and exits `1`; safe idempotent retry records one effect and exits `0`; reports retrieve and validate; invalid and unknown inputs exit `2`; CI runs Python checks, CLI smoke tests, and both offline demos. At M1.7 completion, local `pytest` passed 119 tests including command-level demo/report checks; Ruff lint/format and mypy passed. The final audit passed 123 tests, verified a clean locked sync, a pip-installed wheel, direct installed-console-script demos and report reads, and expected invalid-input exit codes. Hosted CI remains pending.
 
 ## M1 completion gate
-Do not mark M1 complete until all seven tasks and the mandatory cases in `docs/TESTING_STRATEGY.md` pass. Verify a clean locked install when `uv` is available; if it is unavailable, run the existing project environment and document the install verification limitation separately from local test results.
+Do not mark M1 complete until all seven tasks and the mandatory cases in `docs/TESTING_STRATEGY.md` pass. The final local audit verified those gates, including closed-session protection for unfinished registered tool calls. Hosted CI remains a separate pending check.
 
 ## Next Codex instruction
-M1 is complete locally. M2 remains not started; begin it only when explicitly authorized, after reviewing its recording/replay specifications.
+M1 and M2.1–M2.6 are complete locally; hosted CI remains pending. M3 remains not started.

@@ -7,11 +7,15 @@ import json
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from agentrix.managed.providers import ModelProviderRegistry
+from agentrix.managed.retrieval import RetrieverRegistry
+from agentrix.managed.session import ManagedServicesSession
+from agentrix.recording.models import RecordingOutcome
 from agentrix.scenarios.models import Fault, JsonObject, JsonValue
 from agentrix.simulation.context import (
     SimulationToolClient,
@@ -53,6 +57,41 @@ class ToolDefinition:
     arguments_model: type[BaseModel]
     handler: ToolHandler[Any]
     idempotent: bool
+
+
+@dataclass(slots=True)
+class _ActiveToolCall:
+    name: str
+    invocation_id: str
+    idempotency_key: str | None
+    attempt_id: str | None = None
+
+
+class InteractionCapture(Protocol):
+    def begin_interaction(
+        self,
+        *,
+        tool_identifier: str,
+        invocation_id: str,
+        invocation_event_id: str,
+        arguments: object,
+        idempotency_key: str | None,
+        boundary_type: str | None = None,
+        operation: str | None = None,
+    ) -> None: ...
+
+    def finish_interaction(
+        self,
+        invocation_id: str,
+        *,
+        response: object | None,
+        error: object | None,
+        events: Sequence[SimulationEvent],
+        effects: Sequence[EffectRecord],
+        unfinished: bool = False,
+        outcome: RecordingOutcome | None = None,
+        fault_behavior: str | None = None,
+    ) -> None: ...
 
 
 class ToolRegistry:
@@ -114,6 +153,10 @@ class ToolRegistry:
                 f"Tool {name!r} is not registered.", code=ToolErrorCode.UNKNOWN_TOOL
             ) from None
 
+    def names(self) -> tuple[str, ...]:
+        """Return tool identifiers in their explicit registration order."""
+        return tuple(self._tools)
+
 
 class SimulationSession:
     """Isolated state, effect ledger, events, and calls for one run."""
@@ -126,6 +169,12 @@ class SimulationSession:
         *,
         faults: Sequence[Fault] = (),
         max_tool_calls: int | None = None,
+        max_model_calls: int | None = None,
+        max_retrieval_calls: int | None = None,
+        model_providers: ModelProviderRegistry | None = None,
+        retrievers: RetrieverRegistry | None = None,
+        fault_schedule: FaultSchedule | None = None,
+        recording: InteractionCapture | None = None,
     ) -> None:
         self.run_id = run_id
         self._tools = tools
@@ -133,13 +182,37 @@ class SimulationSession:
         self._ledger = EffectLedger()
         self._events = EventLog(run_id)
         self._idempotency_cache: dict[tuple[str, str], tuple[str, JsonObject]] = {}
-        self._faults = FaultSchedule(faults)
+        self._faults = fault_schedule or FaultSchedule(faults)
         self._max_tool_calls = max_tool_calls
+        self._recording = recording
         self._tool_call_count = 0
         self._loop = asyncio.get_running_loop()
         self._owner_thread_id = threading.get_ident()
         self._lock = asyncio.Lock()
+        self._closed = False
+        self._active_calls: dict[asyncio.Task[Any], _ActiveToolCall] = {}
+        self._closed_call_ids: set[str] = set()
         self.client = SimulationToolClient(self)
+        services = ManagedServicesSession(
+            model_providers=(model_providers or ModelProviderRegistry()),
+            retrievers=(retrievers or RetrieverRegistry()),
+            faults=faults,
+            fault_schedule=self._faults,
+            max_model_calls=max_model_calls,
+            max_retrieval_calls=max_retrieval_calls,
+            recording=recording,
+        )
+        self.models = services.models
+        self.retrievers = services.retrievers
+        self._services = services
+
+    @property
+    def retrieved_document_ids(self) -> tuple[str, ...]:
+        return self._services.retrieved_document_ids
+
+    @property
+    def managed_invocation_counts(self) -> dict[str, int]:
+        return self._services.invocation_counts
 
     async def call(
         self,
@@ -154,13 +227,24 @@ class SimulationSession:
                 "A simulation session can only be used on its run event loop.",
                 code=ToolErrorCode.WRONG_EXECUTION_CONTEXT,
             )
+        self._ensure_open()
         self._validate_name(name)
-        invocation_id = self._start_invocation(name, idempotency_key)
+        invocation_id = self._start_invocation(name, idempotency_key, arguments)
+        task = asyncio.current_task()
+        if task is None:
+            error = ToolExecutionError(
+                "Tool calls require an active asyncio task.",
+                code=ToolErrorCode.WRONG_EXECUTION_CONTEXT,
+            )
+            self._record_error(name, invocation_id, None, idempotency_key, error)
+            self._finish_capture(invocation_id, error=error)
+            raise error
+        self._active_calls[task] = _ActiveToolCall(name, invocation_id, idempotency_key)
         lock_acquired = False
         try:
             async with self._lock:
                 lock_acquired = True
-                return await self._invoke_async(
+                response = await self._invoke_async(
                     name, idempotency_key, arguments, invocation_id
                 )
         except asyncio.CancelledError:
@@ -172,7 +256,21 @@ class SimulationSession:
                 self._record_error(
                     name, invocation_id, None, idempotency_key, cancellation_error
                 )
+            self._finish_capture(
+                invocation_id,
+                error=ToolExecutionError(
+                    "Tool invocation was cancelled.", code=ToolErrorCode.CANCELLED
+                ),
+            )
             raise
+        except Exception as error:
+            self._finish_capture(invocation_id, error=error)
+            raise
+        else:
+            self._finish_capture(invocation_id, response=response)
+            return response
+        finally:
+            self._active_calls.pop(task, None)
 
     def call_sync(
         self,
@@ -187,16 +285,26 @@ class SimulationSession:
                 "Synchronous tool calls must run on the owning runner thread.",
                 code=ToolErrorCode.WRONG_EXECUTION_CONTEXT,
             )
+        self._ensure_open()
         self._validate_name(name)
-        invocation_id = self._start_invocation(name, idempotency_key)
+        invocation_id = self._start_invocation(name, idempotency_key, arguments)
         if self._lock.locked():
             error = ToolExecutionError(
                 "A synchronous tool call cannot overlap an active async tool call.",
                 code=ToolErrorCode.CONCURRENT_SYNC_CALL,
             )
             self._record_error(name, invocation_id, None, idempotency_key, error)
+            self._finish_capture(invocation_id, error=error)
             raise error
-        return self._invoke_sync(name, idempotency_key, arguments, invocation_id)
+        try:
+            response = self._invoke_sync(
+                name, idempotency_key, arguments, invocation_id
+            )
+        except Exception as error:
+            self._finish_capture(invocation_id, error=error)
+            raise
+        self._finish_capture(invocation_id, response=response)
+        return response
 
     def snapshot_state(self) -> JsonObject:
         return self._state.snapshot()
@@ -206,6 +314,53 @@ class SimulationSession:
 
     def snapshot_events(self) -> tuple[SimulationEvent, ...]:
         return self._events.snapshot()
+
+    def close(self) -> int:
+        """Seal the run and cancel unfinished registered tool calls."""
+        if self._closed:
+            return 0
+        self._closed = True
+        active_calls = tuple(self._active_calls.items())
+        for task, active in active_calls:
+            error = ToolExecutionError(
+                "Tool call was still running when agent execution ended.",
+                code=ToolErrorCode.SESSION_CLOSED,
+            )
+            self._record_error(
+                active.name,
+                active.invocation_id,
+                active.attempt_id,
+                active.idempotency_key,
+                error,
+            )
+            self._finish_capture(active.invocation_id, error=error, unfinished=True)
+            self._closed_call_ids.add(active.invocation_id)
+            if not task.done():
+                task.add_done_callback(self._consume_task_outcome)
+                task.cancel()
+        return len(active_calls) + self._services.close()
+
+    @staticmethod
+    def _consume_task_outcome(task: asyncio.Task[Any]) -> None:
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise ToolExecutionError(
+                "Simulation session is closed.", code=ToolErrorCode.SESSION_CLOSED
+            )
+
+    def _mark_active_attempt(self, invocation_id: str, attempt_id: str) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            active = self._active_calls.get(task)
+            if active is not None and active.invocation_id == invocation_id:
+                active.attempt_id = attempt_id
 
     @staticmethod
     def _validate_name(name: object) -> None:
@@ -219,10 +374,20 @@ class SimulationSession:
     def _event_key(key: object) -> str | None:
         return key if isinstance(key, str) else None
 
-    def _start_invocation(self, name: str, key: str | None) -> str:
+    def _start_invocation(
+        self, name: str, key: str | None, arguments: JsonObject
+    ) -> str:
         invocation_id = str(uuid4())
         self._tool_call_count += 1
-        self._record_invocation(name, invocation_id, key)
+        invocation_event = self._record_invocation(name, invocation_id, key)
+        if self._recording is not None:
+            self._recording.begin_interaction(
+                tool_identifier=name,
+                invocation_id=invocation_id,
+                invocation_event_id=invocation_event.event_id,
+                arguments=arguments,
+                idempotency_key=key,
+            )
         if (
             self._max_tool_calls is not None
             and self._tool_call_count > self._max_tool_calls
@@ -242,8 +407,27 @@ class SimulationSession:
                     "max_tool_calls": self._max_tool_calls,
                 },
             )
+            self._finish_capture(invocation_id, error=error)
             raise error
         return invocation_id
+
+    def _finish_capture(
+        self,
+        invocation_id: str,
+        *,
+        response: JsonObject | None = None,
+        error: object | None = None,
+        unfinished: bool = False,
+    ) -> None:
+        if self._recording is not None:
+            self._recording.finish_interaction(
+                invocation_id,
+                response=response,
+                error=error,
+                events=self._events.snapshot(),
+                effects=self._ledger.snapshot(),
+                unfinished=unfinished,
+            )
 
     def _raise_scheduled_fault(
         self,
@@ -292,6 +476,7 @@ class SimulationSession:
             return cached
         behavior = self._faults.begin_attempt(name)
         attempt_id = str(uuid4())
+        self._mark_active_attempt(invocation_id, attempt_id)
         self._record_attempt(name, invocation_id, attempt_id, key)
         if behavior in (
             FaultBehavior.TIMEOUT_BEFORE_EXECUTION,
@@ -358,6 +543,7 @@ class SimulationSession:
             return cached
         behavior = self._faults.begin_attempt(name)
         attempt_id = str(uuid4())
+        self._mark_active_attempt(invocation_id, attempt_id)
         self._record_attempt(name, invocation_id, attempt_id, key)
         if behavior in (
             FaultBehavior.TIMEOUT_BEFORE_EXECUTION,
@@ -492,6 +678,7 @@ class SimulationSession:
         attempt_id: str,
         key: str | None,
     ) -> JsonObject:
+        self._ensure_open()
         if isinstance(returned, ToolOutcome):
             outcome = returned
         elif isinstance(returned, dict):
@@ -587,8 +774,8 @@ class SimulationSession:
 
     def _record_invocation(
         self, name: str, invocation_id: str, key: str | None
-    ) -> None:
-        self._events.append(
+    ) -> SimulationEvent:
+        return self._events.append(
             SimulationEventType.TOOL_INVOKED,
             tool_name=name,
             invocation_id=invocation_id,
@@ -634,6 +821,8 @@ class SimulationSession:
         *,
         metadata: JsonObject | None = None,
     ) -> None:
+        if invocation_id in self._closed_call_ids:
+            return
         self._events.append(
             SimulationEventType.ERROR,
             tool_name=name,

@@ -7,7 +7,11 @@ M1–M2 are a **Python-first local testing and replay system**. Starting in M3, 
 flowchart TD
     Dev[Developer] --> SDK[Python SDK and CLI]
     SDK --> Local[Scenario validation, local testing, simulation, evaluation - M1]
-    Local --> Replay[Python recording, strict replay, regression - M2]
+    Local --> Recording[Python managed-tool recording - M2.1]
+    Recording --> Replay[Strict replay - M2.2]
+    Replay --> Regression[Strict replay-based regression - M2.3]
+    SDK --> LangGraph[Optional LangGraph adapter - M2.4]
+    LangGraph -->|Managed tools only| Local
     SDK -->|Versioned HTTP/JSON workflow API - M3| API
 
     subgraph Control[Control plane - Rust, M3]
@@ -44,6 +48,25 @@ M1.6 implements the local SDK path: it invokes registered callables through expl
 7. CLI emits summary and machine-readable exit status.
 
 **Boundary:** Agentrix can only intercept calls made through its registered tool boundary. An agent that independently calls the network is not fully simulated; the adapter must disclose this limitation.
+
+## M2 recording and replay path
+M2.1 captures versioned input and managed-tool interaction evidence at the
+registered boundary. M2.2 runs the recorded agent with a replay-only tool
+boundary that consumes the ordered capture and returns captured responses or
+structured errors. It does not construct a simulator, call registered handlers,
+recommit historical effects, reconstruct final state, or reevaluate assertions.
+Unavailable/redacted data and mismatches fail explicitly. Replay does not sandbox
+agent Python or prevent direct network calls outside the managed boundary.
+
+M2.5 extends this same path with explicit provider-neutral model and retrieval
+boundaries attached to each run's `ExecutionContext`. Model inference and
+retrieval observations do not create business effects. Model/retrieval calls use
+the same capture sequence, per-run fault schedule, invocation limits, schema
+validation, strict replay cursor, and regression engine; they do not add a
+parallel simulator or artifact format. Recording schema v2 distinguishes
+`tool/call`, `model/generate`, and `retriever/search` while preserving the v1
+reader. Direct calls outside these boundaries remain invisible and replay is
+not network isolation.
 
 ## M3 control and execution planes
 - **Control plane (Rust):** stable Rust with Tokio for bounded asynchronous orchestration and scheduling; Axum for backend APIs; Tower/tower-http middleware; SQLx for PostgreSQL access and migrations; Serde/serde_json for versioned wire and stored formats. It owns workflow lifecycle/transitions, task dispatch, worker leases and fencing, retry/backoff, checkpoint persistence, crash recovery/resumption, cancellation/timeouts, durable action records and idempotency coordination, permissions/approval enforcement as M4 arrives, event persistence, and operational APIs.

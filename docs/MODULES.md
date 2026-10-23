@@ -8,10 +8,12 @@
 | `evaluation` | M1.6 | Pure deterministic assertion evaluation and typed evidence | Side effects, status classification |
 | `runner` | M1 | Local invocation, run IDs, simulation session/context, timeout/error classification, assertion integration, final status | Schema definition, assertion rules |
 | `reports` | M1.6–M1.7 | Redacted versioned JSON report contracts, atomic bounded persistence, safe schema-checked reads | Execution logic, command rendering |
-| `cli` | M1 | `validate`, `test`, `report`, agent plugin discovery, exit codes | Business logic |
-| `recording` | M2 | Capture envelopes, sensitive-field filters | Durable scheduling |
-| `replay` | M2 | Strict output substitution, divergence | Live fallback |
-| `regression` | M2 | Baselines, comparisons, CI results | LLM judge authority |
+| `cli` | M1–M2.3 | `validate`, `test`, `report`, `replay`, `regress`, trusted agent plugin discovery, exit codes | Business logic |
+| `recording` | M2.1 | Opt-in managed-tool capture including agent input, versioned envelopes, canonical JSON, redaction, atomic bounded storage | Calls outside registered Agentrix boundaries; replay |
+| `replay` | M2.2 | Replay-only tool boundary, canonical sequence matching, typed divergence and unavailable results | Simulation, live handlers, effects/state reconstruction |
+| `regression` | M2.3 | Strict-replay evidence comparison and drift results | Historical effect recommits, assertion/state reconstruction, LLM judge authority |
+| `integrations.langgraph` | M2.4 | Optional compiled-graph adapter and per-run LangChain tool wrappers | Core dependency, simulation, capture/replay engines, interception of unmanaged calls |
+| `managed` | M2.5 | Provider-neutral model/retrieval contracts, optional OpenAI adapter, deterministic fake provider and fixture retriever, per-run faults/limits/capture | Business-effect ledger, external-call interception, replay engine |
 | Rust `coordinator` | M3 | Durable workflow lifecycle, scheduling, dispatch, leases/fencing, retry/recovery, APIs | Agent-specific code and Python SDK |
 | Axum backend API | M3 | Versioned workflow and worker HTTP/JSON endpoints | Agent execution |
 | SQLx persistence | M3 | PostgreSQL transactions, events, checkpoints, migrations | Redis-authoritative state |
@@ -23,7 +25,7 @@
 | `telemetry` | M5 | OpenTelemetry from Rust and Python | Source of workflow truth |
 
 ## M1 dependency direction
-`cli → (plugins, reports, runner)`; `runner → (adapters, simulation, evaluation, reports, scenarios)`; no circular imports. The CLI loads only the selected trusted `agentrix.agents` registration entry point; plugins use the public SDK to register their agent and tools. M1.4–M1.5 adapters expose a typed tool-access protocol while simulation owns handler dispatch, run-local state, fault matching, invocation limits, effect commits, and events. M1.6 evaluation consumes snapshots without side effects; the runner combines invocation outcome with assertion results, and reports persist redacted artifacts that the CLI reads with size and schema checks. Public SDK facade composes these modules. All runtime components can be tested without a live LLM.
+`cli → (plugins, reports, runner, recording, replay)`; `runner → (adapters, simulation, managed, evaluation, reports, recording, replay, scenarios)`; simulation and managed services write through a narrow per-run capture interface; no circular imports. The CLI loads only the selected trusted `agentrix.agents` registration entry point; plugins use the public SDK to register their agent, tools, providers, and retrievers. Simulation owns business state/effects; `managed` owns provider-neutral inference/retrieval contracts, call faults/limits, and run-scoped wrappers. Evaluation consumes snapshots without side effects. Recording schema v2 tags model/retrieval operations; replay consumes them via the same strict ordered cursor and never consults live registries. Public SDK facade composes the modules. All required CI examples use offline deterministic providers and local fixtures.
 
 ## Integration contract
 An adapter receives input and registered tool handles, returns structured output, and may emit supported events. If an external framework bypasses the handles, declare the observation gap. Optional adapters must be separately installable.

@@ -3,7 +3,12 @@
 ## Test pyramid
 **Unit (M1):** schema validity, invalid YAML, path resolution, fault matching, effect counting, report serialization.
 **Integration (M1):** callable agent through simulator to assertions and atomic JSON report; clean-install smoke test.
-**Replay (M2):** captured calls only; no network fallback; missing/mismatched recording; adapter coverage gaps.
+**Recording (M2.1):** opt-in managed-tool capture, canonical JSON, faults/errors,
+effect IDs from the ledger, completeness, redaction/unavailable markers, bounded
+atomic storage, and safe schema-v1 reads. **Replay (M2.2):** exact ordered calls
+through a replay-only boundary; no handler/live fallback; completeness and
+availability preflight; argument/type/order divergence; outcome reconstruction;
+historical effects never recommitted; CLI exit behavior and plugin trust boundary.
 **Recovery (M3):** crash at every state/effect boundary, stale leases, duplicate delivery, coordinator restart.
 **Security (M4):** unauthorized tool blocked, approval persisted/expired/rejected, input injection and redaction.
 **End-to-end (M5):** UI backed by actual run records, safe local bind, trace-to-assertion navigation.
@@ -24,8 +29,108 @@
 12. Offline CLI safe refund exits `0` with one actual committed effect and passing assertions.
 13. Report retrieval validates schema version, bounds file size, and rejects unsafe run IDs without executing code.
 
-## CI gates (M1)
-`uv sync --locked --all-packages`, `ruff check`, `ruff format --check`, `mypy`, `pytest`, CLI help and scenario validation, and both offline refund demos (including the expected failure exit code). Use exact repo configuration. No claims of green checks before running.
+## Mandatory M2.1 cases
+1. Recording is disabled by default and does not create recording artifacts.
+2. Sync/async calls, read-only responses, tool errors, all configured faults, and
+   idempotent/non-idempotent retries are captured at the managed boundary.
+3. Captured effect IDs match actual ledger records, including commit-before-timeout;
+   responses and retries do not invent effects.
+4. Concurrent call sequence follows invocation boundary order; unfinished calls
+   make completeness `INCOMPLETE`, independent of assertion/run status.
+5. Canonical JSON preserves strict types and rejects unsupported/non-finite data.
+6. Sensitive payloads are explicitly unavailable; reader re-redacts untrusted
+   files; artifact bounds, UUID paths, symlink checks, and atomic writes are tested.
+7. Recording persistence failures remain separate from scenario outcomes and are
+   visible to SDK/CLI callers.
+
+## Mandatory M2.2 cases
+1. Exact sync/async replay returns captured responses and never invokes a
+   registered handler.
+2. Missing, extra, reordered, wrong-tool, wrong-argument, JSON-type, and
+   canonicalization mismatches fail closed with value-free diagnostics.
+3. Incomplete recordings and unavailable/redacted agent input, request,
+   idempotency key, and response payloads are rejected before invocation.
+4. Recorded before/after timeout, service error, handler error, and idempotent
+   replay outcomes preserve caller-visible error/response classes.
+5. Historical effect IDs remain distinct from new commits; replay creates no
+   effect ledger or reconstructed final state and does not reevaluate assertions.
+6. Concurrent calls follow the capture sequence; cancellation propagates without
+   leaving replay-managed tasks.
+7. Invalid IDs, corrupt/unsupported artifacts, and CLI success/divergence/error
+   exit codes are exercised with temporary artifact roots.
+
+## Mandatory M2.3 cases
+1. Exact ordered interactions and agent output match; changed nested output,
+   scalar JSON type, missing key/null, and array contents produce value-free
+   path diagnostics.
+2. Extra, missing, reordered, changed-tool, and changed-argument interactions
+   reuse strict replay and are reported as divergence, never reordered.
+3. Missing, redacted, malformed, or unsupported capture/source-report evidence
+   is unavailable/error rather than a successful comparison.
+4. Historical assertion outcomes and final state are never reused as current
+   evidence; requiring those categories yields `UNAVAILABLE`.
+5. Required-category policy, optional unavailable categories, mixed results,
+   status precedence, replay agent errors, and CLI exit/JSON behavior are tested.
+6. Comparison size, depth, node, and difference bounds prevent unbounded diffs;
+   diagnostics and machine output omit compared values.
+
+## Mandatory M2.4 cases
+1. Core SDK import and ordinary CLI work without LangGraph installed; requesting
+   the adapter gives a clear optional-dependency diagnostic.
+2. Compiled async graphs support explicit input/output mapping, multiple nodes,
+   conditional routing, run-local initial state/config, exceptions, and
+   cancellation; checkpointed graphs are rejected.
+3. `ToolNode` wrappers use injected per-invocation context and preserve tool
+   schemas, validation, invocation limits, faults, effects, and concurrency
+   isolation; no global context or simulator is introduced.
+4. Safe and unsafe refund graphs produce one and two committed effects
+   respectively; assertions classify them PASSED and FAILED.
+5. Recording uses the existing capture; strict replay calls no original handler
+   and preserves redaction/mismatch failures; regression reuses that replay and
+   detects output or interaction drift.
+6. Graph-internal state and direct external calls are explicitly outside
+   recording/replay guarantees. Optional CLI plugin discovery uses existing
+   trusted entry points.
+
+## Mandatory M2.5 cases
+1. Deterministic fake provider and fixture retriever produce the grounded RAG
+   answer offline; absent, empty, stale, or conflicting evidence yields the
+   explicit insufficient-evidence output.
+2. Provider timeout/error/rate-limit/malformed output and retrieval
+   timeout/backend/malformed responses are typed, recorded, and do not invent
+   model output or source documents. Empty/partial/stale injected results remain
+   distinguishable observations.
+3. Model/retrieval limits, cancellation, concurrent run isolation, and v2 capture
+   sequence are verified at the managed boundaries.
+4. Strict replay checks v2 requests/outcomes with zero provider/retriever calls;
+   changed requests diverge and unavailable redacted requests/responses fail
+   closed. Regression reuses replay and detects output drift.
+5. Citation assertions reject document IDs not observed in retrieval, while
+   documentation limits the claim to reference membership rather than semantic
+   grounding.
+
+## Mandatory M2.6 hardening cases
+1. Installed core and all-extras wheels resolve from locked project metadata;
+   `pip check`, package entry points, and optional-dependency absence are tested.
+2. Installed CLI exercises safe/unsafe refunds, report JSON, offline RAG,
+   LangGraph integration, recording, strict replay, and regression exit codes.
+3. Refund assertions inspect exact committed effects and commit-before-timeout
+   ordering; replay produces no new effects and redacted keys fail closed.
+4. Caller cancellation persists the requested managed-boundary recording before
+   propagating cancellation; symlinked report roots are rejected on read/write.
+5. Locked dependency audit, local Markdown link checking, and `git diff --check`
+   are recorded; hosted CI status is reported separately from local results.
+
+## CI gates (M1–M2.6)
+Install the locked core workspace first and verify core import/CLI without
+optional provider modules; then install the locked optional LangGraph and OpenAI
+extras and run Ruff, format check, mypy, pytest, CLI help/scenario validation,
+both offline refund demos, RAG scenarios, managed model/retrieval record/replay,
+LangGraph safe/unsafe/plugin/replay/regression tests, and offline adapter tests.
+Build the SDK wheel, install it in fresh core-only and all-extras environments,
+run `pip check`, inspect entry points, and exercise the installed console script.
+Audit locked dependencies. Use exact repo configuration. No claims of green
+checks before running; hosted workflow completion is a separate result.
 
 ## M3 Rust gates
 When Rust implementation begins, run `cargo fmt`, `cargo clippy`, and `cargo test` for Rust changes. Add Rust CI jobs only with M3; current M1/M2 CI remains Python-only. Integration tests must cover coordinator/worker HTTP/JSON compatibility, PostgreSQL transaction boundaries, crashes, retries, lease expiry, stale-worker fencing, graceful shutdown, and recovery. M6 tests additionally cover duplicate Redis Streams delivery against PostgreSQL truth.

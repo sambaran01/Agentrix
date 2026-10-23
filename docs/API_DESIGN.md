@@ -25,12 +25,133 @@ app = Agentrix()
 app.register_agent("support-agent", support_agent)
 app.register_reference_tools(idempotent_refunds=True)
 scenario = load_scenario("scenarios/examples/refund-timeout.yaml")
-result = asyncio.run(app.run(scenario))
+result = asyncio.run(app.run(scenario, record=True))
 print(result.run_id, result.status, result.output, result.effects)
+print(result.recording_id, result.recording_completeness, result.recording_path)
 ```
 The runner accepts sync and async callables with `(input_data, context)` arguments. `AgentOutput` is a JSON object. M1.3's optional `tool_handles` argument remains available; M1.4 adds `context.tools.call(...)` for async agents and `context.tools.call_sync(...)` for sync agents. Tools are registered in Python with strict Pydantic argument models. `app.register_reference_tools()` adds deterministic order lookup and refund handlers; `idempotent_refunds=True` enables per-run key deduplication. `ExecutionResult` exposes final `status`, `invocation_outcome`, typed `assertions`, `simulation_state`, committed `effects`, ordered `events`, and `report_path` when persistence succeeds. Pass `report_dir=...` to `Agentrix` to select a local report root in tests or applications; the default is `.agentrix/runs/`.
 
 `status` is the final scenario outcome (`PASSED`, `FAILED`, `ERROR`, or `TIMED_OUT`); `invocation_outcome` separately records whether agent execution succeeded, failed, timed out, or never started. A valid completed invocation passes only when every configured assertion passes. Assertions are collected from partial state/effect evidence on errors or timeouts, but cannot promote those runs to `PASSED`. The version-1 report is written atomically to `.agentrix/runs/<run-id>/report.json`; reports are size-bounded and redact sensitive values. If persistence fails after an otherwise `PASSED` or `FAILED` run, the result becomes `ERROR` with `report_error` and no report path. Agents can catch `ToolTimeoutError`, `SimulatedServiceError`, and `ToolCallLimitError` from the explicit simulation boundary. Arbitrary Python or network calls are not intercepted. A reused idempotency key with different validated arguments fails; keys are scoped to a tool and one run.
+
+## Optional LangGraph adapter (M2.4)
+Install the adapter without adding framework dependencies to Agentrix core:
+
+```sh
+pip install 'agentrix[langgraph]'
+```
+
+From a source checkout, `uv sync --locked --all-packages --all-extras`
+installs the optional dependency for examples and tests. Wrap a compiled graph
+in the existing async agent protocol; input/output mappings are explicit and
+graph state is recreated from a deep-copied initial state on each run:
+
+```python
+from agentrix import ExecutionContext
+from agentrix.integrations.langgraph import LangGraphAgent, make_agentrix_tools
+from langgraph.graph import StateGraph
+
+app.register_reference_tools(idempotent_refunds=True)
+tools = make_agentrix_tools(app.tools)
+builder = StateGraph(State, context_schema=ExecutionContext)
+graph = builder.compile()  # builder may use ToolNode(tools)
+app.register_agent(
+    "support-graph",
+    LangGraphAgent(
+        "support-graph",
+        graph,
+        initial_state={"messages": []},
+        input_mapper=lambda data: {"messages": data["messages"]},
+        output_mapper=lambda state: {"answer": state["messages"][-1].content},
+    ),
+)
+result = await app.run(scenario, record=True)
+```
+
+Nodes may instead call `runtime.context.tools.call(...)` directly. `ToolNode`
+wrappers use LangGraph's injected per-invocation `ToolRuntime` context, never a
+global or captured run context. Managed calls therefore retain normal tool
+validation, limits, simulation, fault, effect, capture, replay, and regression
+semantics. Only calls crossing this boundary are covered. Compile graphs without
+a checkpointer: non-null checkpointers are rejected because their persisted
+state isolation is controlled externally. A graph may define arbitrary state;
+input and output mappers handle non-object graph state/output shapes explicitly.
+Compile graphs with `context_schema=ExecutionContext` when nodes or injected
+tools use `runtime.context`; graph-specific state types remain user-defined.
+
+M2.1 adds `record: bool = False` to `Agentrix.run()` and `recording_dir=` to
+`Agentrix`. Recording is disabled by default. When requested, `ExecutionResult`
+adds `recording_id`, `recording_path`, `recording_completeness`, and a separate
+`recording_error`; a recording-write failure does not rewrite scenario status, but
+is explicit in the result. The CLI returns exit code `2` for a requested recording
+that is incomplete or failed. `read_recording(recording_id, recording_dir)` loads
+and validates a redacted schema-v1 recording without executing code. Recording
+paths default to `.agentrix/recordings/<recording-id>/recording.json`.
+
+```sh
+agentrix test scenarios/examples/refund-safe.yaml --record
+```
+
+This records only calls through registered Agentrix simulated tools. It does not
+capture direct network/provider calls.
+
+M2.2 adds strict SDK replay. Register the recorded agent under its recorded name
+and call `await app.replay(recording_id)`. The runtime reads a validated recording
+from `recording_dir`, preflights completeness/canonicalization/payload
+availability, and supplies a replay-only `context.tools` boundary. No simulation
+session or registered tool handler is used. `ReplayResult` reports `REPLAYED`,
+`DIVERGED`, or `AGENT_ERROR`, consumed/expected interaction counts, source IDs,
+mismatch/error evidence, and historical effect IDs. `REPLAYED` is not scenario
+assertion success. `newly_committed_effect_ids` is always empty; state and
+assertions are not reconstructed or reevaluated.
+
+```python
+import asyncio
+from agentrix import Agentrix
+from my_agents import unsafe_refund_agent
+
+app = Agentrix(recording_dir=".agentrix/recordings")
+app.register_agent("unsafe-refund", unsafe_refund_agent)
+result = asyncio.run(app.replay("<recording-uuid>"))
+print(result.outcome, result.consumed_interaction_count)
+```
+
+New recordings include canonicalized agent input for this CLI/API path. Older
+schema-v1 recordings without input remain readable but fail replay preflight.
+Redacted or unavailable input, request arguments, idempotency keys, or successful
+responses also fail with `ReplayUnavailableError`; no placeholder or live
+fallback is used. M2.1 redacts idempotency keys, so the safe refund recording is
+not replayable under the current privacy policy.
+
+M2.3 adds evidence-aware regression over strict replay. Register the recorded
+agent, then call `await app.regress(recording_id)`. By default, managed
+interactions and agent-output equivalence are required; managed interactions
+cannot be disabled. `required_categories` selects the optional required
+categories from `EvidenceCategory` (an explicit set replaces the default
+agent-output requirement). Assertions and final state remain
+unavailable because replay does not recreate effects/state or reevaluate
+assertions. The typed `RegressionResult` contains category statuses,
+value-free differences, unavailable evidence, and provenance IDs; it does not
+include agent output values.
+
+```python
+import asyncio
+
+from agentrix import Agentrix, EvidenceCategory
+from my_agents import unsafe_refund_agent
+
+app = Agentrix(recording_dir=".agentrix/recordings", report_dir=".agentrix/runs")
+app.register_agent("unsafe-refund", unsafe_refund_agent)
+result = asyncio.run(app.regress("<recording-uuid>"))
+print(result.status, result.evidence)
+
+# Historical PASS is not reused as a replay-time assertion result.
+result = asyncio.run(
+    app.regress(
+        "<recording-uuid>",
+        required_categories={EvidenceCategory.ASSERTIONS},
+    )
+)
+```
 
 M1.5 creates a fresh fault schedule and invocation budget per run. Fault occurrences count handler attempts; tool-call limits count invocations through the registered boundary. M1.6 evaluates actual committed effect records and strict final-state values, then persists the typed result in a redacted version-1 JSON report. No scenario execution or report retrieval CLI is added until M1.7.
 
@@ -40,12 +161,40 @@ M1.5 creates a fresh fault schedule and invocation budget per run. Fault occurre
 | `agentrix --help` | M1.1 | 0 |
 | `agentrix validate <file>` | M1.2 | 0 valid, nonzero invalid |
 | `agentrix test <scenario.yaml>` | M1.7 | 0 `PASSED`, 1 assertion `FAILED`, 2 invalid input/execution/timeout/report error |
+| `agentrix test <scenario.yaml> --record` | M2.1 | Same scenario codes; 2 if requested recording is incomplete or fails |
 | `agentrix report <run-id>` | M1.7 | 0 report displayed, 2 unsafe/missing/malformed/unsupported report |
-| `agentrix replay <run-id>` | M2 | nonzero divergence/incomplete |
-| `agentrix compare <a> <b>` | M2 | defined regression policy |
+| `agentrix replay <recording-id>` | M2.2 | 0 exact replay, 1 divergence, 2 unavailable/invalid/agent error |
+| `agentrix regress <recording-id>` | M2.3 | 0 required evidence matches, 1 regression/divergence, 2 unavailable/invalid/error |
 | `agentrix ui` | M5 | loopback only by default |
 
+Multi-run baseline comparison is deferred; no `agentrix compare` command is
+implemented in M2.6.
+
 `agentrix report <run-id> --json` prints the validated, redacted schema-v1 JSON report. Both report commands accept `--runs-dir` to select an artifact directory; the default is `.agentrix/runs`.
+
+`agentrix replay <recording-id> --recordings-dir <directory>` uses the same
+`agentrix.agents` entry-point group, selected by the recording's agent identifier.
+`--json` emits the typed replay result. Exit `0` means the managed interaction
+sequence was consumed exactly and the agent returned valid JSON; it is not proof
+that scenario assertions passed. Exit `1` reports a sequence/tool/argument
+divergence. Exit `2` reports invalid, incomplete, unsupported or unavailable
+capture data, a missing plugin, or agent execution error. Replay never consults
+registered tool handlers. Installed plugins are trusted Python, not sandboxed;
+direct external calls outside `context.tools` are not intercepted.
+
+`agentrix regress <recording-id>` resolves the recording's trusted installed
+agent, runs strict replay, and compares the managed interactions and agent
+output against the linked source run report. `--runs-dir` selects source report
+storage; `--recordings-dir` selects recording storage; `--json` emits the typed,
+value-free comparison result. Repeat `--require` with `agent_output`,
+`assertions`, or `final_state` to require those categories; managed interactions
+are always required. Explicit values replace the default optional agent-output
+requirement; without `--require`, both interactions and output are required.
+Assertions/state currently report unavailable. Exit codes
+are 0 for `MATCH`, 1 for `REGRESSION` or `DIVERGED`, and 2 for unavailable
+required evidence, invalid artifacts/plugins, or replay errors. Optional
+unavailable categories are reported and do not prevent `MATCH`; differences in
+any compared category produce `REGRESSION`.
 
 The CLI resolves `scenario.agent` only through the installed `agentrix.agents` entry-point group. An entry point loads a synchronous registration callable accepting an `Agentrix` instance; it must use `app.register_agent(name, callable)` and explicitly register required simulated tools through the SDK. Only the selected entry point is loaded. This is an extension mechanism, not a Python sandbox: installed agent packages execute with the user's privileges and must be trusted. SDK users can continue to register agents directly without package metadata.
 
@@ -62,3 +211,88 @@ Scenario `schema_version`, event `schema_version`, API `/v1`, SDK semantic versi
 
 ## Security
 No arbitrary code in scenario YAML; redact trace data; no remote API without auth. Expose capability gaps when a framework bypasses tool interception.
+
+## M2.5 managed model and retrieval API
+The core SDK exposes provider-neutral contracts: `ModelRequest` contains a
+model identifier, ordered typed messages, generation parameters, and optional
+tool schemas; `ModelResponse` contains text, structured tool calls, and optional
+usage. `RetrievalRequest` contains a query and `top_k`; `RetrievalResponse`
+contains ordered document IDs/content, optional versions/scores, and JSON
+metadata. Managed payloads are strict JSON, bounded to 256 KiB, and reject
+unknown fields and non-finite numbers.
+
+Providers and retrievers are registered explicitly on one `Agentrix` instance.
+Each invocation receives that run's `ExecutionContext.models` and
+`ExecutionContext.retrievers`; no global run context is used. Model and retrieval
+calls share Agentrix's managed interaction sequence, per-run faults, call
+limits, capture, replay, and regression. They do not create business effects.
+
+```python
+import asyncio
+from agentrix import (
+    Agentrix,
+    DeterministicFakeProvider,
+    FixtureRetriever,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetrievalDocument,
+    RetrievalRequest,
+    load_scenario,
+)
+
+
+async def answer(input_data, context):
+    evidence = await context.retrievers.search(
+        "policies", RetrievalRequest(query=input_data["query"], top_k=3)
+    )
+    if not evidence.documents:
+        return {"decision": "insufficient_evidence", "citations": []}
+    response = await context.models.generate(
+        "offline",
+        ModelRequest(
+            model="policy-fixture-v1",
+            messages=(ModelMessage(role="user", content=input_data["query"]),),
+        ),
+    )
+    return {
+        "decision": "answered",
+        "answer": response.content,
+        "citations": [doc.document_id for doc in evidence.documents],
+    }
+
+
+app = Agentrix()
+app.register_agent("policy-agent", answer)
+app.register_model_provider(
+    "offline",
+    DeterministicFakeProvider(
+        {"policy-fixture-v1": ModelResponse(content="Fixture answer")}
+    ),
+)
+app.register_retriever(
+    "policies",
+    FixtureRetriever(
+        [RetrievalDocument(document_id="policy-v1", content="Fixture policy.")]
+    ),
+)
+scenario = load_scenario("scenarios/examples/support-policy-grounded.yaml")
+result = asyncio.run(app.run(scenario, record=True))
+```
+
+`FixtureRetriever` is deterministic local keyword-overlap retrieval; it is not a
+vector database. OpenAI support is optional (`pip install 'agentrix[openai]'`)
+and explicitly registered with `OpenAIProvider()`. The adapter reads
+`OPENAI_API_KEY` from the environment, uses a configurable timeout, and defaults
+to zero automatic retries. Set `AGENTRIX_MODEL_PROVIDER=openai` and
+`AGENTRIX_OPENAI_MODEL=<model-id>` only to explicitly opt the reference CLI
+plugin into live calls. Never put credentials in YAML or CLI arguments.
+
+New model/retrieval captures use recording schema v2 and keep tool-only schema-v1
+recordings readable. Strict replay matches boundary kind, operation, identifier,
+canonical request, and ordered outcome; it never consults registered provider or
+retriever implementations. Redacted requests/responses are unavailable, not
+placeholders. Regression delegates to this same replay cursor. Concurrent calls
+are sequenced by entry at the managed boundary; concurrent scheduler ordering is
+not promised reproducible. Direct provider, vector-store, or HTTP calls outside
+these APIs remain unobserved.

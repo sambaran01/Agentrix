@@ -5,6 +5,12 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol
 
+from agentrix.managed.models import (
+    ModelRequest,
+    ModelResponse,
+    RetrievalRequest,
+    RetrievalResponse,
+)
 from agentrix.scenarios.models import JsonObject, JsonValue
 
 type AgentOutput = JsonObject
@@ -40,6 +46,18 @@ class ToolAccess(Protocol):
     ) -> AgentOutput: ...
 
 
+class ModelAccess(Protocol):
+    async def generate(
+        self, provider_name: str, request: ModelRequest, /
+    ) -> ModelResponse: ...
+
+
+class RetrievalAccess(Protocol):
+    async def search(
+        self, retriever_name: str, request: RetrievalRequest, /
+    ) -> RetrievalResponse: ...
+
+
 class ToolAccessUnavailableError(RuntimeError):
     """Raised when a context was created without a simulation session."""
 
@@ -60,6 +78,24 @@ class _UnavailableToolAccess:
         )
 
 
+class _UnavailableModelAccess:
+    async def generate(
+        self, provider_name: str, request: ModelRequest, /
+    ) -> ModelResponse:
+        raise ToolAccessUnavailableError(
+            "No managed model provider is attached to this context."
+        )
+
+
+class _UnavailableRetrievalAccess:
+    async def search(
+        self, retriever_name: str, request: RetrievalRequest, /
+    ) -> RetrievalResponse:
+        raise ToolAccessUnavailableError(
+            "No managed retriever is attached to this context."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionContext:
     """Immutable run metadata, legacy handles, and explicit tool access."""
@@ -68,6 +104,8 @@ class ExecutionContext:
     agent_name: str
     tool_handles: Mapping[str, ToolHandle] = field(default_factory=dict)
     tools: ToolAccess = field(default_factory=_UnavailableToolAccess)
+    models: ModelAccess = field(default_factory=_UnavailableModelAccess)
+    retrievers: RetrievalAccess = field(default_factory=_UnavailableRetrievalAccess)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -87,4 +125,8 @@ class ExecutionContext:
             getattr(self.tools, "call_sync", None)
         ):
             raise ValueError("tools must provide call and call_sync methods")
+        if not callable(getattr(self.models, "generate", None)):
+            raise ValueError("models must provide a generate method")
+        if not callable(getattr(self.retrievers, "search", None)):
+            raise ValueError("retrievers must provide a search method")
         object.__setattr__(self, "tool_handles", MappingProxyType(handles))

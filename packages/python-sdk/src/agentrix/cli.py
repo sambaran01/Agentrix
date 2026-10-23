@@ -7,8 +7,20 @@ from typing import Annotated
 
 import typer
 
-from agentrix import Agentrix, RunStatus
+from agentrix import (
+    Agentrix,
+    ComparisonStatus,
+    EvidenceCategory,
+    RecordingCompleteness,
+    RegressionResult,
+    ReplayError,
+    ReplayOutcome,
+    ReplayResult,
+    RunStatus,
+    read_recording,
+)
 from agentrix.plugins import AgentPluginError, register_installed_agent
+from agentrix.recording.errors import RecordingReadError
 from agentrix.reports import ReportReadError, RunReport, read_run_report
 from agentrix.runner.models import ExecutionResult
 from agentrix.scenarios.loader import ScenarioValidationError, load_scenario
@@ -47,6 +59,20 @@ def test(
             help="Directory where versioned run reports are stored.",
         ),
     ] = Path(".agentrix/runs"),
+    record: Annotated[
+        bool,
+        typer.Option(
+            "--record",
+            help="Capture interactions through Agentrix-registered tools.",
+        ),
+    ] = False,
+    recordings_dir: Annotated[
+        Path,
+        typer.Option(
+            "--recordings-dir",
+            help="Directory where recordings are stored when --record is enabled.",
+        ),
+    ] = Path(".agentrix/recordings"),
 ) -> None:
     """Run a validated scenario with its installed agent plugin."""
     try:
@@ -55,7 +81,7 @@ def test(
         typer.echo(f"Invalid scenario: {error}", err=True)
         raise typer.Exit(code=2) from None
 
-    agentrix = Agentrix(report_dir=runs_dir)
+    agentrix = Agentrix(report_dir=runs_dir, recording_dir=recordings_dir)
     try:
         register_installed_agent(agentrix, scenario.agent)
     except AgentPluginError as error:
@@ -63,12 +89,23 @@ def test(
         raise typer.Exit(code=2) from None
 
     try:
-        result = asyncio.run(agentrix.run(scenario))
+        result = asyncio.run(agentrix.run(scenario, record=record))
     except Exception:
         typer.echo("Scenario execution failed; internal details are omitted.", err=True)
         raise typer.Exit(code=2) from None
 
     typer.echo(f"Run ID: {result.run_id}")
+    if result.recording_id is not None:
+        typer.echo(f"Recording ID: {result.recording_id}")
+        if result.recording_completeness is not None:
+            typer.echo(f"Recording completeness: {result.recording_completeness.value}")
+        if result.recording_path is not None:
+            typer.echo(f"Recording: {result.recording_path}")
+        if result.recording_error is not None:
+            typer.echo(
+                "Recording error: "
+                f"{result.recording_error.code}: {result.recording_error.message}"
+            )
     if result.report_path is not None:
         typer.echo(f"Report: {result.report_path}")
         try:
@@ -80,6 +117,11 @@ def test(
     else:
         _display_execution_summary(result)
 
+    if record and (
+        result.recording_error is not None
+        or result.recording_completeness is not RecordingCompleteness.COMPLETE
+    ):
+        raise typer.Exit(code=2)
     if result.status is RunStatus.PASSED:
         raise typer.Exit(code=0)
     if result.status is RunStatus.FAILED:
@@ -108,6 +150,106 @@ def report(
     _display_report(loaded_report, json_output=json_output)
 
 
+@app.command()
+def replay(
+    recording_id: str,
+    recordings_dir: Annotated[
+        Path,
+        typer.Option("--recordings-dir", help="Directory containing local recordings."),
+    ] = Path(".agentrix/recordings"),
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print the typed replay result as JSON."),
+    ] = False,
+) -> None:
+    """Replay a recording with no live calls through managed tools."""
+    try:
+        recording = read_recording(recording_id, recordings_dir)
+    except RecordingReadError as error:
+        typer.echo(f"Cannot read recording: {error}", err=True)
+        raise typer.Exit(code=2) from None
+
+    agentrix = Agentrix(recording_dir=recordings_dir)
+    try:
+        register_installed_agent(agentrix, recording.agent_identifier)
+        result = asyncio.run(agentrix.replay(recording_id))
+    except (AgentPluginError, ReplayError) as error:
+        typer.echo(f"Replay unavailable: {error}", err=True)
+        raise typer.Exit(code=2) from None
+    except RecordingReadError as error:
+        typer.echo(f"Cannot read recording: {error}", err=True)
+        raise typer.Exit(code=2) from None
+    except Exception:
+        typer.echo("Replay failed; internal details are omitted.", err=True)
+        raise typer.Exit(code=2) from None
+
+    _display_replay_result(result, json_output=json_output)
+    if result.outcome is ReplayOutcome.REPLAYED:
+        raise typer.Exit(code=0)
+    if result.outcome is ReplayOutcome.DIVERGED:
+        raise typer.Exit(code=1)
+    raise typer.Exit(code=2)
+
+
+@app.command()
+def regress(
+    recording_id: str,
+    recordings_dir: Annotated[
+        Path,
+        typer.Option("--recordings-dir", help="Directory containing local recordings."),
+    ] = Path(".agentrix/recordings"),
+    runs_dir: Annotated[
+        Path,
+        typer.Option("--runs-dir", help="Directory containing source run reports."),
+    ] = Path(".agentrix/runs"),
+    required_categories: Annotated[
+        list[EvidenceCategory] | None,
+        typer.Option(
+            "--require",
+            help=(
+                "Required evidence category; repeat as needed. Interactions are "
+                "always required; explicit values replace the optional defaults."
+            ),
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print the typed regression result as JSON."),
+    ] = False,
+) -> None:
+    """Compare a trusted agent's strict replay with its source run evidence."""
+    try:
+        recording = read_recording(recording_id, recordings_dir)
+    except RecordingReadError as error:
+        typer.echo(f"Cannot read recording: {error}", err=True)
+        raise typer.Exit(code=2) from None
+
+    agentrix = Agentrix(recording_dir=recordings_dir, report_dir=runs_dir)
+    try:
+        register_installed_agent(agentrix, recording.agent_identifier)
+        result = asyncio.run(
+            agentrix.regress(
+                recording_id,
+                required_categories=(
+                    None if required_categories is None else set(required_categories)
+                ),
+            )
+        )
+    except AgentPluginError as error:
+        typer.echo(f"Cannot resolve recording agent: {error}", err=True)
+        raise typer.Exit(code=2) from None
+    except Exception:
+        typer.echo("Regression failed; internal details are omitted.", err=True)
+        raise typer.Exit(code=2) from None
+
+    _display_regression_result(result, json_output=json_output)
+    if result.status is ComparisonStatus.MATCH:
+        raise typer.Exit(code=0)
+    if result.status in (ComparisonStatus.REGRESSION, ComparisonStatus.DIVERGED):
+        raise typer.Exit(code=1)
+    raise typer.Exit(code=2)
+
+
 def _display_execution_summary(result: ExecutionResult) -> None:
     typer.echo(f"Scenario: {result.scenario_id}")
     typer.echo(f"Agent: {result.agent_name}")
@@ -121,6 +263,63 @@ def _display_execution_summary(result: ExecutionResult) -> None:
         typer.echo(f"Error: {result.error.code.value}: {result.error.message}")
     if result.report_error is not None:
         typer.echo(f"Report error: {result.report_error.message}")
+    if result.recording_error is not None:
+        typer.echo(f"Recording error: {result.recording_error.message}")
+
+
+def _display_replay_result(result: ReplayResult, *, json_output: bool) -> None:
+    if json_output:
+        typer.echo(result.model_dump_json(indent=2))
+        return
+    typer.echo(f"Replay ID: {result.replay_id}")
+    typer.echo(f"Recording ID: {result.source_recording_id}")
+    typer.echo(f"Source run ID: {result.source_run_id}")
+    typer.echo(f"Scenario: {result.scenario_identifier}")
+    typer.echo(f"Agent: {result.agent_identifier}")
+    typer.echo(f"Outcome: {result.outcome.value}")
+    typer.echo(
+        "Interactions: "
+        f"{result.consumed_interaction_count}/{result.expected_interaction_count}"
+    )
+    typer.echo(
+        "Historical effects: "
+        f"{len(result.historical_effect_ids)} (no effects recommitted)"
+    )
+    if result.mismatch is not None:
+        typer.echo(f"Mismatch: {result.mismatch.message}", err=True)
+    if result.error is not None:
+        typer.echo(f"Error: {result.error.code}: {result.error.message}", err=True)
+
+
+def _display_regression_result(result: RegressionResult, *, json_output: bool) -> None:
+    if json_output:
+        typer.echo(result.model_dump_json(indent=2))
+        return
+    typer.echo(f"Regression ID: {result.regression_id}")
+    typer.echo(f"Recording ID: {result.source_recording_id or '<unavailable>'}")
+    typer.echo(f"Source run ID: {result.source_run_id or '<unavailable>'}")
+    typer.echo(f"Replay ID: {result.replay_id or '<not run>'}")
+    typer.echo(f"Agent: {result.agent_identifier or '<unavailable>'}")
+    typer.echo(f"Status: {result.status.value}")
+    typer.echo("Evidence:")
+    for item in result.evidence:
+        requirement = "required" if item.required else "optional"
+        typer.echo(f"  {item.category.value}: {item.status.value} ({requirement})")
+    if result.differences:
+        typer.echo("Differences:")
+        for difference in result.differences:
+            location = "" if difference.path is None else f" at {difference.path}"
+            typer.echo(
+                f"  {difference.category.value}: {difference.code}{location}: "
+                f"{difference.message}"
+            )
+    if result.unavailable_evidence:
+        typer.echo(
+            "Unavailable evidence: "
+            + ", ".join(category.value for category in result.unavailable_evidence)
+        )
+    for diagnostic in result.diagnostics:
+        typer.echo(f"Diagnostic: {diagnostic.code}: {diagnostic.message}")
 
 
 def _display_report(report: RunReport, *, json_output: bool = False) -> None:
