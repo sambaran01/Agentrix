@@ -4,7 +4,7 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and eventually durably executing AI agents**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; a Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; later milestones add permissioned tools and approvals, a local observability UI, and distributed workers.
 
-> **Status: M1–M2 and M3.1–M3.4 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, and explicit external-effect reconciliation. M3.5–M3.6 remain not started. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md).
+> **Status: M1–M2 and M3.1–M3.6 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, and explicit external-effect reconciliation. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -24,7 +24,7 @@ A demo agent may succeed under ideal conditions but duplicate a payment after a 
 6. Opt in to recording registered-tool interactions with `agentrix test <scenario.yaml> --record` or `await app.run(scenario, record=True)` (M2.1), then replay with `agentrix replay <recording-id>` (M2.2).
 7. Compare strict replay interactions and output with `agentrix regress <recording-id>` (M2.3); assertion and final-state comparisons remain unavailable.
 8. Optionally adapt a compiled LangGraph graph with `agentrix[langgraph]` (M2.4); graph calls to managed tools use the same simulation, recording, replay, and regression boundary.
-9. Execute sequential Rust-registered durable workflow steps locally (M3.3); future milestones add Python workers, approvals, and a local UI.
+9. Submit supported durable workflows through the optional Python HTTP client to Rust-registered handlers (M3.5); arbitrary Python agents still execute only in the Python local runtime.
 
 M1.6 returns a final scenario status and typed invocation outcome, evaluates assertions only against actual run evidence, and persists a redacted, bounded report atomically. M1.7 completes the offline scenario CLI and reproducible refund demonstrations. M2.1 adds opt-in, versioned recording at Agentrix's registered-tool boundary; M2.2 adds strict replay through that boundary without invoking tool handlers; M2.3 compares replayed interactions and output against source evidence; M2.4 optionally adapts compiled LangGraph graphs; M2.5 adds managed model/retrieval calls and offline RAG reliability scenarios.
 
@@ -34,13 +34,14 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 |---|---|---|
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
-| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.4 complete locally; M3.5–M3.6 not started |
+| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
 | M4 | Tool permissions, approvals, audit and isolation | Not started |
 | M5 | OpenTelemetry and React dashboard | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
 See [M2 release readiness](docs/M2_RELEASE_READINESS.md) for audited limitations and verification evidence.
+See [M3 release readiness](docs/M3_RELEASE_READINESS.md) for durable-execution verification, crash evidence, performance observations, and release blockers.
 
 ## Architecture
 
@@ -217,6 +218,72 @@ M3.1 adds a stable-Rust Cargo workspace and a stateless Axum coordinator. The
 and emits structured request logs. It does not persist workflows, schedule
 steps, connect to PostgreSQL, or start Python workers. `health/ready` reports
 only that this coordinator process can serve requests.
+
+## Durable coordinator client (M3.5)
+
+The optional `agentrix[durable]` extra installs HTTPX for the async Python client.
+It talks to the Rust coordinator's versioned `/v1` HTTP/JSON API; it does not
+start Rust, PostgreSQL, or workers. The current binary accepts the Rust handler
+`json.identity`; Python functions and local YAML scenarios are not serialized
+or dispatched into Rust.
+
+```python
+import asyncio
+from agentrix.durable import AsyncDurableClient, DurableStepInput
+
+
+async def main() -> None:
+    async with AsyncDurableClient("http://127.0.0.1:8080") as client:
+        workflow = await client.create_workflow(
+            name="copy-value",
+            steps=[
+                DurableStepInput(
+                    name="copy",
+                    handler_id="json.identity",
+                    input={"value": 42},
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(workflow.id, timeout=30)
+        outputs = await client.list_results(completed.id)
+        print(completed.status, outputs[0].output)
+
+
+asyncio.run(main())
+```
+
+Install with `pip install 'agentrix[durable]'`. Configure and start a local
+coordinator with PostgreSQL and execution enabled as documented in
+`docs/API_DESIGN.md`. Workflow creation POSTs are not automatically retried: a
+connection timeout has an ambiguous outcome, not a proof of failed creation.
+The SDK's bounded wait helper reports client timeout separately from workflow
+status. The default coordinator bind remains loopback and unauthenticated.
+
+For a source checkout with a local PostgreSQL database already created, start
+the coordinator in one terminal:
+
+```powershell
+$env:AGENTRIX_DATABASE_URL = "postgres://postgres:password@127.0.0.1:5432/agentrix_test"
+$env:AGENTRIX_PERSISTENCE_MODE = "postgres"
+$env:AGENTRIX_EXECUTION_MODE = "enabled"
+cargo run -p agentrix-coordinator
+```
+
+Then use the Python CLI from another terminal:
+
+```powershell
+uv sync --locked --all-packages --all-extras
+uv run agentrix durable submit examples/durable/identity-workflow.json
+uv run agentrix durable status <workflow-id>
+uv run agentrix durable steps <workflow-id>
+uv run agentrix durable results <workflow-id>
+uv run agentrix durable events <workflow-id>
+```
+
+Linux/macOS use the same coordinator variables with `export` and the same
+`uv run agentrix durable ...` commands. Set `AGENTRIX_COORDINATOR_URL` or pass
+`--coordinator-url` before the command group when using a deliberately
+configured remote service. The default coordinator itself remains loopback-only.
 
 Install the stable Rust toolchain with [rustup](https://rustup.rs/) and Cargo.
 No Docker, PostgreSQL, Redis, or Python package changes are required to start

@@ -159,6 +159,213 @@ async fn transient_pure_handler_retries_with_durable_backoff_and_succeeds_on_thi
 }
 
 #[tokio::test]
+async fn pure_handler_ambiguous_error_does_not_create_external_operation() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, step_id) =
+        create_one_step(&database, retry_policy(2), "test.pure_ambiguous").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut handlers = StepHandlerRegistry::new();
+    let handler_calls = Arc::clone(&calls);
+    handlers
+        .register_with_safety(
+            "test.pure_ambiguous",
+            HandlerRetrySafety::Pure,
+            move |_: Value| {
+                let calls = Arc::clone(&handler_calls);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err::<Value, _>(HandlerError::classified(
+                            "handler_failed",
+                            ExecutionErrorCategory::Transient,
+                            AttemptOutcomeCategory::Ambiguous,
+                        ))
+                    } else {
+                        Ok(json!({"completed": true}))
+                    }
+                }
+            },
+        )
+        .unwrap();
+    let workers = WorkerPool::start(
+        database.repository.clone(),
+        handlers,
+        ExecutionConfig {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(20),
+            lease_duration: Duration::from_secs(6),
+            heartbeat_interval: Duration::from_secs(1),
+            handler_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_secs(2),
+        },
+    )
+    .unwrap();
+
+    wait_for_status(&database.repository, run_id, WorkflowStatus::Completed).await;
+    assert!(workers.shutdown().await);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        database
+            .repository
+            .get_external_operation(run_id, step_id)
+            .await
+            .unwrap_err(),
+        PersistenceError::ExternalOperationNotFound
+    );
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].retry_decision, Some(RetryDecision::Scheduled));
+    assert_eq!(attempts[1].status, AttemptStatus::Succeeded);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn reconciliation_obeys_handler_deadline_and_keeps_unknown_outcome_visible() {
+    let database = support::TestDatabase::migrated().await;
+    let policy = RetryPolicy {
+        handler_safety: HandlerRetrySafety::Reconciliable,
+        ..retry_policy(3)
+    };
+    let (run_id, step_id) = create_one_step(&database, policy, "test.slow_reconcile").await;
+    let mut handlers = StepHandlerRegistry::new();
+    handlers
+        .register_reconciliable(
+            "test.slow_reconcile",
+            |_: Value, _context| async {
+                Err::<Value, _>(HandlerError::classified(
+                    "provider_timeout",
+                    ExecutionErrorCategory::Timeout,
+                    AttemptOutcomeCategory::Ambiguous,
+                ))
+            },
+            |_context| async {
+                sleep(Duration::from_secs(5)).await;
+                Ok(ReconciliationResult::Unknown {
+                    evidence: json!({"provider_status": "unavailable"}),
+                })
+            },
+        )
+        .unwrap();
+    let workers = WorkerPool::start(
+        database.repository.clone(),
+        handlers,
+        ExecutionConfig {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(20),
+            lease_duration: Duration::from_secs(6),
+            heartbeat_interval: Duration::from_secs(1),
+            handler_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_secs(1),
+        },
+    )
+    .unwrap();
+
+    let reached_attention = timeout(
+        Duration::from_secs(3),
+        wait_for_status(&database.repository, run_id, WorkflowStatus::NeedsAttention),
+    )
+    .await
+    .is_ok();
+    let _ = workers.shutdown().await;
+    assert!(
+        reached_attention,
+        "reconciliation exceeded the worker deadline"
+    );
+    let operation = database
+        .repository
+        .get_external_operation(run_id, step_id)
+        .await
+        .unwrap();
+    assert_eq!(operation.status, ExternalOperationStatus::Unknown);
+    let workflow = database.repository.get_workflow(run_id).await.unwrap();
+    assert_eq!(workflow.status, WorkflowStatus::NeedsAttention);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn generic_transition_cancellation_cannot_strand_active_external_work() {
+    let database = support::TestDatabase::migrated().await;
+    let policy = RetryPolicy {
+        handler_safety: HandlerRetrySafety::NonRepeatable,
+        ..retry_policy(2)
+    };
+    let (run_id, step_id) = create_one_step(&database, policy, "test.active_effect").await;
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(10))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .mark_handler_invocation_started(&claim)
+        .await
+        .unwrap();
+    database
+        .repository
+        .declare_external_operation(&claim)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        database
+            .repository
+            .transition_workflow(run_id, 2, WorkflowStatus::Cancelled, None, None)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert!(matches!(
+        database
+            .repository
+            .transition_step(run_id, step_id, 2, StepStatus::Cancelled, None, None)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Running
+    );
+    assert_eq!(
+        database
+            .repository
+            .get_external_operation(run_id, step_id)
+            .await
+            .unwrap()
+            .status,
+        ExternalOperationStatus::Declared
+    );
+
+    database.repository.cancel_workflow(run_id).await.unwrap();
+    assert_eq!(
+        database
+            .repository
+            .get_external_operation(run_id, step_id)
+            .await
+            .unwrap()
+            .status,
+        ExternalOperationStatus::Unknown
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_attempts(run_id, step_id, 10)
+            .await
+            .unwrap()[0]
+            .status,
+        AttemptStatus::Cancelled
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn retry_exhaustion_is_terminal_and_does_not_create_an_extra_attempt() {
     let database = support::TestDatabase::migrated().await;
     let (run_id, step_id) = create_one_step(&database, retry_policy(2), "test.always_fails").await;
@@ -234,7 +441,7 @@ async fn nonrepeatable_ambiguous_outcome_requires_versioned_resolution_and_keeps
             &claim,
             ExternalOperationStatus::Unknown,
             None,
-            json!({"provider_status": "no response", "api_key": "test-secret", "nested": {"access_token": "nested-secret", "note": "retained"}}),
+            json!({"provider_status": "no response", "api_key": "test-secret", "session_token": "session-secret", "nested": {"access_token": "nested-secret", "note": "retained"}}),
         )
         .await
         .unwrap();
@@ -269,6 +476,7 @@ async fn nonrepeatable_ambiguous_outcome_requires_versioned_resolution_and_keeps
         .unwrap();
     assert_eq!(ambiguous.status, ExternalOperationStatus::Unknown);
     assert_eq!(ambiguous.evidence["api_key"], "[REDACTED]");
+    assert_eq!(ambiguous.evidence["session_token"], "[REDACTED]");
     assert_eq!(ambiguous.evidence["nested"]["access_token"], "[REDACTED]");
     assert_eq!(ambiguous.evidence["nested"]["note"], "retained");
     assert!(

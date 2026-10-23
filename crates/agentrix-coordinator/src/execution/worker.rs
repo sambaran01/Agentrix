@@ -260,7 +260,7 @@ async fn execute_claim(
 
     if claim.reconciliation_required && handler_safety == HandlerRetrySafety::Reconciliable {
         let context = ExecutionContext::new(claim.clone(), repository.clone());
-        match reconcile_ambiguous(repository, handlers, handler_id, claim, context).await {
+        match reconcile_ambiguous(repository, handlers, handler_id, claim, context, config).await {
             ReconciledOutcome::Applied => return,
             ReconciledOutcome::NotApplied => {}
             ReconciledOutcome::Unknown => {
@@ -310,7 +310,7 @@ async fn execute_claim(
                         }
                         Err(PersistenceError::LeaseLost) => warn!(step_id = %claim.step_id, "worker.result_rejected_after_lease_loss"),
                         Err(PersistenceError::ExternalOperationConflict) => {
-                            fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "external_outcome_unconfirmed", category: ExecutionErrorCategory::Unavailable, outcome: AttemptOutcomeCategory::Ambiguous, retry_safe: handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
+                            fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "external_outcome_unconfirmed", category: ExecutionErrorCategory::Unavailable, outcome: AttemptOutcomeCategory::Ambiguous, retry_safe: handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety, config).await;
                         }
                         Err(failure) => warn!(step_id = %claim.step_id, error_code = %failure, "worker.result_commit_failed"),
                     },
@@ -323,7 +323,7 @@ async fn execute_claim(
                             AttemptOutcomeCategory::KnownNoEffect
                                 | AttemptOutcomeCategory::ConfirmedNotApplied
                         );
-                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: handler_error.code(), category: handler_error.category(), outcome: handler_error.outcome(), retry_safe }, handler_safety).await;
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: handler_error.code(), category: handler_error.category(), outcome: handler_error.outcome(), retry_safe }, handler_safety, config).await;
                     }
                     Err(join_error) if join_error.is_panic() => {
                         let outcome = if handler_safety == HandlerRetrySafety::Pure {
@@ -331,11 +331,11 @@ async fn execute_claim(
                         } else {
                             AttemptOutcomeCategory::Ambiguous
                         };
-                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_panicked", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_panicked", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety, config).await;
                     }
                     Err(_) => {
                         let outcome = if handler_safety == HandlerRetrySafety::Pure { AttemptOutcomeCategory::KnownNoEffect } else { AttemptOutcomeCategory::Ambiguous };
-                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_cancelled", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_cancelled", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety, config).await;
                     }
                 }
                 return;
@@ -343,7 +343,7 @@ async fn execute_claim(
             _ = &mut deadline => {
                 handler.abort().await;
                 let outcome = if handler_safety == HandlerRetrySafety::Pure { AttemptOutcomeCategory::KnownNoEffect } else { AttemptOutcomeCategory::Ambiguous };
-                fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::TimedOut, error_code: "handler_timeout", category: ExecutionErrorCategory::Timeout, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
+                fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::TimedOut, error_code: "handler_timeout", category: ExecutionErrorCategory::Timeout, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety, config).await;
                 return;
             }
             _ = heartbeats.tick() => {
@@ -378,10 +378,19 @@ async fn reconcile_ambiguous(
     handler_id: &str,
     claim: &ClaimedStep,
     context: ExecutionContext,
+    config: &ExecutionConfig,
 ) -> ReconciledOutcome {
-    let result = match handlers.reconcile(handler_id, context.clone()).await {
-        Ok(Some(result)) => result,
-        Ok(None) | Err(_) => return ReconciledOutcome::Unknown,
+    let Some(result) = run_reconciler_with_lease(
+        repository,
+        handlers,
+        handler_id,
+        claim,
+        context.clone(),
+        config,
+    )
+    .await
+    else {
+        return ReconciledOutcome::Unknown;
     };
 
     match result {
@@ -442,6 +451,51 @@ async fn reconcile_ambiguous(
     }
 }
 
+async fn run_reconciler_with_lease(
+    repository: &WorkflowRepository,
+    handlers: &StepHandlerRegistry,
+    handler_id: &str,
+    claim: &ClaimedStep,
+    context: ExecutionContext,
+    config: &ExecutionConfig,
+) -> Option<ReconciliationResult> {
+    let registry = handlers.clone();
+    let identifier = handler_id.to_owned();
+    let mut reconciler = AbortOnDrop::new(tokio::spawn(async move {
+        registry.reconcile(&identifier, context).await
+    }));
+    let deadline = sleep(config.handler_timeout);
+    tokio::pin!(deadline);
+    let mut heartbeats = interval(config.heartbeat_interval);
+    heartbeats.tick().await;
+
+    loop {
+        tokio::select! {
+            result = &mut *reconciler => {
+                return match result {
+                    Ok(Ok(Some(result))) => Some(result),
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => None,
+                };
+            }
+            _ = &mut deadline => {
+                reconciler.abort().await;
+                warn!(step_id = %claim.step_id, "worker.reconciliation_deadline_exceeded");
+                return None;
+            }
+            _ = heartbeats.tick() => {
+                match repository.renew_lease(claim, config.lease_duration).await {
+                    Ok(expiry) => debug!(step_id = %claim.step_id, lease_expires_at = %expiry, "worker.reconciliation_lease_renewed"),
+                    Err(failure) => {
+                        reconciler.abort().await;
+                        warn!(step_id = %claim.step_id, error_code = %failure, "worker.reconciliation_lease_lost");
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct HandlerFailure<'a> {
     attempt_status: AttemptStatus,
     error_code: &'a str,
@@ -457,6 +511,7 @@ async fn fail_handler_outcome(
     claim: &ClaimedStep,
     mut failure: HandlerFailure<'_>,
     handler_safety: HandlerRetrySafety,
+    config: &ExecutionConfig,
 ) {
     if failure.outcome == AttemptOutcomeCategory::Ambiguous
         && handler_safety == HandlerRetrySafety::Reconciliable
@@ -467,6 +522,7 @@ async fn fail_handler_outcome(
             handler_id,
             claim,
             ExecutionContext::new(claim.clone(), repository.clone()),
+            config,
         )
         .await
         {

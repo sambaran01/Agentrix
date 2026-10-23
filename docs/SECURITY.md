@@ -195,6 +195,16 @@ Sanitized errors persist validated codes, not raw exception text. Shutdown may
 leave an active lease to expire. PostgreSQL remains authoritative, but this
 does not provide multi-tenant isolation or safe remote access.
 
+The M3.5 optional Python durable client defaults to `http://127.0.0.1:8080`,
+disables HTTPX environment proxy inheritance, rejects URL credentials, and
+redacts known sensitive JSON field names in CLI JSON output. Applications may
+explicitly configure another HTTP(S) origin; this is not authenticated or
+trusted automatically and does not change the coordinator's loopback-only
+default bind. Workflow input/output and operator evidence can contain sensitive
+data; field-name redaction is not comprehensive secret detection. Python
+callables remain trusted local code and are never transferred to Rust by this
+client.
+
 ## M3–M4 controls
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.
 - SQLx state transitions and event writes use explicit PostgreSQL transactions; lease fencing is checked on every worker completion. Redis Streams never authorizes work or replaces PostgreSQL truth.
@@ -210,3 +220,25 @@ Bind to `127.0.0.1` by default. Protect against XSS in prompts/tool outputs, uns
 
 ## Security release gates
 Document supported threat model, dependency scanning, secret scanning, privacy handling, and private vulnerability reporting contact. **Owner decision pending:** security contact and license before public release.
+
+## M3.6 audit notes
+The local M3.6 review found and closed a state-transition bypass: generic
+repository transitions no longer provide a shortcut to workflow cancellation,
+attention resolution, or direct terminal completion. Worker completion remains
+lease/fencing checked and event-coupled. This does not authenticate the
+loopback API or isolate trusted Rust handlers.
+
+The locked Rust dependency audit reports `RUSTSEC-2023-0071` for RSA through
+SQLx's optional MySQL dependency. The coordinator disables SQLx default
+features and its resolved active dependency tree contains no `rsa` crate. CI
+records this scoped ignore; remove it if a dependency feature or upgrade adds
+that path, and re-audit before release. This is a scanner finding, not a claim
+that Rust dependencies are vulnerability-free. Python `uv audit --locked`
+reported no known vulnerabilities for the locked Python dependency set at the
+time of the local check.
+
+Artifacts and workflow JSON remain unsigned and may contain sensitive inputs,
+outputs, or operator evidence. Field-name redaction is not comprehensive
+secret detection. A public release remains blocked on an approved license,
+security contact/private reporting path, and an owner-approved retention and
+privacy policy.

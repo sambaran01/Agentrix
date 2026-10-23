@@ -169,6 +169,33 @@ use disposable `agentrix_test[_suffix]` schemas. M3.5+ will cover Python worker
 protocol compatibility; M6 tests additionally cover duplicate Redis Streams
 delivery against PostgreSQL truth.
 
+M3.5 adds mocked HTTPX contract tests for strict response models, unknown enum
+rejection, additive fields, UUID/datetime parsing, pagination, timeout and
+ambiguous POST behavior, sanitized errors, bounded responses, and API methods.
+`tests/test_durable_e2e.py` launches the Rust binary built with the
+non-production `test-support` feature against a disposable loopback PostgreSQL
+database. It submits a three-step workflow from Python, checks outputs/events/
+attempts, restarts the coordinator, verifies persisted state, rejects an
+unknown handler, observes an ambiguous external operation and version conflict,
+resolves only with explicit evidence, and cancels a delayed step before its
+successor is claimed. CI sets `AGENTRIX_DURABLE_TEST_DATABASE_URL`; without it
+pytest reports the test as skipped rather than representing it as verified.
+
+## M3.6 reliability audit
+The local M3.6 audit adds actual child-process termination tests (not merely
+raised exceptions) for coordinator death during handler execution and after
+confirmed external-operation evidence is committed but before handler result
+persistence. They assert lease reclaim/fencing and no repeated operation when
+confirmed-applied evidence exists. The full Rust/PostgreSQL suite also covers
+transaction rollback, stale claims, retry/reconciliation, cancellation,
+shutdown, and restart. The audit separately labels crash points without a
+dedicated forced-termination test; see `docs/M3_RELEASE_READINESS.md`.
+
+`scripts/m3_performance_baseline.py` measures local real-PostgreSQL workflow
+creation, first claim, handler-result commit, event retrieval, and a three-step
+workflow. It reports sample p50/p95 without thresholds and is an observation,
+not a production performance guarantee.
+
 ## Test design rules
 Use deterministic reference agents and simulators, fixed seeds, bounded waits, and isolated temporary directories. Do not require paid LLM APIs or network for core CI. Separate measured benchmarks from synthetic expected outputs.
 

@@ -9,6 +9,7 @@
 | pytest | Unit/integration tests | M1 | Established testing tools |
 | Ruff | Lint/format | M1 | Low-friction quality gate |
 | mypy | Static checks | M1 | Public API safety |
+| HTTPX (optional `durable` extra) | Async Python client for the Rust `/v1` workflow API | M3.5 | Connection pooling and typed HTTP/JSON calls without adding a core SDK dependency |
 | LangGraph/LangChain | Optional adapters | M2+ | Interoperate, don't replace |
 | Rust stable toolchain and Cargo | Shared Rust domain types and coordinator foundation | M3.1 | Explicit ownership and strong types for systems infrastructure; workload performance must be measured |
 | Tokio | Rust async runtime and bounded service lifecycle | M3.1 | Async HTTP service and graceful shutdown |
@@ -19,7 +20,7 @@
 | Serde / serde_json | Rust serialization and JSON | M3.1 | Health/error JSON and future versioned HTTP/JSON contracts |
 | thiserror / anyhow | Rust domain/library and application-level errors | M3.1 | Explicit typed errors with application context |
 | tracing / tracing-subscriber | Rust structured logging | M3.1 | Request spans and service lifecycle diagnostics |
-| HTTP/JSON (versioned) | Future Rust coordinator ↔ Python worker protocol | M3.4+ | Explicit service boundary across languages; M3.3 uses in-process Rust handlers |
+| HTTP/JSON (versioned) | Python SDK client ↔ Rust coordinator API; future Rust coordinator ↔ Python worker protocol remains separate | M3.5 | Explicit cross-language service boundary; M3.3+ currently executes Rust-registered handlers in-process |
 | tonic / Prost | Optional future Rust RPC | M3+ only if justified | Adopt only for demonstrated protocol requirements |
 | cargo test / cargo fmt / cargo clippy | Rust tests, formatting, linting | M3.1 | Rust quality gates begin with the Rust workspace |
 | OpenTelemetry | Python/Rust traces and metrics | M5 | Cross-component observability |
@@ -35,7 +36,7 @@
 Kubernetes, service mesh, hosted auth, managed queues beyond the M6 Redis Streams coordination role, cloud billing. Introduce only with measurable need.
 
 ## Dependency boundaries
-Core Python `agentrix` package should import no optional agent framework. Use extras for integrations. M1/M2 local artifacts live under `.agentrix/runs/`; M3 PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend does not absorb Python AI-agent execution. M3.3's local Rust step-handler executor is infrastructure-only; a later milestone may connect Python workers through the versioned HTTP/JSON protocol.
+Core Python `agentrix` package should import no optional agent framework or HTTP client. Use extras for integrations. M1/M2 local artifacts live under `.agentrix/runs/`; M3 PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend does not absorb Python AI-agent execution. M3.5's HTTPX-backed Python client submits Rust handler IDs and inspects durable state; it is not a Python worker protocol. A later milestone may connect Python workers through a distinct versioned protocol.
 
 ## Decisions to revisit
 Consider tonic/Prost only if measured worker-protocol requirements justify RPC; object storage for large traces; dashboard deployment mode. Record implementation decisions without changing the defined system boundaries.

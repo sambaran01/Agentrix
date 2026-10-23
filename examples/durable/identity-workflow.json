@@ -1,0 +1,15 @@
+{
+  "name": "copy-value",
+  "input": {
+    "source": "python-sdk"
+  },
+  "steps": [
+    {
+      "name": "copy",
+      "handler_id": "json.identity",
+      "input": {
+        "value": 42
+      }
+    }
+  ]
+}

@@ -1,0 +1,496 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from agentrix.durable.client import AsyncDurableClient
+from agentrix.durable.errors import (
+    AmbiguousWorkflowSubmissionCancelledError,
+    AmbiguousWorkflowSubmissionError,
+    CoordinatorApiError,
+    CoordinatorProtocolError,
+    WorkflowWaitTimeoutError,
+)
+from agentrix.durable.models import (
+    DurableRetryPolicy,
+    DurableStepInput,
+    DurableStepResult,
+    DurableWorkflow,
+    WorkflowStatus,
+)
+
+WORKFLOW_ID = "16adcd42-a2d8-4809-9121-3494dc62b539"
+STEP_ID = "5c61eb1a-c34e-48fb-bb5b-f82954f614e6"
+NOW = "2026-10-23T12:00:00Z"
+
+
+def workflow_payload(status: str = "PENDING") -> dict[str, Any]:
+    return {
+        "id": WORKFLOW_ID,
+        "name": "integration",
+        "status": status,
+        "created_at": NOW,
+        "updated_at": NOW,
+        "completed_at": None,
+        "version": 1,
+        "future_additive_field": "ignored",
+    }
+
+
+def test_response_models_are_strict_for_enums_but_allow_additive_fields() -> None:
+    workflow = DurableWorkflow.model_validate_json(json.dumps(workflow_payload()))
+
+    assert workflow.status is WorkflowStatus.PENDING
+    assert workflow.id == UUID(WORKFLOW_ID)
+    assert workflow.created_at == datetime(2026, 10, 23, 12, 0, tzinfo=UTC)
+    assert not hasattr(workflow, "future_additive_field")
+
+    invalid = workflow_payload(status="FUTURE_STATUS")
+    with pytest.raises(ValidationError):
+        DurableWorkflow.model_validate_json(json.dumps(invalid))
+
+
+def test_retry_policy_and_step_input_match_rust_wire_contract() -> None:
+    policy = DurableRetryPolicy.model_validate_json(
+        json.dumps(
+            {
+                "max_attempts": 3,
+                "initial_delay_ms": 1000,
+                "max_delay_ms": 60000,
+                "backoff_multiplier_milli": 2000,
+                "jitter_percent": 0,
+                "retryable_error_categories": [],
+                "handler_safety": "PURE",
+            }
+        )
+    )
+    step = DurableStepInput(name="identity", handler_id="json.identity", input={"x": 1})
+
+    assert policy.handler_safety.value == "PURE"
+    assert step.model_dump(mode="json", exclude_none=True) == {
+        "name": "identity",
+        "handler_id": "json.identity",
+        "input": {"x": 1},
+        "retry_policy": {
+            "max_attempts": 3,
+            "initial_delay_ms": 1000,
+            "max_delay_ms": 60000,
+            "backoff_multiplier_milli": 2000,
+            "jitter_percent": 0,
+            "retryable_error_categories": [],
+            "handler_safety": "NON_REPEATABLE",
+        },
+    }
+    with pytest.raises(ValidationError):
+        DurableRetryPolicy.model_validate(
+            {
+                "max_attempts": 11,
+                "initial_delay_ms": 1000,
+                "max_delay_ms": 60000,
+                "backoff_multiplier_milli": 2000,
+                "jitter_percent": 0,
+                "retryable_error_categories": [],
+            }
+        )
+
+
+def test_result_model_distinguishes_absent_output_from_json_null() -> None:
+    absent = DurableStepResult.model_validate_json(
+        json.dumps({"step_id": STEP_ID, "status": "PENDING", "has_output": False})
+    )
+    present_null = DurableStepResult.model_validate_json(
+        json.dumps(
+            {
+                "step_id": STEP_ID,
+                "status": "COMPLETED",
+                "has_output": True,
+                "output": None,
+            }
+        )
+    )
+
+    assert absent.has_output is False
+    assert present_null.has_output is True
+    assert present_null.output is None
+
+    with pytest.raises(ValidationError):
+        DurableStepResult.model_validate_json(
+            json.dumps({"step_id": STEP_ID, "status": "COMPLETED", "has_output": True})
+        )
+
+
+def test_client_offset_limit_matches_coordinator() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            await client.list_steps(WORKFLOW_ID, offset=1_000_000)
+            with pytest.raises(
+                ValueError, match="offset must be between 0 and 1000000"
+            ):
+                await client.list_steps(WORKFLOW_ID, offset=1_000_001)
+            with pytest.raises(
+                ValueError, match="offset must be between 0 and 1000000"
+            ):
+                await client.list_results(WORKFLOW_ID, offset=1_000_001)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+
+
+def test_client_import_is_optional_and_reports_install_hint_without_httpx() -> None:
+    script = """
+import sys
+from importlib.abc import MetaPathFinder
+
+class BlockHttpx(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'httpx' or fullname.startswith('httpx.'):
+            raise ModuleNotFoundError('httpx intentionally unavailable')
+
+sys.meta_path.insert(0, BlockHttpx())
+import agentrix
+from agentrix.durable.models import DurableWorkflow
+try:
+    from agentrix.durable import AsyncDurableClient
+except Exception as error:
+    from agentrix.durable.errors import DurableDependencyError
+    assert isinstance(error, DurableDependencyError)
+    assert 'agentrix[durable]' in str(error)
+else:
+    raise AssertionError('client import unexpectedly succeeded without httpx')
+"""
+    source_root = Path(__file__).parents[1] / "packages" / "python-sdk" / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_invalid_uuid_and_pagination_inputs_are_rejected_locally() -> None:
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=workflow_payload())
+            )
+        ) as client:
+            with pytest.raises(ValueError, match="lowercase hyphenated UUIDs"):
+                await client.get_workflow(WORKFLOW_ID.upper())
+            with pytest.raises(ValueError, match="limit must be between"):
+                await client.list_steps(WORKFLOW_ID, limit=101)
+
+    asyncio.run(run())
+
+
+def test_client_rejects_credentials_and_non_origin_urls() -> None:
+    for url in (
+        "http://user:password@example.test",
+        "http://127.0.0.1:8080/prefix",
+        "file:///tmp/coordinator",
+    ):
+        with pytest.raises(ValueError, match=r"HTTP\(S\) origin"):
+            AsyncDurableClient(url)
+
+    with pytest.raises(ValueError, match="request timeouts must be positive"):
+        AsyncDurableClient(total_timeout=float("inf"))
+
+
+def test_client_posts_typed_workflow_without_automatic_mutation_retry() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(201, json=workflow_payload())
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            result = await client.create_workflow(
+                name="integration",
+                steps=[
+                    DurableStepInput(
+                        name="identity", handler_id="json.identity", input={"x": 1}
+                    )
+                ],
+            )
+
+        assert result.id == UUID(WORKFLOW_ID)
+        assert len(seen) == 1
+        assert seen[0].method == "POST"
+        assert seen[0].url.path == "/v1/workflows"
+        body = json.loads(seen[0].content)
+        assert body["name"] == "integration"
+        assert body["steps"][0]["handler_id"] == "json.identity"
+
+    asyncio.run(run())
+
+
+def test_workflow_input_preserves_all_json_types_including_null() -> None:
+    submitted: list[object] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        submitted.append(json.loads(request.content)["input"])
+        return httpx.Response(201, json=workflow_payload())
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            await client.create_workflow(
+                name="scalar-input",
+                input=42,
+                steps=[DurableStepInput(name="identity", handler_id="json.identity")],
+            )
+            await client.create_workflow(
+                name="null-input",
+                input=None,
+                steps=[DurableStepInput(name="identity", handler_id="json.identity")],
+            )
+
+    asyncio.run(run())
+    assert submitted == [42, None]
+
+
+def test_ambiguous_create_timeout_is_explicit_and_never_retried() -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("body must not leak")
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(AmbiguousWorkflowSubmissionError) as captured:
+                await client.create_workflow(
+                    name="integration",
+                    steps=[
+                        DurableStepInput(name="identity", handler_id="json.identity")
+                    ],
+                )
+        assert "body must not leak" not in str(captured.value)
+
+    asyncio.run(run())
+    assert calls == 1
+
+
+def test_cancelled_create_reports_ambiguity_and_remains_cancelled() -> None:
+    class AcceptedThenBlockedTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.accepted = asyncio.Event()
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            self.accepted.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    async def run() -> None:
+        transport = AcceptedThenBlockedTransport()
+        async with AsyncDurableClient(transport=transport) as client:
+            task = asyncio.create_task(
+                client.create_workflow(
+                    name="cancelled-submission",
+                    steps=[
+                        DurableStepInput(name="identity", handler_id="json.identity")
+                    ],
+                )
+            )
+            await asyncio.wait_for(transport.accepted.wait(), timeout=1)
+            task.cancel()
+            with pytest.raises(AmbiguousWorkflowSubmissionCancelledError) as captured:
+                await task
+            assert captured.value.submission_may_have_committed is True
+
+    asyncio.run(run())
+
+
+def test_pre_send_create_connection_error_is_not_reported_as_ambiguous() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("secret host detail")
+
+    async def run() -> None:
+        from agentrix.durable.errors import CoordinatorUnavailableError
+
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(CoordinatorUnavailableError) as captured:
+                await client.create_workflow(
+                    name="unreachable",
+                    steps=[
+                        DurableStepInput(name="identity", handler_id="json.identity")
+                    ],
+                )
+        assert "secret host detail" not in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_api_errors_are_structured_and_do_not_echo_response_messages() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "error": {
+                    "code": "version_conflict",
+                    "message": "secret-bearing detail",
+                }
+            },
+        )
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(CoordinatorApiError) as captured:
+                await client.get_workflow(WORKFLOW_ID)
+        assert captured.value.status_code == 409
+        assert captured.value.code == "version_conflict"
+        assert "secret-bearing detail" not in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_malformed_error_body_stays_a_sanitized_api_error() -> None:
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(500, content=b"\xffsecret")
+            )
+        ) as client:
+            with pytest.raises(CoordinatorApiError) as captured:
+                await client.get_workflow(WORKFLOW_ID)
+        assert captured.value.status_code == 500
+        assert captured.value.code == "http_error"
+        assert "secret" not in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_malformed_success_response_raises_protocol_error_without_body_echo() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b'{"credential":"do-not-print"}')
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(CoordinatorProtocolError) as captured:
+                await client.get_workflow(WORKFLOW_ID)
+        assert "do-not-print" not in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_oversized_success_response_is_rejected_before_model_parsing() -> None:
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=b" " * 1025)
+            ),
+            max_response_bytes=1024,
+        ) as client:
+            with pytest.raises(CoordinatorProtocolError):
+                await client.get_workflow(WORKFLOW_ID)
+
+    asyncio.run(run())
+
+
+def test_coordinator_connection_error_is_structured() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("secret host detail")
+
+    async def run() -> None:
+        from agentrix.durable.errors import CoordinatorUnavailableError
+
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(CoordinatorUnavailableError) as captured:
+                await client.get_workflow(WORKFLOW_ID)
+        assert "secret host detail" not in str(captured.value)
+
+    asyncio.run(run())
+
+
+def test_wait_helper_returns_attention_and_raises_typed_client_timeout() -> None:
+    payloads = [workflow_payload(), workflow_payload(status="NEEDS_ATTENTION")]
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        payload = payloads[min(calls, len(payloads) - 1)]
+        calls += 1
+        return httpx.Response(200, json=payload)
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            workflow = await client.wait_for_workflow(
+                WORKFLOW_ID,
+                timeout=1,
+                poll_interval=0.05,
+            )
+        assert workflow.status is WorkflowStatus.NEEDS_ATTENTION
+
+    asyncio.run(run())
+
+    def pending_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=workflow_payload())
+
+    async def timeout_run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(pending_handler)
+        ) as client:
+            with pytest.raises(WorkflowWaitTimeoutError) as captured:
+                await client.wait_for_workflow(
+                    WORKFLOW_ID,
+                    timeout=0.01,
+                    poll_interval=0.05,
+                )
+        assert captured.value.last_workflow.status is WorkflowStatus.PENDING
+
+    asyncio.run(timeout_run())
+
+    async def invalid_timeout_run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(pending_handler)
+        ) as client:
+            with pytest.raises(ValueError, match="timeout must be positive"):
+                await client.wait_for_workflow(WORKFLOW_ID, timeout=float("nan"))
+            with pytest.raises(ValueError, match="poll_interval must be between"):
+                await client.wait_for_workflow(
+                    WORKFLOW_ID, timeout=1, poll_interval=float("inf")
+                )
+
+    asyncio.run(invalid_timeout_run())
+
+
+def test_wait_helper_bounds_initial_request_by_overall_deadline() -> None:
+    class DelayedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, _request: httpx.Request) -> httpx.Response:
+            await asyncio.Event().wait()
+            return httpx.Response(200, json=workflow_payload(status="COMPLETED"))
+
+        async def aclose(self) -> None:
+            return None
+
+    async def run() -> None:
+        async with AsyncDurableClient(
+            total_timeout=1,
+            transport=DelayedTransport(),
+        ) as client:
+            with pytest.raises(WorkflowWaitTimeoutError) as captured:
+                await client.wait_for_workflow(WORKFLOW_ID, timeout=0.005)
+        assert captured.value.last_workflow is None
+
+    asyncio.run(run())

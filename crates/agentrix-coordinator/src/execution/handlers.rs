@@ -368,7 +368,75 @@ impl StepHandlerRegistry {
 pub fn reference_handlers() -> Result<StepHandlerRegistry, HandlerRegistryError> {
     let mut handlers = StepHandlerRegistry::new();
     handlers.register("json.identity", |input: Value| async move { Ok(input) })?;
+    #[cfg(feature = "test-support")]
+    register_test_support_handlers(&mut handlers)?;
     Ok(handlers)
+}
+
+#[cfg(feature = "test-support")]
+fn register_test_support_handlers(
+    handlers: &mut StepHandlerRegistry,
+) -> Result<(), HandlerRegistryError> {
+    use agentrix_core::retry::{AttemptOutcomeCategory, ExecutionErrorCategory};
+    use serde::Deserialize;
+    use std::time::Duration;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DelayInput {
+        duration_ms: u64,
+    }
+
+    handlers.register_with_safety(
+        "test.delay",
+        HandlerRetrySafety::Pure,
+        |input: DelayInput| async move {
+            if input.duration_ms > 30_000 {
+                return Err(HandlerError::new("invalid_input"));
+            }
+            tokio::time::sleep(Duration::from_millis(input.duration_ms)).await;
+            Ok(serde_json::json!({"waited_ms": input.duration_ms}))
+        },
+    )?;
+    handlers.register_with_context::<DelayInput, Value, _, _>(
+        "test.confirmed_then_wait",
+        HandlerRetrySafety::Reconciliable,
+        |input: DelayInput, context: ExecutionContext| async move {
+            if input.duration_ms > 30_000 {
+                return Err(HandlerError::new("invalid_input"));
+            }
+            context
+                .declare_external_operation()
+                .await
+                .map_err(|_| HandlerError::new("external_operation_failed"))?;
+            context
+                .record_external_outcome(
+                    ExternalOperationStatus::ConfirmedApplied,
+                    Some(serde_json::json!({"confirmed_effect": true})),
+                    serde_json::json!({"source": "test_fixture"}),
+                )
+                .await
+                .map_err(|_| HandlerError::new("external_operation_failed"))?;
+            tokio::time::sleep(Duration::from_millis(input.duration_ms)).await;
+            Ok(serde_json::json!({"handler_returned": true}))
+        },
+    )?;
+    handlers.register_with_context::<Value, Value, _, _>(
+        "test.ambiguous",
+        HandlerRetrySafety::NonRepeatable,
+        |_: Value, context: ExecutionContext| async move {
+            context
+                .declare_external_operation()
+                .await
+                .map_err(|_| HandlerError::new("external_operation_failed"))?;
+            Err(HandlerError::classified(
+                "external_outcome_unknown",
+                ExecutionErrorCategory::Unavailable,
+                AttemptOutcomeCategory::Ambiguous,
+            ))
+        },
+    )?;
+    Ok(())
 }
 
 fn valid_identifier(identifier: &str) -> bool {

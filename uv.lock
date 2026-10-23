@@ -23,6 +23,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+durable = [
+    { name = "httpx" },
+]
 langgraph = [
     { name = "langchain-core" },
     { name = "langgraph" },
@@ -33,6 +36,7 @@ openai = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", marker = "extra == 'durable'", specifier = ">=0.28,<1" },
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.6,<2" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2,<2" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0,<4" },
@@ -40,7 +44,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "typer", specifier = ">=0.12,<1" },
 ]
-provides-extras = ["langgraph", "openai"]
+provides-extras = ["durable", "langgraph", "openai"]
 
 [[package]]
 name = "agentrix-workspace"

@@ -12,10 +12,10 @@ flowchart TD
     Replay --> Regression[Strict replay-based regression - M2.3]
     SDK --> LangGraph[Optional LangGraph adapter - M2.4]
     LangGraph -->|Managed tools only| Local
-    SDK -->|Versioned HTTP/JSON workflow API - M3| API
+    SDK -->|Durable v1 HTTP/JSON client - M3.5| API
 
     subgraph Control[Control plane - Rust, M3]
-        API[Axum health/version, workflow and resolution API - M3.1-M3.4]
+        API[Axum health/version, workflow, results and resolution API - M3.1-M3.5]
         Scheduler[Tokio scheduler, retries, bounded workers and lease manager - M3.3-M3.4]
         Handlers[Registered Rust handlers and reconciliation callbacks - M3.3-M3.4]
         API <--> Scheduler
@@ -25,7 +25,7 @@ flowchart TD
     Scheduler <--> PG
 
     subgraph Execution[Execution plane - Python]
-        Worker[Python agent workers - later M3]
+        Worker[Future Python workers - not part of M3.5]
     end
     Scheduler <-->|Versioned HTTP/JSON - later M3| Worker
     Scheduler <-.->|Wake-up and delivery hints only - M6| Redis[(Redis Streams)]
@@ -88,9 +88,13 @@ registered Rust handlers through PostgreSQL leases and fenced transactions.
 Stateless and metadata-only modes remain available. Execution readiness checks
 PostgreSQL and local worker-pool availability. M3.4 adds durable bounded retry
 schedules, stable per-step operation identities, external-operation outcomes,
-query-only reconciliation, and version-checked manual resolution. Python
-worker integration, checkpoints, DAG scheduling, and distributed coordination
-remain future work. The Python SDK and all M1–M2 paths remain unchanged.
+query-only reconciliation, and version-checked manual resolution. M3.5 adds an
+optional async Python client over the existing versioned HTTP/JSON
+boundary and a read-only persisted-results route. Rust/PostgreSQL remains
+authoritative; Python callables are not sent to or executed by Rust. Python
+worker dispatch, checkpoints, DAG scheduling, and distributed coordination
+remain future work. The Python local-run, recording, replay, and regression
+paths remain separate.
 
 ```mermaid
 stateDiagram-v2
@@ -146,3 +150,6 @@ stateDiagram-v2
 
 ## Non-goals
 No generic drag-and-drop agent builder, no training foundation models, no built-in vector database, no promise of deterministic fresh LLM calls or universal exactly-once delivery.
+
+## M3 local release-readiness status
+M3.6 adds focused process-termination recovery coverage, Python-to-Rust-to-PostgreSQL acceptance, clean wheel installation checks, and a local PostgreSQL latency baseline. These results support continued local M4 development, not production deployment. PostgreSQL is still authoritative; registered Rust handlers are trusted code and may execute more than once after ambiguous failures. Hosted CI is pending. See [M3 release readiness](docs/M3_RELEASE_READINESS.md) for measured evidence, tested crash boundaries, security findings, and unresolved release gates.

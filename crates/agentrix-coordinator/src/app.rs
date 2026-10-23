@@ -87,6 +87,7 @@ fn build_router_internal(
         .route("/v1/workflows/{id}", get(get_workflow))
         .route("/v1/workflows/{id}/cancel", post(cancel_workflow))
         .route("/v1/workflows/{id}/steps", get(list_steps))
+        .route("/v1/workflows/{id}/results", get(list_results))
         .route(
             "/v1/workflows/{id}/steps/{step_id}/attempts",
             get(list_attempts),
@@ -200,6 +201,14 @@ struct StepSummary {
     version: i64,
 }
 
+#[derive(Serialize)]
+struct StepResultSummary {
+    step_id: StepId,
+    status: agentrix_core::workflow::StepStatus,
+    has_output: bool,
+    output: Option<Value>,
+}
+
 async fn create_workflow(
     State(state): State<AppState>,
     payload: Result<Json<CreateWorkflowRequest>, JsonRejection>,
@@ -249,6 +258,10 @@ async fn create_workflow(
         })
         .await
         .map_err(ApiError::Persistence)?;
+    #[cfg(feature = "test-support")]
+    if std::env::var("AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT").is_ok_and(|value| value == "1") {
+        std::future::pending::<()>().await;
+    }
     Ok((StatusCode::CREATED, Json(WorkflowSummary::from(record))))
 }
 
@@ -286,6 +299,39 @@ async fn list_steps(
         .await
         .map_err(ApiError::Persistence)?;
     Ok(Json(records.into_iter().map(Into::into).collect()))
+}
+
+async fn list_results(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<Vec<StepResultSummary>>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    if query.after_sequence.is_some() {
+        return Err(ApiError::Persistence(PersistenceError::InvalidPagination));
+    }
+    let id = parse_run_id(&raw_id)?;
+    let repository = required_repository(&state)?;
+    repository
+        .get_workflow(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let records = repository
+        .list_steps(id, query.limit.unwrap_or(50), query.offset.unwrap_or(0))
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(
+        records
+            .into_iter()
+            .map(|record| StepResultSummary {
+                step_id: record.id,
+                status: record.status,
+                has_output: record.output.is_some(),
+                output: record.output,
+            })
+            .collect(),
+    ))
 }
 
 async fn list_events(
@@ -447,6 +493,12 @@ fn route_label(path: &str) -> &'static str {
             .is_some_and(|tail| tail.ends_with("/steps") && tail.matches('/').count() == 1) =>
         {
             "/v1/workflows/:id/steps"
+        }
+        _ if path
+            .strip_prefix("/v1/workflows/")
+            .is_some_and(|tail| tail.ends_with("/results") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/workflows/:id/results"
         }
         _ if path
             .strip_prefix("/v1/workflows/")

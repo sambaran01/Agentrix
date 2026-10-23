@@ -20,7 +20,7 @@ jobs:
           enable-cache: true
       - run: uv sync --locked --all-packages
       - name: Verify core install without LangGraph
-        run: uv run python -c "import agentrix, sys; assert 'langgraph' not in sys.modules; assert 'langchain_core' not in sys.modules"
+        run: uv run python -c "import agentrix, sys; assert 'langgraph' not in sys.modules; assert 'langchain_core' not in sys.modules; assert 'httpx' not in sys.modules"
       - run: uv run agentrix --help
       - name: Install optional integration dependencies
         run: uv sync --locked --all-packages --all-extras
@@ -135,7 +135,7 @@ jobs:
           uv pip install --python "$core_python" "$wheel"
           uv pip check --python "$core_python"
           "$core_cli" --help
-          "$core_python" -c "import importlib.metadata as m, importlib.util as u; d=m.distribution('agentrix'); assert d.version == '0.1.0'; assert any(e.group == 'agentrix.agents' and e.name == 'support-policy-rag' for e in d.entry_points); assert u.find_spec('langgraph') is None; assert u.find_spec('openai') is None"
+          "$core_python" -c "import importlib.metadata as m, importlib.util as u; d=m.distribution('agentrix'); assert d.version == '0.1.0'; assert any(e.group == 'agentrix.agents' and e.name == 'support-policy-rag' for e in d.entry_points); assert u.find_spec('langgraph') is None; assert u.find_spec('openai') is None; assert u.find_spec('httpx') is None"
           safe_output=$("$core_cli" test scenarios/examples/refund-safe.yaml --runs-dir "$RUNNER_TEMP/core-runs")
           printf '%s\n' "$safe_output"
           printf '%s\n' "$safe_output" | grep -q 'Status: PASSED'
@@ -161,9 +161,9 @@ jobs:
           extras_python="$RUNNER_TEMP/agentrix-extras/bin/python"
           extras_cli="$RUNNER_TEMP/agentrix-extras/bin/agentrix"
           wheel_url=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$wheel")
-          uv pip install --python "$extras_python" "agentrix[langgraph,openai] @ $wheel_url"
+          uv pip install --python "$extras_python" "agentrix[durable,langgraph,openai] @ $wheel_url"
           uv pip check --python "$extras_python"
-          "$extras_python" -c "import langgraph, openai"
+          "$extras_python" -c "import httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient"
           "$extras_cli" --help
       - run: uv run pytest
 
@@ -201,7 +201,28 @@ jobs:
         run: cargo test --locked -p agentrix-coordinator --test postgres_integration -- --test-threads=1
       - name: Run PostgreSQL execution and recovery integration tests
         run: cargo test --locked -p agentrix-coordinator --test execution_integration -- --test-threads=1
+      - name: Run process-kill recovery acceptance test
+        run: cargo test --locked -p agentrix-coordinator --features test-support --test execution_integration process_kill_ -- --test-threads=1
+      - name: Audit locked Rust dependencies
+        run: |
+          cargo install cargo-audit --locked
+          # RUSTSEC-2023-0071 is only in SQLx's disabled optional MySQL driver.
+          cargo audit --ignore RUSTSEC-2023-0071
       - name: Run Rust tests
         run: cargo test --locked --workspace
       - name: Build Rust workspace
         run: cargo build --locked --workspace
+      - name: Install Python for cross-language acceptance
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install the locked Python SDK and durable extra
+        run: uv sync --locked --all-packages --all-extras
+      - name: Build coordinator with deterministic acceptance handlers
+        run: cargo build --locked -p agentrix-coordinator --features test-support
+      - name: Exercise Python SDK against Rust and disposable PostgreSQL
+        env:
+          AGENTRIX_DURABLE_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
+        run: uv run pytest -q tests/test_durable_e2e.py -ra

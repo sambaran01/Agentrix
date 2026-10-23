@@ -14,14 +14,17 @@ use agentrix_coordinator::execution::{
 use agentrix_coordinator::persistence::{
     PersistenceError, StepCreate, WorkflowCreate, WorkflowRepository,
 };
-use agentrix_coordinator::{app::build_router_with_execution, config::AppConfig};
+use agentrix_coordinator::{
+    app::{build_router_with_execution, build_router_with_repository},
+    config::AppConfig,
+};
 use agentrix_core::{
     RunId, StepId, WorkerId,
     retry::{AttemptOutcomeCategory, HandlerRetrySafety},
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 use axum::{
-    body::Body,
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use serde_json::{Value, json};
@@ -153,6 +156,75 @@ async fn sequential_claims_persist_results_and_complete_workflow_in_order() {
             .status,
         AttemptStatus::Succeeded
     );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn results_route_distinguishes_missing_output_from_json_null() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let first_step = StepId::new();
+    let second_step = StepId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: "result-contract".to_owned(),
+            input: json!({}),
+            steps: vec![
+                StepCreate {
+                    id: first_step,
+                    name: "null-output".to_owned(),
+                    handler_id: Some("json.identity".to_owned()),
+                    input: Some(json!({})),
+                    retry_policy: Default::default(),
+                },
+                StepCreate {
+                    id: second_step,
+                    name: "pending-output".to_owned(),
+                    handler_id: Some("json.identity".to_owned()),
+                    input: Some(json!({})),
+                    retry_policy: Default::default(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.step_id, first_step);
+    database
+        .repository
+        .complete_step(&claim, Value::Null)
+        .await
+        .unwrap();
+
+    let config = AppConfig::from_pairs([
+        ("AGENTRIX_PERSISTENCE_MODE", "postgres".to_owned()),
+        ("AGENTRIX_DATABASE_URL", database.connection_url()),
+    ])
+    .unwrap();
+    let response = build_router_with_repository(config, Some(database.repository.clone()))
+        .oneshot(
+            Request::get(format!("/v1/workflows/{run_id}/results"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let results: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(results[0]["step_id"], first_step.to_string());
+    assert_eq!(results[0]["has_output"], true);
+    assert!(results[0]["output"].is_null());
+    assert_eq!(results[1]["step_id"], second_step.to_string());
+    assert_eq!(results[1]["has_output"], false);
+    assert!(results[1]["output"].is_null());
     database.cleanup().await;
 }
 
@@ -689,6 +761,320 @@ async fn worker_pool_executes_steps_and_process_restart_resumes_expired_work() {
     database.cleanup().await;
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn process_kill_during_handler_recovers_expired_step_after_restart() {
+    use agentrix_core::retry::{HandlerRetrySafety, RetryPolicy};
+
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let step_id = StepId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: "process-kill-recovery".to_owned(),
+            input: json!({}),
+            steps: vec![StepCreate {
+                id: step_id,
+                name: "delayed".to_owned(),
+                handler_id: Some("test.delay".to_owned()),
+                input: Some(json!({"duration_ms": 10_000})),
+                retry_policy: RetryPolicy {
+                    handler_safety: HandlerRetrySafety::Pure,
+                    ..RetryPolicy::default()
+                },
+            }],
+        })
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut coordinator = start_executing_coordinator(address, &database.connection_url());
+    wait_until_ready(address, &mut coordinator).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let events = database
+                .repository
+                .list_events(run_id, 100, None)
+                .await
+                .unwrap();
+            if events
+                .iter()
+                .any(|event| event.event_type == "step.handler_invocation_started")
+            {
+                break;
+            }
+            assert!(
+                coordinator.0.try_wait().unwrap().is_none(),
+                "coordinator exited before invoking the test handler"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first worker begins the delayed handler");
+
+    stop_coordinator(&mut coordinator);
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let expired: bool = sqlx::query_scalar(
+                "SELECT lease_expires_at <= clock_timestamp() FROM workflow_steps WHERE id = $1",
+            )
+            .bind(step_id.as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+            if expired {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("killed worker lease expires in PostgreSQL");
+
+    let mut restarted = start_executing_coordinator(address, &database.connection_url());
+    wait_until_ready(address, &mut restarted).await;
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let workflow = database.repository.get_workflow(run_id).await.unwrap();
+            if workflow.status == WorkflowStatus::Completed {
+                break;
+            }
+            assert!(
+                restarted.0.try_wait().unwrap().is_none(),
+                "restarted coordinator exited before completing recovered work"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restarted coordinator completes recovered work");
+
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, AttemptStatus::Abandoned);
+    assert_eq!(attempts[1].status, AttemptStatus::Succeeded);
+    assert!(attempts[1].fencing_token > attempts[0].fencing_token);
+    assert_eq!(
+        database.repository.list_steps(run_id, 10, 0).await.unwrap()[0].output,
+        Some(json!({"waited_ms": 10_000}))
+    );
+
+    stop_coordinator(&mut restarted);
+    database.cleanup().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn process_kill_after_confirmed_effect_uses_evidence_without_reexecution() {
+    use agentrix_core::retry::{ExternalOperationStatus, HandlerRetrySafety, RetryPolicy};
+
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let step_id = StepId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: "confirmed-effect-recovery".to_owned(),
+            input: json!({}),
+            steps: vec![StepCreate {
+                id: step_id,
+                name: "effect".to_owned(),
+                handler_id: Some("test.confirmed_then_wait".to_owned()),
+                input: Some(json!({"duration_ms": 10_000})),
+                retry_policy: RetryPolicy {
+                    handler_safety: HandlerRetrySafety::Reconciliable,
+                    ..RetryPolicy::default()
+                },
+            }],
+        })
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut coordinator = start_executing_coordinator(address, &database.connection_url());
+    wait_until_ready(address, &mut coordinator).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let events = database
+                .repository
+                .list_events(run_id, 100, None)
+                .await
+                .unwrap();
+            if events.iter().any(|event| {
+                event.event_type == "external_operation.outcome_observed"
+                    && event.new_status.as_deref() == Some("CONFIRMED_APPLIED")
+            }) {
+                break;
+            }
+            assert!(
+                coordinator.0.try_wait().unwrap().is_none(),
+                "coordinator exited before confirming the test effect"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("effect evidence commits before handler return");
+
+    stop_coordinator(&mut coordinator);
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let expired: bool = sqlx::query_scalar(
+                "SELECT lease_expires_at <= clock_timestamp() FROM workflow_steps WHERE id = $1",
+            )
+            .bind(step_id.as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+            if expired {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("killed worker lease expires after the effect evidence commit");
+
+    let mut restarted = start_executing_coordinator(address, &database.connection_url());
+    wait_until_ready(address, &mut restarted).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let workflow = database.repository.get_workflow(run_id).await.unwrap();
+            if workflow.status == WorkflowStatus::Completed {
+                break;
+            }
+            assert!(
+                restarted.0.try_wait().unwrap().is_none(),
+                "restarted coordinator exited before evidence recovery"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restarted coordinator completes from confirmed effect evidence");
+
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, AttemptStatus::Succeeded);
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(steps[0].status, StepStatus::Completed);
+    assert_eq!(steps[0].output, Some(json!({"confirmed_effect": true})));
+    assert_eq!(
+        database
+            .repository
+            .get_external_operation(run_id, step_id)
+            .await
+            .unwrap()
+            .status,
+        ExternalOperationStatus::ConfirmedApplied
+    );
+    let events = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "step.handler_invocation_started")
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "step.completed_from_external_evidence")
+    );
+
+    stop_coordinator(&mut restarted);
+    database.cleanup().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn process_kill_after_workflow_commit_leaves_submission_ambiguous_and_durable() {
+    let database = support::TestDatabase::migrated().await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut coordinator = start_persistent_coordinator(address, &database.connection_url(), true);
+    wait_until_ready(address, &mut coordinator).await;
+
+    let body = r#"{"name":"commit-before-response","input":{},"steps":[]}"#;
+    let request = tokio::spawn(http_request(address, "POST", "/v1/workflows", Some(body)));
+    let workflow_id = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT id FROM workflow_runs WHERE name = 'commit-before-response'",
+            )
+            .fetch_optional(database.repository.pool())
+            .await
+            .unwrap()
+            {
+                break id;
+            }
+            assert!(
+                coordinator.0.try_wait().unwrap().is_none(),
+                "coordinator exited before committing workflow creation"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("workflow creation commits before the response pause");
+
+    assert!(
+        !request.is_finished(),
+        "the response must remain unacknowledged"
+    );
+    stop_coordinator(&mut coordinator);
+    let response = timeout(Duration::from_secs(5), request)
+        .await
+        .expect("terminated coordinator closes the pending request")
+        .unwrap();
+    assert!(
+        response.is_err() || !response.unwrap().starts_with("HTTP/1.1 201"),
+        "the client must not observe a successful create response"
+    );
+
+    let mut restarted = start_persistent_coordinator(address, &database.connection_url(), false);
+    wait_until_ready(address, &mut restarted).await;
+    let workflow = database
+        .repository
+        .get_workflow(RunId::from_uuid(workflow_id))
+        .await
+        .unwrap();
+    assert_eq!(workflow.status, WorkflowStatus::Pending);
+    let response = http_request(
+        address,
+        "GET",
+        &format!("/v1/workflows/{workflow_id}"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+
+    stop_coordinator(&mut restarted);
+    database.cleanup().await;
+}
+
 #[tokio::test]
 async fn worker_pool_persists_handler_panics_and_enforces_handler_deadlines() {
     let database = support::TestDatabase::migrated().await;
@@ -1094,14 +1480,46 @@ async fn shutdown_deadline_aborts_active_handler_and_leaves_step_reclaimable() {
 }
 
 fn start_executing_coordinator(address: SocketAddr, database_url: &str) -> CoordinatorProcess {
+    start_coordinator(address, database_url, true, false)
+}
+
+#[cfg(feature = "test-support")]
+fn start_persistent_coordinator(
+    address: SocketAddr,
+    database_url: &str,
+    hold_after_create_commit: bool,
+) -> CoordinatorProcess {
+    start_coordinator(address, database_url, false, hold_after_create_commit)
+}
+
+fn start_coordinator(
+    address: SocketAddr,
+    database_url: &str,
+    execution_enabled: bool,
+    hold_after_create_commit: bool,
+) -> CoordinatorProcess {
     CoordinatorProcess(
         Command::new(env!("CARGO_BIN_EXE_agentrix-coordinator"))
             .env("AGENTRIX_HTTP_ADDR", address.to_string())
             .env("AGENTRIX_PERSISTENCE_MODE", "postgres")
             .env("AGENTRIX_DATABASE_URL", database_url)
             .env("AGENTRIX_DATABASE_MIGRATION_MODE", "verify")
-            .env("AGENTRIX_EXECUTION_MODE", "enabled")
+            .env(
+                "AGENTRIX_EXECUTION_MODE",
+                if execution_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            )
+            .env(
+                "AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT",
+                if hold_after_create_commit { "1" } else { "" },
+            )
             .env("AGENTRIX_WORKER_CONCURRENCY", "2")
+            .env("AGENTRIX_WORKFLOW_LEASE_SECS", "6")
+            .env("AGENTRIX_WORKFLOW_HEARTBEAT_SECS", "1")
+            .env("AGENTRIX_STEP_HANDLER_TIMEOUT_SECS", "30")
             .env("AGENTRIX_LOG_FORMAT", "json")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

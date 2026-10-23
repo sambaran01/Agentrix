@@ -256,6 +256,43 @@ impl WorkflowRepository {
             return row.try_into();
         }
         ensure_version(expected_version, version)?;
+        if target == WorkflowStatus::Cancelled {
+            return Err(PersistenceError::InvalidTransition);
+        }
+        if target == WorkflowStatus::Running && current != WorkflowStatus::Pending
+            || target == WorkflowStatus::NeedsAttention
+            || current == WorkflowStatus::NeedsAttention
+        {
+            return Err(PersistenceError::InvalidTransition);
+        }
+        if target == WorkflowStatus::Completed {
+            let incomplete_steps: i64 = query_scalar(
+                "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status <> 'COMPLETED'",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&mut *transaction)
+            .await?;
+            if incomplete_steps != 0 {
+                return Err(PersistenceError::InvalidTransition);
+            }
+        }
+        if target == WorkflowStatus::Failed {
+            let invalid_steps: i64 = query_scalar(
+                "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status NOT IN ('FAILED', 'CANCELLED', 'COMPLETED')",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&mut *transaction)
+            .await?;
+            let failed_steps: i64 = query_scalar(
+                "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status = 'FAILED'",
+            )
+            .bind(id.as_uuid())
+            .fetch_one(&mut *transaction)
+            .await?;
+            if invalid_steps != 0 || failed_steps == 0 {
+                return Err(PersistenceError::InvalidTransition);
+            }
+        }
         current
             .transition_to(target)
             .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -332,6 +369,9 @@ impl WorkflowRepository {
             return row.try_into();
         }
         ensure_version(expected_version, version)?;
+        if target != StepStatus::Running || current != StepStatus::Pending {
+            return Err(PersistenceError::InvalidTransition);
+        }
         current
             .transition_to(target)
             .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -449,8 +489,14 @@ impl WorkflowRepository {
             if let Some((status, result)) = &operation
                 && status == ExternalOperationStatus::ConfirmedApplied.as_str()
             {
+                AttemptStatus::Running
+                    .transition_to(AttemptStatus::Succeeded)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                StepStatus::Running
+                    .transition_to(StepStatus::Completed)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
                 let result = result.clone().ok_or(PersistenceError::CorruptState)?;
-                sqlx::query("UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = 'CONFIRMED_APPLIED', retry_decision = 'COMPLETED_FROM_EVIDENCE', completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status IN ('RUNNING', 'ABANDONED')")
+                sqlx::query("UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = 'CONFIRMED_APPLIED', retry_decision = 'COMPLETED_FROM_EVIDENCE', completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING'")
                     .bind(previous_attempt_id)
                     .execute(&mut *transaction)
                     .await?;
@@ -478,6 +524,9 @@ impl WorkflowRepository {
                     .fetch_one(&mut *transaction)
                     .await?;
                 if incomplete == 0 {
+                    WorkflowStatus::Running
+                        .transition_to(WorkflowStatus::Completed)
+                        .map_err(|_| PersistenceError::InvalidTransition)?;
                     sqlx::query("UPDATE workflow_runs SET status = 'COMPLETED', error_code = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
                         .bind(workflow_id)
                         .execute(&mut *transaction)
@@ -506,6 +555,15 @@ impl WorkflowRepository {
                     status == ExternalOperationStatus::ConfirmedNotApplied.as_str()
                 })
             {
+                AttemptStatus::Running
+                    .transition_to(AttemptStatus::Ambiguous)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                StepStatus::Running
+                    .transition_to(StepStatus::NeedsAttention)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                WorkflowStatus::Running
+                    .transition_to(WorkflowStatus::NeedsAttention)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
                 sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'LEASE_EXPIRED', retry_decision = 'BLOCKED_AMBIGUOUS', lease_lost_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = 'lease_expired' WHERE id = $1 AND status = 'RUNNING'")
                     .bind(previous_attempt_id)
                     .execute(&mut *transaction)
@@ -572,6 +630,9 @@ impl WorkflowRepository {
                 )
                 .await?;
             }
+            AttemptStatus::Running
+                .transition_to(AttemptStatus::Abandoned)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
             let abandoned = sqlx::query(
                 "UPDATE workflow_step_attempts SET status = 'ABANDONED', outcome_category = CASE WHEN handler_started_at IS NULL THEN 'NOT_INVOKED' ELSE 'LEASE_EXPIRED' END, retry_decision = 'SCHEDULED', lease_lost_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = 'lease_expired' WHERE id = $1 AND status = 'RUNNING'",
             )
@@ -629,7 +690,16 @@ impl WorkflowRepository {
                     != Some(ExternalOperationStatus::ConfirmedNotApplied.as_str())
                 && prior_outcome.as_deref() != Some(AttemptOutcomeCategory::NotInvoked.as_str());
             if unresolved_effect {
+                previous_step_status
+                    .transition_to(StepStatus::NeedsAttention)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                WorkflowStatus::Running
+                    .transition_to(WorkflowStatus::NeedsAttention)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
                 if let Some(previous_attempt_id) = candidate.current_attempt_id {
+                    AttemptStatus::Running
+                        .transition_to(AttemptStatus::Ambiguous)
+                        .map_err(|_| PersistenceError::InvalidTransition)?;
                     sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'AMBIGUOUS', retry_decision = 'BLOCKED_AMBIGUOUS', lease_lost_at = COALESCE(lease_lost_at, clock_timestamp()), completed_at = COALESCE(completed_at, clock_timestamp()), error_code = 'lease_expired' WHERE id = $1")
                         .bind(previous_attempt_id)
                         .execute(&mut *transaction)
@@ -659,6 +729,12 @@ impl WorkflowRepository {
                 transaction.commit().await?;
                 return Ok(None);
             }
+            previous_step_status
+                .transition_to(StepStatus::Failed)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
+            WorkflowStatus::Running
+                .transition_to(WorkflowStatus::Failed)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
             if let Some(previous_attempt_id) = candidate.current_attempt_id {
                 sqlx::query("UPDATE workflow_step_attempts SET retry_decision = 'EXHAUSTED' WHERE id = $1 AND outcome_category IN ('LEASE_EXPIRED', 'NOT_INVOKED')")
                     .bind(previous_attempt_id)
@@ -670,7 +746,7 @@ impl WorkflowRepository {
                 .execute(&mut *transaction)
                 .await?;
             let sequence = next_sequence(&mut transaction, workflow_id).await?;
-            insert_execution_event(&mut transaction, ExecutionEvent { run_id: workflow_id, step_id: Some(candidate.id), sequence, event_type: "step.retry_exhausted", previous_status: Some("RUNNING"), new_status: Some("FAILED"), metadata: json!({"attempts": attempt_number - 1, "max_attempts": retry_policy.max_attempts, "reason": "lease_recovery_budget_exhausted"}) }).await?;
+            insert_execution_event(&mut transaction, ExecutionEvent { run_id: workflow_id, step_id: Some(candidate.id), sequence, event_type: "step.retry_exhausted", previous_status: Some(previous_step_status.as_str()), new_status: Some("FAILED"), metadata: json!({"attempts": attempt_number - 1, "max_attempts": retry_policy.max_attempts, "reason": "lease_recovery_budget_exhausted"}) }).await?;
             cancel_pending_steps(&mut transaction, workflow_id, "workflow_failed").await?;
             sqlx::query("UPDATE workflow_runs SET status = 'FAILED', error_code = 'retry_exhausted', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
                 .bind(workflow_id)
@@ -847,6 +923,12 @@ impl WorkflowRepository {
         }) {
             return Err(PersistenceError::ExternalOperationConflict);
         }
+        StepStatus::Running
+            .transition_to(StepStatus::Completed)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        AttemptStatus::Running
+            .transition_to(AttemptStatus::Succeeded)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
         let completed_attempt = sqlx::query(
             "UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = CASE WHEN EXISTS (SELECT 1 FROM workflow_external_operations WHERE step_id = $4 AND status = 'CONFIRMED_APPLIED') THEN 'CONFIRMED_APPLIED' ELSE outcome_category END, completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2 AND fencing_token = $3",
         )
@@ -893,6 +975,9 @@ impl WorkflowRepository {
         .fetch_one(&mut *transaction)
         .await?;
         if remaining_steps == 0 {
+            WorkflowStatus::Running
+                .transition_to(WorkflowStatus::Completed)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
             sqlx::query(
                 "UPDATE workflow_runs SET status = 'COMPLETED', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING'",
             )
@@ -927,6 +1012,9 @@ impl WorkflowRepository {
         ) {
             return Err(PersistenceError::InvalidTransition);
         }
+        AttemptStatus::Running
+            .transition_to(attempt_status)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
         validate_error_code(Some(error_code))?;
         let mut transaction = self.pool.begin().await?;
         lock_valid_claim(&mut transaction, claim).await?;
@@ -1012,12 +1100,16 @@ impl WorkflowRepository {
         ) {
             return Err(PersistenceError::InvalidTransition);
         }
+        AttemptStatus::Running
+            .transition_to(attempt_status)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
         validate_error_code(Some(error_code))?;
 
         let operation = query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE step_id = $1")
             .bind(claim.step_id.as_uuid())
             .fetch_optional(&self.pool)
             .await?;
+        let has_external_operation = operation.is_some();
         if let Some(operation) = operation {
             match operation
                 .status
@@ -1039,6 +1131,14 @@ impl WorkflowRepository {
             }
         }
 
+        if claim.retry_policy.handler_safety == agentrix_core::retry::HandlerRetrySafety::Pure
+            && outcome == AttemptOutcomeCategory::Ambiguous
+            && !has_external_operation
+        {
+            outcome = AttemptOutcomeCategory::KnownNoEffect;
+            retry_safe = true;
+        }
+
         if outcome == AttemptOutcomeCategory::Ambiguous {
             if retry_safe
                 && claim.retry_policy.allows(category)
@@ -1052,6 +1152,11 @@ impl WorkflowRepository {
                     .ok_or(PersistenceError::InvalidRetryPolicy)?;
                 let mut transaction = self.pool.begin().await?;
                 lock_valid_claim(&mut transaction, claim).await?;
+                if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
+                    transaction.rollback().await?;
+                    self.complete_step(claim, result).await?;
+                    return Ok(RetryDecision::CompletedFromEvidence);
+                }
                 StepStatus::Running
                     .transition_to(StepStatus::RetryWait)
                     .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -1087,6 +1192,11 @@ impl WorkflowRepository {
             }
             let mut transaction = self.pool.begin().await?;
             lock_valid_claim(&mut transaction, claim).await?;
+            if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
+                transaction.rollback().await?;
+                self.complete_step(claim, result).await?;
+                return Ok(RetryDecision::CompletedFromEvidence);
+            }
             StepStatus::Running
                 .transition_to(StepStatus::NeedsAttention)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -1159,6 +1269,11 @@ impl WorkflowRepository {
                 .ok_or(PersistenceError::InvalidRetryPolicy)?;
             let mut transaction = self.pool.begin().await?;
             lock_valid_claim(&mut transaction, claim).await?;
+            if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
+                transaction.rollback().await?;
+                self.complete_step(claim, result).await?;
+                return Ok(RetryDecision::CompletedFromEvidence);
+            }
             StepStatus::Running
                 .transition_to(StepStatus::RetryWait)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -1197,6 +1312,11 @@ impl WorkflowRepository {
         };
         let mut transaction = self.pool.begin().await?;
         lock_valid_claim(&mut transaction, claim).await?;
+        if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
+            transaction.rollback().await?;
+            self.complete_step(claim, result).await?;
+            return Ok(RetryDecision::CompletedFromEvidence);
+        }
         StepStatus::Running
             .transition_to(StepStatus::Failed)
             .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -1577,13 +1697,19 @@ impl WorkflowRepository {
                 .bind(attempt_id)
                 .fetch_one(&mut *transaction)
                 .await?;
-                let _ = sqlx::query(
+                AttemptStatus::Running
+                    .transition_to(AttemptStatus::Cancelled)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                let changed = sqlx::query(
                     "UPDATE workflow_step_attempts SET status = 'CANCELLED', outcome_category = $2, retry_decision = 'NOT_RETRYABLE', completed_at = clock_timestamp(), error_code = 'workflow_cancelled' WHERE id = $1 AND status = 'RUNNING'",
                 )
                 .bind(attempt_id)
                 .bind(if handler_started { "CANCELLED" } else { "NOT_INVOKED" })
                 .execute(&mut *transaction)
                 .await?;
+                if changed.rows_affected() != 1 {
+                    return Err(PersistenceError::CorruptState);
+                }
                 let policy: RetryPolicy = serde_json::from_value(step.retry_policy.clone())
                     .map_err(|_| PersistenceError::CorruptState)?;
                 if handler_started
@@ -1727,6 +1853,29 @@ async fn lock_valid_claim(
     Ok(())
 }
 
+async fn confirmed_operation_result(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &ClaimedStep,
+) -> Result<Option<Value>, PersistenceError> {
+    let operation = sqlx::query_as::<_, (String, Uuid, Option<Value>)>(
+        "SELECT status, operation_key, result FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
+    )
+    .bind(claim.step_id.as_uuid())
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((status, operation_key, result)) = operation else {
+        return Ok(None);
+    };
+    if operation_key != claim.operation_key {
+        return Err(PersistenceError::ExternalOperationConflict);
+    }
+    if status == ExternalOperationStatus::ConfirmedApplied.as_str() {
+        result.map(Some).ok_or(PersistenceError::CorruptState)
+    } else {
+        Ok(None)
+    }
+}
+
 async fn cancel_pending_steps(
     transaction: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
@@ -1739,6 +1888,9 @@ async fn cancel_pending_steps(
     .fetch_all(&mut **transaction)
     .await?;
     for step in pending_steps {
+        StepStatus::Pending
+            .transition_to(StepStatus::Cancelled)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
         sqlx::query(
             "UPDATE workflow_steps SET status = 'CANCELLED', error_code = $2, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
         )
@@ -1819,20 +1971,39 @@ fn redact_sensitive_json(value: Value) -> Value {
             object
                 .into_iter()
                 .map(|(key, value)| {
-                    let normalized = key.to_ascii_lowercase().replace('-', "_");
-                    let sensitive = [
-                        "password",
-                        "secret",
-                        "credential",
-                        "authorization",
-                        "cookie",
-                        "api_key",
-                        "access_token",
-                        "refresh_token",
-                        "idempotency_key",
+                    let normalized: String = key
+                        .chars()
+                        .filter(|character| character.is_ascii_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect();
+                    let non_secret_token_field = [
+                        "maxtokens",
+                        "prompttokens",
+                        "completiontokens",
+                        "totaltokens",
+                        "tokencount",
+                        "tokenusage",
                     ]
-                    .iter()
-                    .any(|part| normalized.contains(part));
+                    .contains(&normalized.as_str());
+                    let sensitive = !non_secret_token_field
+                        && [
+                            "password",
+                            "passwd",
+                            "secret",
+                            "token",
+                            "credential",
+                            "authorization",
+                            "cookie",
+                            "apikey",
+                            "privatekey",
+                            "accesskey",
+                            "cardnumber",
+                            "securitycode",
+                            "ssn",
+                            "idempotencykey",
+                        ]
+                        .iter()
+                        .any(|part| normalized.contains(part));
                     (
                         key,
                         if sensitive {

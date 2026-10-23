@@ -302,3 +302,43 @@ of handler/reconciler declarations.
 | Redis message duplicated (M6) | Double delivery | Claim validation, not queue trust |
 
 No universal exactly-once claim.
+
+## M3.5 Python durable client boundary
+
+The optional `agentrix[durable]` client submits JSON workflow definitions to
+the Rust coordinator's `/v1` API and reads its authoritative workflow, step,
+result, event, attempt, and external-operation state. The client performs no
+local execution and maintains no second workflow state machine. A submitted
+step contains a Rust `handler_id`; Python callables, entry-point plugins, and
+M1/M2 scenarios are not serialized or dispatched. The current coordinator
+binary registers `json.identity`.
+
+The client uses pooled HTTPX requests with bounded timeouts, payloads, and page
+sizes. Only the explicit wait helper polls. Mutation requests are never
+automatically retried. A lost create response is `AmbiguousWorkflowSubmission`,
+because the Rust transaction may have committed; request idempotency is not
+implemented. This is separate from the stable M3.4 step operation key. Client
+timeouts do not alter or infer workflow status. The results route returns
+ordered outputs with an explicit `has_output` bit, preserving JSON null versus
+no persisted result. `NEEDS_ATTENTION` remains distinct from terminal success;
+version-checked resolution requires operator-supplied evidence.
+
+## M3.6 audit findings and evidence
+The generic metadata transition API is narrower than the worker state machine:
+it cannot cancel a workflow, move a resource into or out of `NEEDS_ATTENTION`,
+or directly complete/fail a workflow or step. Those operations use dedicated
+transactional worker, cancellation, or version-checked resolution paths.
+Workflow completion checks that every step is complete; step transitions lock
+the parent workflow before the step, preserving event sequencing and
+coordinating cancellation with result commits.
+
+Local process-kill tests terminate the coordinator after workflow creation
+commits but before its HTTP response, during handler execution, and after a
+confirmed external-operation ledger write but before result persistence. The
+create is queryable after restart despite no acknowledgment; handler execution
+is recovered after lease expiry with a new fencing generation and attempt; the
+confirmed operation completes from evidence without being repeated. Other
+transaction, retry, cancellation, heartbeat, reconciliation, and stale-fence
+boundaries are exercised by real PostgreSQL integration tests, but not every
+instruction is individually process-killed. See
+`docs/M3_RELEASE_READINESS.md` for the evidence matrix and limits.

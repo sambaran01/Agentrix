@@ -19,6 +19,7 @@ from agentrix import (
     RunStatus,
     read_recording,
 )
+from agentrix.durable.cli import durable_app
 from agentrix.plugins import AgentPluginError, register_installed_agent
 from agentrix.recording.errors import RecordingReadError
 from agentrix.reports import ReportReadError, RunReport, read_run_report
@@ -29,6 +30,7 @@ app = typer.Typer(
     name="agentrix",
     help="Build agents. Break them. Trust them.",
 )
+app.add_typer(durable_app, name="durable")
 
 
 @app.callback()

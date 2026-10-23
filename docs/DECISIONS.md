@@ -642,3 +642,75 @@ version-checked local resolution, and PostgreSQL integration tests. Python
 worker communication, Redis, DAG scheduling, dashboards, and M3.5–M3.6 remain
 out of scope. M1–M3.3 behavior outside the explicit retry-safety contract is
 preserved.
+
+## ADR-025 — Python Durable Client over Rust v1 API (2026-10-23)
+**Status:** Accepted for M3.5.
+
+### Context
+The Rust coordinator persists and executes only explicitly registered Rust
+handlers. Python's local Agentrix runtime already provides scenarios,
+simulation, recording, replay, and regression; sending Python callables through
+the workflow API would blur execution ownership and falsely suggest that Rust
+can run Python agents.
+
+### Decision
+Add a small optional `agentrix[durable]` HTTPX extra and an async typed client
+for the existing `/v1` workflow, step, event, attempt, cancellation, and
+external-operation APIs. Add only the read-only `/results` route to retrieve
+persisted step output, with `has_output` to distinguish absent output from JSON
+null. The client does not retry mutations. A create transport failure is
+reported as ambiguous because the database transaction may already have
+committed; no HTTP idempotency key is added. Retry and reconciliation state
+remain Rust/PostgreSQL-authoritative. Local YAML scenarios and Python agents
+remain on the local runtime path.
+
+### Consequences
+The optional dependency keeps core imports and local commands usable without
+HTTPX. Strict Pydantic response models accept additive fields but reject unknown
+statuses. The current binary registers `json.identity`; custom handlers must be
+registered by trusted Rust code. The client can use explicit remote HTTP(S)
+origins, but the coordinator remains unauthenticated and loopback-bound by
+default. The optional `test-support` Rust feature provides bounded deterministic
+delay/ambiguous handlers for the real cross-language acceptance test; those
+handlers are not built into the default binary.
+
+### Verification and limitations
+M3.5 acceptance executes a Python client against the real Axum process and
+disposable PostgreSQL, including restart, cancellation, unknown handler,
+attention state, and version-checked resolution. This is not a Python worker
+protocol, sandbox, multi-tenant API, request-idempotent submission system, or
+exactly-once external-effect guarantee. M3.6 release hardening remains separate.
+
+## ADR-026 — M3 Durable Execution Reliability Audit (2026-10-24)
+
+### Context
+The M3.6 review audited transaction boundaries across the Rust state machine,
+SQLx repository, leased worker, retry/reconciliation logic, and M3.5 Python
+client. The generic repository transition methods were too permissive: callers
+could request cancellation or terminal state changes without using the
+dedicated worker/cancellation/resolution transaction paths.
+
+### Decision
+Restrict generic workflow transitions to metadata-safe `PENDING → RUNNING`
+and generic step transitions to `PENDING → RUNNING`. Cancellation, terminal
+workflow aggregation, worker completion, and attention resolution remain in
+purpose-built transactional methods with ownership/version checks and event
+creation. Add test-only process termination coverage for post-create response
+loss, handler execution recovery, and confirmed external-operation evidence
+recovery. Keep M3.6 incomplete until critical crash boundaries are exercised.
+
+### Consequences
+Generic state APIs cannot bypass execution invariants. Workflow terminal
+completion validates child-step completion; stale workers cannot replace
+confirmed external-operation evidence. Process-kill tests demonstrate lease
+recovery and no repeated operation for durable confirmed-applied evidence.
+The audit now kills the coordinator after workflow creation commits but before
+the HTTP response is written, then verifies the workflow remains queryable
+after restart. This closes that local crash-test gap; hosted CI remains
+unverified and no universal exactly-once guarantee is added.
+
+### Verification and limitations
+See `docs/M3_RELEASE_READINESS.md` for exact commands, versions, results,
+performance observations, scanner findings, and residual limitations. Hosted
+GitHub Actions has not been confirmed. The readiness report is not a production
+certification.

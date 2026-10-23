@@ -359,36 +359,46 @@ async fn step_transitions_are_ordered_with_workflow_events() {
         .unwrap();
     assert_eq!(running.status, StepStatus::Running);
     assert_eq!(running.version, 2);
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
     let completed = database
         .repository
-        .transition_step(
-            run_id,
-            step_id,
-            2,
-            StepStatus::Completed,
-            Some(json!({"ok": true})),
-            None,
-        )
+        .complete_step(&claim, json!({"ok": true}))
         .await
         .unwrap();
     assert_eq!(completed.status, StepStatus::Completed);
-    assert_eq!(completed.version, 3);
+    assert_eq!(completed.output, Some(json!({"ok": true})));
 
     let events = database
         .repository
         .list_events(run_id, 50, None)
         .await
         .unwrap();
-    assert_eq!(
+    assert!(
         events
-            .iter()
-            .map(|event| event.sequence)
-            .collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5]
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
     );
     assert_eq!(events[2].event_type, "workflow.transitioned");
     assert_eq!(events[3].step_id, Some(step_id));
-    assert_eq!(events[4].step_id, Some(step_id));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "step.completed")
+    );
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
     let terminal_transition = database
         .repository
         .transition_step(run_id, step_id, 3, StepStatus::Failed, None, None)
@@ -651,7 +661,7 @@ async fn concurrent_workflow_transitions_have_one_winner_for_a_version() {
     let second_repository = database.repository.clone();
     let (first, second) = tokio::join!(
         first_repository.transition_workflow(run_id, 1, WorkflowStatus::Running, None, None),
-        second_repository.transition_workflow(run_id, 1, WorkflowStatus::Cancelled, None, None),
+        second_repository.transition_workflow(run_id, 1, WorkflowStatus::Running, None, None),
     );
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     assert!(matches!(
@@ -669,6 +679,105 @@ async fn concurrent_workflow_transitions_have_one_winner_for_a_version() {
         .unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].sequence, 2);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn generic_transition_apis_reject_cancellation_without_execution_cleanup() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let first_step_id = StepId::new();
+    let second_step_id = StepId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: "guarded-cancellation".to_owned(),
+            input: json!({}),
+            steps: vec![
+                StepCreate {
+                    id: first_step_id,
+                    name: "first".to_owned(),
+                    handler_id: Some("json.identity".to_owned()),
+                    input: Some(json!({})),
+                    retry_policy: RetryPolicy::default(),
+                },
+                StepCreate {
+                    id: second_step_id,
+                    name: "second".to_owned(),
+                    handler_id: Some("json.identity".to_owned()),
+                    input: Some(json!({})),
+                    retry_policy: RetryPolicy::default(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    database
+        .repository
+        .transition_workflow(run_id, 1, WorkflowStatus::Running, None, None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        database
+            .repository
+            .transition_step(run_id, second_step_id, 1, StepStatus::Cancelled, None, None,)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert!(matches!(
+        database
+            .repository
+            .transition_workflow(run_id, 2, WorkflowStatus::Cancelled, None, None)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert!(matches!(
+        database
+            .repository
+            .transition_workflow(run_id, 2, WorkflowStatus::Completed, None, None)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert!(matches!(
+        database
+            .repository
+            .transition_step(run_id, first_step_id, 1, StepStatus::Completed, None, None)
+            .await,
+        Err(PersistenceError::InvalidTransition)
+    ));
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Running
+    );
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert_eq!(steps[0].status, StepStatus::Pending);
+    assert_eq!(steps[1].status, StepStatus::Pending);
+
+    let cancelled = database.repository.cancel_workflow(run_id).await.unwrap();
+    assert_eq!(cancelled.status, WorkflowStatus::Cancelled);
+    let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.status == StepStatus::Cancelled)
+    );
+    let events = database
+        .repository
+        .list_events(run_id, 50, None)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
     database.cleanup().await;
 }
 

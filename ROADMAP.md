@@ -35,14 +35,15 @@
 
 **Deferred M2 follow-up:** Multi-run baseline management and broader prompt/model/scenario provenance comparison are not implemented by M2.6 and remain future work; this hardening milestone does not imply those capabilities exist.
 
-## M3 — Durable workflow execution [IN PROGRESS; M3.1–M3.4 COMPLETE LOCALLY; HOSTED CI PENDING]
+## M3 — Durable workflow execution [COMPLETE LOCALLY; HOSTED CI PENDING]
 **Tasks:**
 - [x] M3.1 Rust workspace, typed core identifiers, coordinator configuration, health/version endpoints, tracing, bounded graceful shutdown, and independent Rust CI. Local Rust/Python checks pass; hosted CI is pending and `uv sync` was unavailable in the local shell.
 - [x] M3.2 PostgreSQL schema and embedded migrations; transactional workflow/step state transitions and append-only event history; bounded create/read API; persistent readiness and restart verification. Local Rust checks and 14 PostgreSQL integration tests pass against a disposable PostgreSQL 18 cluster; hosted CI is pending.
 - [x] M3.3 Sequential in-process Rust step execution, PostgreSQL-backed worker leases/heartbeats/fencing, cancellation, and expired-lease recovery. Local Rust checks pass with a disposable PostgreSQL 18.6 cluster; hosted CI remains pending.
 - [x] M3.4 Bounded durable retry policies, attempt history, stable step-operation identities, external-effect reconciliation, and versioned manual resolution. Local PostgreSQL recovery/reconciliation tests pass; hosted CI remains pending.
-- [ ] M3.5–M3.6. Not started.
-**Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency.
+- [x] M3.5 Optional typed async Python client for Rust `/v1`, persisted step results, retry/effect inspection, cancellation and versioned resolution. Local Python/Rust/PostgreSQL acceptance passes; hosted CI remains pending.
+- [x] M3.6 End-to-end reliability audit, process-kill recovery tests, Python/Rust/PostgreSQL acceptance, security review, clean packaging, and local performance baseline. Local acceptance passed; hosted CI is not verified.
+**Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency; the Python SDK submits and inspects supported Rust-handler workflows without claiming Python callable execution. Local M3.6 evidence, residual limitations, and release gates are in [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 
 ## M4 — Permissions, approvals, security [NOT STARTED]

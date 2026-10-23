@@ -294,8 +294,116 @@ implemented. Unknown routes return `404`, unsupported methods `405`,
 stale versions `409`, malformed requests `400`, oversized payloads `413`,
 and unavailable required persistence `503`, using a fixed JSON error envelope.
 
-## Worker protocol (future M3.5+ boundary)
-M3.4 still runs registered Rust handlers in-process and has no Python worker protocol. A later phase may introduce versioned HTTP/JSON between the Rust coordinator and Python workers with claim/lease, heartbeat, step input, result, attempt ID, fencing token, stable operation key, error category, and effect/reconciliation metadata. Keep that protocol explicit and language-neutral. Tonic/Prost is an optional future RPC alternative only if measured requirements justify it; do not make it a prerequisite or add dependencies before implementation begins.
+## Python durable coordinator client (M3.5; not a Python worker protocol)
+M3.5 adds an optional `agentrix[durable]` client for the existing Rust
+coordinator's versioned `/v1` workflow API. It is an orchestration/client API,
+not a Python worker protocol: the Python SDK submits only handler identifiers
+and JSON data, while the Rust process executes only its own explicitly
+registered Rust handlers. Python callables, local scenarios, and local-run
+artifacts are never serialized or converted into durable workflows. The current
+binary registers `json.identity`; other handler identifiers are accepted only
+when registered by the Rust coordinator embedding the handler registry.
+
+The client uses async HTTP/JSON, strict Pydantic response models, lowercase
+hyphenated UUIDs, UTC ISO-8601 timestamps, and the Rust API's uppercase
+`SCREAMING_SNAKE_CASE` statuses. Additive unknown response fields are ignored
+for forward compatibility; unknown status and retry enum values fail response
+validation. JSON property names remain the existing Rust `snake_case` names.
+List methods make one bounded page request at a time: steps use `limit` (1–100)
+and `offset`, events use `limit` (1–100) and exclusive `after_sequence`, and
+attempts use `limit` (1–100). No client method automatically polls except the
+explicit bounded wait helper.
+
+| Method | Route | Contract |
+|---|---|---|
+| `POST` | `/v1/workflows` | Existing create request; `201` returns metadata; no automatic retry |
+| `GET` | `/v1/workflows/{id}` | Existing workflow metadata and durable status |
+| `GET` | `/v1/workflows/{id}/steps` | Existing ordered step metadata and retry policy |
+| `GET` | `/v1/workflows/{id}/results` | M3.5 read-only addition; ordered persisted step outputs, no inputs |
+| `GET` | `/v1/workflows/{id}/events` | Existing append-only events in sequence order |
+| `GET` | `/v1/workflows/{id}/steps/{step_id}/attempts` | Existing bounded attempt history |
+| `GET` | `/v1/workflows/{id}/steps/{step_id}/external-operation` | Existing redacted external-effect state and evidence |
+| `POST` | `/v1/workflows/{id}/cancel` | Existing cancellation; no client-side version retry |
+| `POST` | `/v1/workflows/{id}/steps/{step_id}/resolve` | Existing resolution; caller supplies `expected_version` and evidence |
+
+Workflow and step inputs/outputs remain omitted from existing metadata routes.
+The results route is explicit opt-in access to persisted step outputs and does
+not expose workflow input. Each result item includes `has_output` separately so
+an absent output differs from a persisted JSON `null`. Result payloads remain
+subject to the coordinator's existing request/database payload limits and the
+loopback-only, unauthenticated trust boundary.
+
+All routes use the existing fixed error envelope
+`{"error":{"code":"...","message":"..."}}`: malformed input is `400`,
+unknown resources `404`, stale resolution versions `409`, oversized requests
+`413`, and unavailable persistence `503`. The Python client exposes structured
+errors using status and a constrained error code, not arbitrary response-body
+text. Unknown handler IDs in execution mode receive the existing sanitized
+`400 invalid_workflow` response before workflow persistence.
+
+Workflow creation is not idempotent. The client does not retry mutations. A
+timeout or connection loss while creating raises
+`AmbiguousWorkflowSubmissionError`; it does not prove the coordinator failed to
+commit. Callers should retain their business-level correlation data and inspect
+the coordinator before manually submitting again. This is distinct from the
+stable Rust step operation key used by M3.4 for external-effect safety; M3.5
+does not add an HTTP idempotency key or server-side deduplication.
+
+`AsyncDurableClient.wait_for_workflow()` is opt-in, uses a monotonic overall
+deadline and configurable polling interval, and returns when the workflow is
+terminal or `NEEDS_ATTENTION`. A client wait timeout raises a separate typed
+exception carrying the last observed workflow, or `None` if the first read
+does not finish before the deadline; it does not change or infer the workflow's
+status. The overall deadline also bounds each in-flight read. Async cancellation
+propagates. No background poller is started automatically.
+
+CLI access is deliberately separate from local `agentrix test`: `agentrix
+durable submit` accepts a JSON workflow request, while status/steps/results/
+events/attempts/effect/cancel/resolve commands call only their corresponding
+coordinator routes. The CLI never starts PostgreSQL or the Rust service. The
+client defaults to loopback; explicitly configured remote HTTP(S) URLs are the
+caller's responsibility and do not weaken the coordinator's loopback bind
+restriction.
+
+This client does not submit Python agents for execution. A future Python worker
+protocol would be a separate contract with claim/lease, heartbeat, step input,
+result, attempt ID, fencing token, stable operation key, error category, and
+effect/reconciliation metadata. Tonic/Prost remains optional only if measured
+needs justify RPC.
+
+### Python client example
+
+Install the optional HTTP dependency with `pip install 'agentrix[durable]'`.
+Use typed `DurableStepInput` values; `handler_id` names a Rust-registered
+handler, not a Python function or plugin:
+
+```python
+import asyncio
+from agentrix.durable import AsyncDurableClient, DurableStepInput
+
+
+async def main() -> None:
+    async with AsyncDurableClient("http://127.0.0.1:8080") as client:
+        created = await client.create_workflow(
+            name="copy-value",
+            steps=[
+                DurableStepInput(
+                    name="copy", handler_id="json.identity", input={"value": 42}
+                )
+            ],
+        )
+        workflow = await client.wait_for_workflow(created.id, timeout=30)
+        outputs = await client.list_results(workflow.id)
+        print(workflow.status, outputs[0].output)
+
+
+asyncio.run(main())
+```
+
+For local execution, configure PostgreSQL and `AGENTRIX_EXECUTION_MODE=enabled`
+before starting `cargo run -p agentrix-coordinator`. The example process only
+registers `json.identity`; custom handlers require Rust registration and are
+never loaded from submitted JSON.
 
 ## Versioning
 Scenario `schema_version`, event `schema_version`, API `/v1`, SDK semantic versions. No breaking serialized field changes without migration/compatibility notes.
@@ -387,3 +495,12 @@ placeholders. Regression delegates to this same replay cursor. Concurrent calls
 are sequenced by entry at the managed boundary; concurrent scheduler ordering is
 not promised reproducible. Direct provider, vector-store, or HTTP calls outside
 these APIs remain unobserved.
+
+## M3.6 contract audit
+M3.6 does not change the Rust `/v1` wire contract or the Python client's
+submission semantics. Generic repository transition APIs are intentionally
+restricted; cancellation, worker completion, and ambiguous-operation resolution
+continue through their dedicated transactional routes. Python transport loss
+while creating remains ambiguous and is never converted into a definite
+failure or silently retried. Cross-language and remaining crash-boundary
+evidence is tracked in `docs/M3_RELEASE_READINESS.md`.
