@@ -185,22 +185,111 @@ same values and lease validity under the workflow/step locks before persisting
 the output and completion event. The final completed step completes the
 workflow in that transaction. A stale or expired worker cannot commit.
 
-An expired `RUNNING` step remains `RUNNING`: recovery marks its prior attempt
-`ABANDONED`, appends a reclaim event, and starts a new attempt with a larger
-fencing token and lease. This is at-least-once handler execution. A process or
-database failure after an external side effect but before result commit can
-cause that side effect to repeat; fencing protects Agentrix state, not external
-systems. No exactly-once external-effect guarantee is made.
+Under the original M3.3 policy, an expired `RUNNING` step remained `RUNNING`:
+recovery marked its prior attempt `ABANDONED`, appended a reclaim event, and
+started a new attempt with a larger fencing token and lease. M3.4 refines this
+behavior according to the persisted safety policy below. Handler or database
+failure after an external side effect can still make its outcome ambiguous;
+fencing protects Agentrix state, not external systems. No exactly-once
+external-effect guarantee is made.
 
-Handler errors, panics, invalid/oversized outputs, and cooperative handler
-timeouts fail the step and workflow under the initial policy; unstarted later
-steps are cancelled. Only lease expiry is automatically reclaimed. Workflow
-cancellation prevents new claims, cancels pending steps, invalidates a running
-step's lease/token, and makes its eventual result commit fail. Cancellation
-cannot undo external effects already made. On shutdown workers stop claiming
-and drain active handlers only until the configured deadline; work not committed
-by then remains leased until expiry. Coordinator restart resumes pending or
-expired work without resetting completed steps.
+Under M3.3's initial policy, handler errors, panics, invalid/oversized outputs,
+and cooperative timeouts failed the step/workflow and cancelled unstarted later
+steps. M3.4 applies the persisted retry policy and effect-safety rules in the
+following section. Workflow cancellation prevents new claims, cancels pending
+steps and retry waits, invalidates a running step's lease/token, and makes its
+eventual result commit fail. Cancellation cannot undo external effects already
+made. On shutdown workers stop claiming and drain active handlers only until the
+configured deadline; work not committed by then remains leased until expiry.
+Coordinator restart resumes pending or expired work without resetting
+completed steps.
+
+### M3.4 retry policy and external-effect safety
+
+Each step persists a strict retry policy. `max_attempts` is 1–10 and counts
+every durable claim, including a claim reclaimed after lease expiry. A lease
+recovery is not a handler-reported failure, but it consumes a claim because the
+engine cannot know whether the old process or an external request stopped.
+When the handler-invocation marker was not written, the abandoned attempt is
+classified `NOT_INVOKED`; a marked attempt may have reached user code and is
+treated conservatively as potentially effectful.
+
+The policy bounds `initial_delay_ms` to 50–300000, `max_delay_ms` from the
+initial delay through 300000, the backoff multiplier to 1–10, and jitter to
+0–50%. Defaults are 3 claims, 1000 ms initial delay, 60000 ms maximum delay,
+2x backoff, zero jitter, and no retryable error categories. Backoff is
+calculated deterministically from step ID and attempt number; PostgreSQL's
+clock determines `next_eligible_at`. The scheduler only selects due `RETRY_WAIT`
+steps, avoiding an in-memory retry queue. A configured category and a safe
+outcome are both required to schedule a known-failure retry.
+`HandlerError::new` treats generic handler and output failures as `AMBIGUOUS`;
+only pre-handler validation/lookup errors are known no-effect by default. A
+handler may use `HandlerError::classified` to assert a known no-effect outcome,
+but that assertion is trusted and should only be used when supported by evidence.
+
+The default handler safety is `NON_REPEATABLE`. `register()` uses that same
+conservative default; `register_with_safety()` makes a handler's declared
+contract explicit. The stored step policy and registered handler safety must
+match. `PURE` handlers may be repeated; `PROVIDER_IDEMPOTENT` handlers may
+repeat only when the provider honors the stable operation key; `RECONCILIABLE`
+handlers supply a query-only reconciler; `NON_REPEATABLE` handlers with an
+ambiguous result move the workflow to `NEEDS_ATTENTION`. These declarations
+are trusted-handler contracts, not verified properties.
+
+### External operation protocol
+
+Each step has a stable UUID operation identity persisted before its first
+claim. It is scoped to one workflow step and does not change across retries or
+fencing generations. Every claim instead receives a distinct attempt ID and a
+monotonically increasing fencing token. Handlers obtain these values through
+`ExecutionContext`; the operation key is not emitted in HTTP, logs, serialized
+records, or event metadata.
+
+An effectful handler calls `declare_external_operation()` before sending the
+provider request. It then calls `record_external_outcome()` with
+`CONFIRMED_APPLIED` and a result, `CONFIRMED_NOT_APPLIED`, or `UNKNOWN` plus
+structured evidence. Ledger updates and their events are transactional and
+validate the current lease/fence. A confirmed applied result is completed from
+that persisted evidence without repeating the provider call. A reconciler may
+query external state and return one of those outcomes; it must not perform the
+original action. `UNKNOWN` remains durable and blocks unsafe attempts.
+
+On handler timeout/error, a `RECONCILIABLE` handler is queried immediately.
+`CONFIRMED_APPLIED` completes from evidence; `CONFIRMED_NOT_APPLIED` can use
+the configured retry policy; `UNKNOWN`, missing reconciliation support, or
+reconciliation persistence failure blocks for attention. A provider-idempotent
+handler may retry with the same operation key only when its configured error
+category permits it. A non-repeatable ambiguous result is never auto-retried.
+Lease recovery after a started handler follows the same safety split: unsafe
+operations need attention, reconciliable operations are queried on the next
+claim, and repeatable/idempotent operations may reclaim within the attempt
+budget. Lease expiry alone is not proof that the old handler stopped or that an
+external effect rolled back.
+While PostgreSQL is unavailable, the coordinator cannot durably record that
+outage. A later claim records the observable lease expiry and classifies a
+started handler conservatively; `LEASE_EXPIRED` does not prove the coordinator
+process itself crashed.
+
+`RUNNING → RETRY_WAIT → RUNNING` is persisted with attempt metadata, due time,
+and events. Exhausted known-safe retries end in `FAILED`; an exhausted or
+ambiguous effect with unknown provider state ends in `NEEDS_ATTENTION`. A
+version-checked local resolution can mark an unknown operation applied or not
+applied, with structured evidence. Confirming not-applied resumes only if
+attempt budget remains. Cancellation cancels due retries and prevents claims.
+Manual resolution is unauthenticated and safe only on the loopback local API.
+Cancellation remains terminal: an attempt cancelled before the invocation marker
+is recorded as `NOT_INVOKED`; a marked attempt records `CANCELLED`. If an
+effectful handler had started without confirmed provider evidence, cancellation
+also records the external operation as `UNKNOWN`. Cancellation prevents another
+attempt but does not roll back an external action. The minimal resolution route
+does not resume cancelled workflows.
+
+The migration is additive: existing M3.3 rows receive bounded policy defaults
+with `NON_REPEATABLE` safety, preserving IDs and history while preferring
+manual attention over an unverified repeat. This remains at-least-once handler
+execution for explicitly repeatable operations. Agentrix does not guarantee
+exactly-once effects, provider idempotency, provider visibility, or correctness
+of handler/reconciler declarations.
 
 ## Crash matrix
 | Failure point | Observed risk | Required handling |

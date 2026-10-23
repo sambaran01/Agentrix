@@ -36,6 +36,12 @@ pub enum PersistenceError {
     InvalidPagination,
     #[error("error code must be a safe lowercase identifier")]
     InvalidErrorCode,
+    #[error("retry policy is invalid or exceeds supported bounds")]
+    InvalidRetryPolicy,
+    #[error("external operation was not found")]
+    ExternalOperationNotFound,
+    #[error("external operation state conflicts with the requested update")]
+    ExternalOperationConflict,
     #[error("persisted state contains an unsupported status")]
     CorruptState,
 }

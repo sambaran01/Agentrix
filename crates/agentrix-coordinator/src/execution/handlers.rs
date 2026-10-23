@@ -5,17 +5,38 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use agentrix_core::{
+    RunId, StepId, WorkerId,
+    retry::{
+        AttemptOutcomeCategory, ExecutionErrorCategory, ExternalOperationStatus, HandlerRetrySafety,
+    },
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::persistence::{
+    ClaimedStep, ExternalOperationRecord, PersistenceError, WorkflowRepository,
+};
+
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, HandlerError>> + Send + 'static>>;
-type ErasedHandler = dyn Fn(Value) -> HandlerFuture + Send + Sync;
+type ErasedHandler = dyn Fn(Value, Option<ExecutionContext>) -> HandlerFuture + Send + Sync;
+type ReconcileFuture =
+    Pin<Box<dyn Future<Output = Result<ReconciliationResult, HandlerError>> + Send + 'static>>;
+type ErasedReconciler = dyn Fn(ExecutionContext) -> ReconcileFuture + Send + Sync;
+
+#[derive(Clone)]
+struct RegisteredHandler {
+    handler: Arc<ErasedHandler>,
+    safety: HandlerRetrySafety,
+}
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("step handler failed ({code})")]
 pub struct HandlerError {
     code: String,
+    category: ExecutionErrorCategory,
+    outcome: AttemptOutcomeCategory,
 }
 
 impl HandlerError {
@@ -25,16 +46,44 @@ impl HandlerError {
             "invalid_output" => "invalid_output",
             "handler_not_found" => "handler_not_found",
             "handler_timeout" => "handler_timeout",
+            "invalid_context" => "invalid_context",
             "handler_panicked" => "handler_panicked",
             _ => "handler_failed",
         };
+        let outcome = match code {
+            "invalid_input" | "handler_not_found" | "invalid_context" => {
+                AttemptOutcomeCategory::KnownNoEffect
+            }
+            _ => AttemptOutcomeCategory::Ambiguous,
+        };
         Self {
             code: code.to_owned(),
+            category: ExecutionErrorCategory::Permanent,
+            outcome,
         }
+    }
+
+    pub fn classified(
+        code: impl AsRef<str>,
+        category: ExecutionErrorCategory,
+        outcome: AttemptOutcomeCategory,
+    ) -> Self {
+        let mut error = Self::new(code);
+        error.category = category;
+        error.outcome = outcome;
+        error
     }
 
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    pub const fn category(&self) -> ExecutionErrorCategory {
+        self.category
+    }
+
+    pub const fn outcome(&self) -> AttemptOutcomeCategory {
+        self.outcome
     }
 }
 
@@ -48,7 +97,68 @@ pub enum HandlerRegistryError {
 
 #[derive(Clone, Default)]
 pub struct StepHandlerRegistry {
-    handlers: Arc<RwLock<HashMap<String, Arc<ErasedHandler>>>>,
+    handlers: Arc<RwLock<HashMap<String, RegisteredHandler>>>,
+    reconcilers: Arc<RwLock<HashMap<String, Arc<ErasedReconciler>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReconciliationResult {
+    ConfirmedApplied { result: Value, evidence: Value },
+    ConfirmedNotApplied { evidence: Value },
+    Unknown { evidence: Value },
+}
+
+#[derive(Clone)]
+pub struct ExecutionContext {
+    claim: ClaimedStep,
+    repository: WorkflowRepository,
+}
+
+impl ExecutionContext {
+    pub(crate) fn new(claim: ClaimedStep, repository: WorkflowRepository) -> Self {
+        Self { claim, repository }
+    }
+
+    pub fn workflow_id(&self) -> RunId {
+        self.claim.workflow_run_id
+    }
+    pub fn step_id(&self) -> StepId {
+        self.claim.step_id
+    }
+    pub fn attempt_id(&self) -> uuid::Uuid {
+        self.claim.attempt_id
+    }
+    pub fn attempt_number(&self) -> i64 {
+        self.claim.attempt_number
+    }
+    pub fn worker_id(&self) -> WorkerId {
+        self.claim.worker_id
+    }
+    pub fn fencing_token(&self) -> i64 {
+        self.claim.fencing_token
+    }
+    pub fn operation_key(&self) -> uuid::Uuid {
+        self.claim.operation_key
+    }
+
+    pub async fn declare_external_operation(
+        &self,
+    ) -> Result<ExternalOperationRecord, PersistenceError> {
+        self.repository
+            .declare_external_operation(&self.claim)
+            .await
+    }
+
+    pub async fn record_external_outcome(
+        &self,
+        status: ExternalOperationStatus,
+        result: Option<Value>,
+        evidence: Value,
+    ) -> Result<ExternalOperationRecord, PersistenceError> {
+        self.repository
+            .record_external_outcome(&self.claim, status, result, evidence)
+            .await
+    }
 }
 
 impl StepHandlerRegistry {
@@ -71,8 +181,23 @@ impl StepHandlerRegistry {
             return Err(HandlerRegistryError::InvalidIdentifier);
         }
 
+        self.register_with_safety(identifier, HandlerRetrySafety::NonRepeatable, handler)
+    }
+
+    pub fn register_with_safety<I, O, F, Fut>(
+        &mut self,
+        identifier: &str,
+        safety: HandlerRetrySafety,
+        handler: F,
+    ) -> Result<(), HandlerRegistryError>
+    where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
-        let erased: Arc<ErasedHandler> = Arc::new(move |value| {
+        self.register_inner(identifier, safety, move |value, _context| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let input = serde_json::from_value::<I>(value)
@@ -80,7 +205,74 @@ impl StepHandlerRegistry {
                 let output = handler(input).await?;
                 serde_json::to_value(output).map_err(|_| HandlerError::new("invalid_output"))
             })
+        })
+    }
+
+    pub fn register_with_context<I, O, F, Fut>(
+        &mut self,
+        identifier: &str,
+        safety: HandlerRetrySafety,
+        handler: F,
+    ) -> Result<(), HandlerRegistryError>
+    where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(I, ExecutionContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_inner(identifier, safety, move |value, context| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let input = serde_json::from_value::<I>(value)
+                    .map_err(|_| HandlerError::new("invalid_input"))?;
+                let context = context.ok_or_else(|| HandlerError::new("invalid_context"))?;
+                let output = handler(input, context).await?;
+                serde_json::to_value(output).map_err(|_| HandlerError::new("invalid_output"))
+            })
+        })
+    }
+
+    pub fn register_reconciliable<I, O, F, Fut, R, ReconcileFut>(
+        &mut self,
+        identifier: &str,
+        handler: F,
+        reconciler: R,
+    ) -> Result<(), HandlerRegistryError>
+    where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(I, ExecutionContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
+        R: Fn(ExecutionContext) -> ReconcileFut + Send + Sync + 'static,
+        ReconcileFut: Future<Output = Result<ReconciliationResult, HandlerError>> + Send + 'static,
+    {
+        self.register_with_context(identifier, HandlerRetrySafety::Reconciliable, handler)?;
+        let reconciler = Arc::new(reconciler);
+        let erased: Arc<ErasedReconciler> = Arc::new(move |context| {
+            let reconciler = Arc::clone(&reconciler);
+            Box::pin(async move { reconciler(context).await })
         });
+        self.reconcilers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(identifier.to_owned(), erased);
+        Ok(())
+    }
+
+    fn register_inner<F>(
+        &mut self,
+        identifier: &str,
+        safety: HandlerRetrySafety,
+        erased: F,
+    ) -> Result<(), HandlerRegistryError>
+    where
+        F: Fn(Value, Option<ExecutionContext>) -> HandlerFuture + Send + Sync + 'static,
+    {
+        if !valid_identifier(identifier) {
+            return Err(HandlerRegistryError::InvalidIdentifier);
+        }
+        let erased: Arc<ErasedHandler> = Arc::new(erased);
 
         let mut handlers = self
             .handlers
@@ -89,7 +281,13 @@ impl StepHandlerRegistry {
         if handlers.contains_key(identifier) {
             return Err(HandlerRegistryError::DuplicateIdentifier);
         }
-        handlers.insert(identifier.to_owned(), erased);
+        handlers.insert(
+            identifier.to_owned(),
+            RegisteredHandler {
+                handler: erased,
+                safety,
+            },
+        );
         Ok(())
     }
 
@@ -112,7 +310,50 @@ impl StepHandlerRegistry {
         identifiers
     }
 
+    pub fn retry_safety(&self, identifier: &str) -> Option<HandlerRetrySafety> {
+        self.handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identifier)
+            .map(|registered| registered.safety)
+    }
+
     pub async fn execute(&self, identifier: &str, input: Value) -> Result<Value, HandlerError> {
+        self.execute_inner(identifier, input, None).await
+    }
+
+    pub async fn execute_with_context(
+        &self,
+        identifier: &str,
+        input: Value,
+        context: ExecutionContext,
+    ) -> Result<Value, HandlerError> {
+        self.execute_inner(identifier, input, Some(context)).await
+    }
+
+    pub async fn reconcile(
+        &self,
+        identifier: &str,
+        context: ExecutionContext,
+    ) -> Result<Option<ReconciliationResult>, HandlerError> {
+        let reconciler = self
+            .reconcilers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identifier)
+            .cloned();
+        match reconciler {
+            Some(reconciler) => reconciler(context).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn execute_inner(
+        &self,
+        identifier: &str,
+        input: Value,
+        context: Option<ExecutionContext>,
+    ) -> Result<Value, HandlerError> {
         let handler = self
             .handlers
             .read()
@@ -120,7 +361,7 @@ impl StepHandlerRegistry {
             .get(identifier)
             .cloned()
             .ok_or_else(|| HandlerError::new("handler_not_found"))?;
-        handler(input).await
+        (handler.handler)(input, context).await
     }
 }
 

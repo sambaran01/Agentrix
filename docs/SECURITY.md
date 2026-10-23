@@ -133,7 +133,7 @@ observed; it does not prove the cited text supports the generated claim.
 
 Scenario timeouts and tool-call limits are optional. A synchronous agent can block the runner past its deadline, and an async agent can suppress cancellation. At run finalization, unfinished calls through the registered simulation-tool boundary are detected, recorded, cancelled, and prevented from committing to the closed simulation session; the run is reported as `ERROR` if the agent otherwise returned successfully. A handler that suppresses cancellation may continue running, and code outside the registered tool boundary is not tracked or controlled. Completed fire-and-forget calls are represented in the event log, but the runner cannot determine whether their results were consumed; agent authors must await tool calls and handle their errors. These limits are cooperative safeguards, not process isolation or a security boundary.
 
-## M3.1–M3.3 coordinator
+## M3.1–M3.4 coordinator
 The coordinator binds to a loopback address only. `AGENTRIX_HTTP_ADDR` may
 select another loopback address/port, but non-loopback addresses are rejected
 until authentication is implemented. Configuration errors name the variable
@@ -160,18 +160,40 @@ The graceful shutdown deadline is best effort; requests still active at the
 deadline may be terminated. The API has no authentication, rate limiting, or
 multi-tenant authorization.
 
-M3.3 executes only explicitly registered Rust handler functions. Handler IDs
+M3.3–M3.4 execute only explicitly registered Rust handler functions. Handler IDs
 are validated identifiers, not code or module paths; database content cannot
 load executable code. The coordinator binary currently registers only the
 local `json.identity` reference handler. Custom handlers are trusted in-process
 code, not sandboxed. Tokio task abort and handler deadlines do not undo external
 effects, and blocking code or operations delegated to other threads/processes
-may outlive cancellation. An expired lease may rerun a handler, so external
-side effects can happen more than once; fencing rejects stale Agentrix result
-commits but cannot fence an external system. Keep handlers idempotent or use
-external provider idempotency/reconciliation. Shutdown may leave an active
-lease to expire. PostgreSQL remains authoritative, but this does not provide
-multi-tenant isolation or safe remote access.
+may outlive cancellation. M3.4 bounds claim attempts and defaults handler
+safety to `NON_REPEATABLE`; legacy handler registration also defaults to
+non-repeatable. A handler must explicitly opt into `PURE`,
+`PROVIDER_IDEMPOTENT`, or `RECONCILIABLE`, and its persisted step policy must
+agree. These are trusted-code declarations, not enforced proofs. An expired
+lease may still mean a handler or provider request is running. Fencing rejects
+stale Agentrix database commits but cannot fence a provider. Stable operation
+UUIDs help callers reuse provider idempotency keys across attempts, but
+Agentrix cannot guarantee that a provider honors them.
+
+Effectful handlers should declare an operation before the provider action and
+record its observed outcome. Reconciliation handlers must query state without
+repeating the action. `UNKNOWN` remains visible and blocks unsafe retry until
+explicit resolution. Manual resolution requires an expected ledger version and
+structured evidence, but its unauthenticated route remains limited to the
+loopback local-development API. A false handler/provider confirmation can
+still result in duplicate or incorrectly reported effects.
+
+External-operation evidence and results are recursively redacted by sensitive
+field names before persistence and event emission. The stable operation key is
+hidden from API serialization and debug output but is available to trusted
+handler code. This is not comprehensive secret detection: secret values under
+innocuous field names pass through. Ordinary workflow/step input and output JSON
+are stored as provided; PostgreSQL encryption/retention policy is outside this
+milestone.
+Sanitized errors persist validated codes, not raw exception text. Shutdown may
+leave an active lease to expire. PostgreSQL remains authoritative, but this
+does not provide multi-tenant isolation or safe remote access.
 
 ## M3–M4 controls
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.

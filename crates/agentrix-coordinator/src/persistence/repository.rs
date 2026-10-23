@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use agentrix_core::{
     RunId, StepId, WorkerId,
+    retry::{
+        AttemptOutcomeCategory, ExecutionErrorCategory, ExternalOperationStatus, RetryDecision,
+        RetryPolicy,
+    },
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 use chrono::{DateTime, Utc};
@@ -13,8 +17,9 @@ use uuid::Uuid;
 use super::{
     PersistenceError,
     models::{
-        AttemptRow, ClaimCandidateRow, ClaimedStep, EventRow, LeaseCheckRow, StepAttemptRecord,
-        StepRecord, StepRow, WorkflowCreate, WorkflowEvent, WorkflowRecord, WorkflowRow,
+        AttemptRow, ClaimCandidateRow, ClaimedStep, EventRow, ExternalOperationRecord,
+        ExternalOperationRow, LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow,
+        WorkflowCreate, WorkflowEvent, WorkflowRecord, WorkflowRow,
     },
 };
 
@@ -109,6 +114,9 @@ impl WorkflowRepository {
             if !step_names.insert(step.name.as_str()) {
                 return Err(PersistenceError::DuplicateStepName);
             }
+            step.retry_policy
+                .validate()
+                .map_err(|_| PersistenceError::InvalidRetryPolicy)?;
             if let Some(input) = &step.input {
                 payload_bytes = payload_bytes.saturating_add(validate_json_size(input)?);
             }
@@ -140,7 +148,7 @@ impl WorkflowRepository {
 
         for (index, step) in request.steps.iter().enumerate() {
             sqlx::query(
-                "INSERT INTO workflow_steps (id, workflow_run_id, ordinal, name, handler_id, status, input) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6)",
+                "INSERT INTO workflow_steps (id, workflow_run_id, ordinal, name, handler_id, status, input, retry_policy) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7)",
             )
             .bind(step.id.as_uuid())
             .bind(request.id.as_uuid())
@@ -148,6 +156,7 @@ impl WorkflowRepository {
             .bind(&step.name)
             .bind(&step.handler_id)
             .bind(&step.input)
+            .bind(serde_json::to_value(&step.retry_policy).map_err(|_| PersistenceError::InvalidRetryPolicy)?)
             .execute(&mut *transaction)
             .await?;
 
@@ -186,7 +195,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<StepRecord>, PersistenceError> {
         validate_page(limit, offset)?;
         let rows = query_as::<_, StepRow>(
-            "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version FROM workflow_steps WHERE workflow_run_id = $1 ORDER BY ordinal LIMIT $2 OFFSET $3",
+            "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 ORDER BY ordinal LIMIT $2 OFFSET $3",
         )
         .bind(run_id.as_uuid())
         .bind(limit)
@@ -305,7 +314,7 @@ impl WorkflowRepository {
         }
 
         let row = query_as::<_, StepRow>(
-            "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version FROM workflow_steps WHERE id = $1 AND workflow_run_id = $2 FOR UPDATE",
+            "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE id = $1 AND workflow_run_id = $2 FOR UPDATE",
         )
         .bind(step_id.as_uuid())
         .bind(run_id.as_uuid())
@@ -328,7 +337,7 @@ impl WorkflowRepository {
             .map_err(|_| PersistenceError::InvalidTransition)?;
 
         let updated = query_as::<_, StepRow>(
-            "UPDATE workflow_steps SET status = $3, output = COALESCE($4, output), error_code = $5, version = version + 1, updated_at = clock_timestamp(), completed_at = CASE WHEN $6 THEN clock_timestamp() ELSE NULL END WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version",
+            "UPDATE workflow_steps SET status = $3, output = COALESCE($4, output), error_code = $5, next_eligible_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = CASE WHEN $6 THEN clock_timestamp() ELSE NULL END WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key",
         )
         .bind(step_id.as_uuid())
         .bind(run_id.as_uuid())
@@ -361,7 +370,7 @@ impl WorkflowRepository {
         let lease_millis = validate_lease_duration(lease_duration)?;
         let mut transaction = self.pool.begin().await?;
         let workflow = sqlx::query(
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED",
+            "SELECT w.id, w.status FROM workflow_runs w WHERE w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED",
         )
         .fetch_optional(&mut *transaction)
         .await?;
@@ -373,7 +382,7 @@ impl WorkflowRepository {
         let workflow_status: String = workflow.try_get("status")?;
 
         let candidate = sqlx::query_as::<_, ClaimCandidateRow>(
-            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id FROM workflow_steps s WHERE s.workflow_run_id = $1 AND (s.status = 'PENDING' OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s",
+            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s",
         )
         .bind(workflow_id)
         .fetch_optional(&mut *transaction)
@@ -387,7 +396,11 @@ impl WorkflowRepository {
             .status
             .parse()
             .map_err(|_| PersistenceError::CorruptState)?;
-        if previous_step_status == StepStatus::Pending {
+        if previous_step_status == StepStatus::RetryWait {
+            previous_step_status
+                .transition_to(StepStatus::Running)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
+        } else if previous_step_status == StepStatus::Pending {
             previous_step_status
                 .transition_to(StepStatus::Running)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
@@ -420,9 +433,147 @@ impl WorkflowRepository {
         }
 
         let was_reclaimed = previous_step_status == StepStatus::Running;
+        let mut prior_handler_started = false;
         if let Some(previous_attempt_id) = candidate.current_attempt_id {
+            let handler_started: bool = query_scalar(
+                "SELECT handler_started_at IS NOT NULL FROM workflow_step_attempts WHERE id = $1",
+            )
+            .bind(previous_attempt_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            prior_handler_started = handler_started;
+            let operation = sqlx::query_as::<_, (String, Option<Value>)>("SELECT status, result FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE")
+                .bind(candidate.id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some((status, result)) = &operation
+                && status == ExternalOperationStatus::ConfirmedApplied.as_str()
+            {
+                let result = result.clone().ok_or(PersistenceError::CorruptState)?;
+                sqlx::query("UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = 'CONFIRMED_APPLIED', retry_decision = 'COMPLETED_FROM_EVIDENCE', completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status IN ('RUNNING', 'ABANDONED')")
+                    .bind(previous_attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("UPDATE workflow_steps SET status = 'COMPLETED', output = $2, error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1")
+                    .bind(candidate.id)
+                    .bind(result)
+                    .execute(&mut *transaction)
+                    .await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_execution_event(
+                    &mut transaction,
+                    ExecutionEvent {
+                        run_id: workflow_id,
+                        step_id: Some(candidate.id),
+                        sequence,
+                        event_type: "step.completed_from_external_evidence",
+                        previous_status: Some("RUNNING"),
+                        new_status: Some("COMPLETED"),
+                        metadata: json!({"attempt_id": previous_attempt_id}),
+                    },
+                )
+                .await?;
+                let incomplete: i64 = query_scalar("SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status <> 'COMPLETED'")
+                    .bind(workflow_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                if incomplete == 0 {
+                    sqlx::query("UPDATE workflow_runs SET status = 'COMPLETED', error_code = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+                        .bind(workflow_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                    let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                    insert_event(
+                        &mut transaction,
+                        workflow_id,
+                        None,
+                        sequence,
+                        "workflow.completed",
+                        Some("RUNNING"),
+                        Some("COMPLETED"),
+                    )
+                    .await?;
+                }
+                transaction.commit().await?;
+                return Ok(None);
+            }
+            if handler_started
+                && serde_json::from_value::<RetryPolicy>(candidate.retry_policy.clone())
+                    .map_err(|_| PersistenceError::CorruptState)?
+                    .handler_safety
+                    == agentrix_core::retry::HandlerRetrySafety::NonRepeatable
+                && !operation.as_ref().is_some_and(|(status, _)| {
+                    status == ExternalOperationStatus::ConfirmedNotApplied.as_str()
+                })
+            {
+                sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'LEASE_EXPIRED', retry_decision = 'BLOCKED_AMBIGUOUS', lease_lost_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = 'lease_expired' WHERE id = $1 AND status = 'RUNNING'")
+                    .bind(previous_attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"reason\":\"lease_expired\"}'::jsonb) ON CONFLICT (step_id) DO UPDATE SET status = 'UNKNOWN', last_attempt_id = EXCLUDED.last_attempt_id, result = NULL, evidence = workflow_external_operations.evidence || EXCLUDED.evidence, version = workflow_external_operations.version + 1, updated_at = clock_timestamp(), resolved_at = NULL")
+                    .bind(workflow_id)
+                    .bind(candidate.id)
+                    .bind(candidate.operation_key)
+                    .bind(previous_attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("UPDATE workflow_steps SET status = 'NEEDS_ATTENTION', error_code = 'external_outcome_unknown', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1")
+                    .bind(candidate.id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("UPDATE workflow_runs SET status = 'NEEDS_ATTENTION', error_code = 'external_outcome_unknown', version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+                    .bind(workflow_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_execution_event(&mut transaction, ExecutionEvent { run_id: workflow_id, step_id: Some(candidate.id), sequence, event_type: "step.outcome_ambiguous", previous_status: Some("RUNNING"), new_status: Some("NEEDS_ATTENTION"), metadata: json!({"attempt_id": previous_attempt_id, "reason": "lease_expired"}) }).await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_event(
+                    &mut transaction,
+                    workflow_id,
+                    None,
+                    sequence,
+                    "workflow.needs_attention",
+                    Some("RUNNING"),
+                    Some("NEEDS_ATTENTION"),
+                )
+                .await?;
+                transaction.commit().await?;
+                return Ok(None);
+            }
+            if handler_started
+                && matches!(
+                    serde_json::from_value::<RetryPolicy>(candidate.retry_policy.clone())
+                        .map_err(|_| PersistenceError::CorruptState)?
+                        .handler_safety,
+                    agentrix_core::retry::HandlerRetrySafety::Reconciliable
+                        | agentrix_core::retry::HandlerRetrySafety::ProviderIdempotent
+                )
+            {
+                sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"reason\":\"lease_expired_reconciliation_required\"}'::jsonb) ON CONFLICT (step_id) DO UPDATE SET status = 'UNKNOWN', last_attempt_id = EXCLUDED.last_attempt_id, result = NULL, evidence = workflow_external_operations.evidence || EXCLUDED.evidence, version = workflow_external_operations.version + 1, updated_at = clock_timestamp(), resolved_at = NULL")
+                    .bind(workflow_id)
+                    .bind(candidate.id)
+                    .bind(candidate.operation_key)
+                    .bind(previous_attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_execution_event(
+                    &mut transaction,
+                    ExecutionEvent {
+                        run_id: workflow_id,
+                        step_id: Some(candidate.id),
+                        sequence,
+                        event_type: "external_operation.reconciliation_required",
+                        previous_status: None,
+                        new_status: Some("UNKNOWN"),
+                        metadata: json!({"attempt_id": previous_attempt_id}),
+                    },
+                )
+                .await?;
+            }
             let abandoned = sqlx::query(
-                "UPDATE workflow_step_attempts SET status = 'ABANDONED', completed_at = clock_timestamp(), error_code = 'lease_expired' WHERE id = $1 AND status = 'RUNNING'",
+                "UPDATE workflow_step_attempts SET status = 'ABANDONED', outcome_category = CASE WHEN handler_started_at IS NULL THEN 'NOT_INVOKED' ELSE 'LEASE_EXPIRED' END, retry_decision = 'SCHEDULED', lease_lost_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = 'lease_expired' WHERE id = $1 AND status = 'RUNNING'",
             )
             .bind(previous_attempt_id)
             .execute(&mut *transaction)
@@ -440,7 +591,7 @@ impl WorkflowRepository {
                     event_type: "step.attempt_abandoned",
                     previous_status: Some("RUNNING"),
                     new_status: Some("RUNNING"),
-                    metadata: json!({"attempt_id": previous_attempt_id, "reason": "lease_expired"}),
+                    metadata: json!({"attempt_id": previous_attempt_id, "reason": "lease_expired", "handler_invocation_started": handler_started}),
                 },
             )
             .await?;
@@ -452,13 +603,100 @@ impl WorkflowRepository {
         .bind(candidate.id)
         .fetch_one(&mut *transaction)
         .await?;
+        let retry_policy: RetryPolicy = serde_json::from_value(candidate.retry_policy.clone())
+            .map_err(|_| PersistenceError::CorruptState)?;
+        if attempt_number > i64::from(retry_policy.max_attempts) {
+            let operation_status: Option<String> =
+                query_scalar("SELECT status FROM workflow_external_operations WHERE step_id = $1")
+                    .bind(candidate.id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            let prior_outcome: Option<String> =
+                if let Some(attempt_id) = candidate.current_attempt_id {
+                    query_scalar::<_, Option<String>>(
+                        "SELECT outcome_category FROM workflow_step_attempts WHERE id = $1",
+                    )
+                    .bind(attempt_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?
+                    .flatten()
+                } else {
+                    None
+                };
+            let unresolved_effect = retry_policy.handler_safety
+                != agentrix_core::retry::HandlerRetrySafety::Pure
+                && operation_status.as_deref()
+                    != Some(ExternalOperationStatus::ConfirmedNotApplied.as_str())
+                && prior_outcome.as_deref() != Some(AttemptOutcomeCategory::NotInvoked.as_str());
+            if unresolved_effect {
+                if let Some(previous_attempt_id) = candidate.current_attempt_id {
+                    sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'AMBIGUOUS', retry_decision = 'BLOCKED_AMBIGUOUS', lease_lost_at = COALESCE(lease_lost_at, clock_timestamp()), completed_at = COALESCE(completed_at, clock_timestamp()), error_code = 'lease_expired' WHERE id = $1")
+                        .bind(previous_attempt_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+                sqlx::query("UPDATE workflow_steps SET status = 'NEEDS_ATTENTION', error_code = 'external_outcome_unknown', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1")
+                    .bind(candidate.id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("UPDATE workflow_runs SET status = 'NEEDS_ATTENTION', error_code = 'external_outcome_unknown', version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+                    .bind(workflow_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_execution_event(&mut transaction, ExecutionEvent { run_id: workflow_id, step_id: Some(candidate.id), sequence, event_type: "step.retry_budget_exhausted_ambiguous", previous_status: Some("RUNNING"), new_status: Some("NEEDS_ATTENTION"), metadata: json!({"attempts": attempt_number - 1, "max_attempts": retry_policy.max_attempts}) }).await?;
+                let sequence = next_sequence(&mut transaction, workflow_id).await?;
+                insert_event(
+                    &mut transaction,
+                    workflow_id,
+                    None,
+                    sequence,
+                    "workflow.needs_attention",
+                    Some("RUNNING"),
+                    Some("NEEDS_ATTENTION"),
+                )
+                .await?;
+                transaction.commit().await?;
+                return Ok(None);
+            }
+            if let Some(previous_attempt_id) = candidate.current_attempt_id {
+                sqlx::query("UPDATE workflow_step_attempts SET retry_decision = 'EXHAUSTED' WHERE id = $1 AND outcome_category IN ('LEASE_EXPIRED', 'NOT_INVOKED')")
+                    .bind(previous_attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            sqlx::query("UPDATE workflow_steps SET status = 'FAILED', error_code = 'retry_exhausted', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1")
+                .bind(candidate.id)
+                .execute(&mut *transaction)
+                .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_execution_event(&mut transaction, ExecutionEvent { run_id: workflow_id, step_id: Some(candidate.id), sequence, event_type: "step.retry_exhausted", previous_status: Some("RUNNING"), new_status: Some("FAILED"), metadata: json!({"attempts": attempt_number - 1, "max_attempts": retry_policy.max_attempts, "reason": "lease_recovery_budget_exhausted"}) }).await?;
+            cancel_pending_steps(&mut transaction, workflow_id, "workflow_failed").await?;
+            sqlx::query("UPDATE workflow_runs SET status = 'FAILED', error_code = 'retry_exhausted', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+                .bind(workflow_id)
+                .execute(&mut *transaction)
+                .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_event(
+                &mut transaction,
+                workflow_id,
+                None,
+                sequence,
+                "workflow.failed",
+                Some("RUNNING"),
+                Some("FAILED"),
+            )
+            .await?;
+            transaction.commit().await?;
+            return Ok(None);
+        }
         let fencing_token = candidate
             .fencing_token
             .checked_add(1)
             .ok_or(PersistenceError::Database)?;
         let attempt_id = Uuid::new_v4();
         let attempt = query_as::<_, AttemptRow>(
-            "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'RUNNING', clock_timestamp(), clock_timestamp(), clock_timestamp() + ($7 * INTERVAL '1 millisecond')) RETURNING id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code",
+            "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'RUNNING', clock_timestamp(), clock_timestamp(), clock_timestamp() + ($7 * INTERVAL '1 millisecond')) RETURNING id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, next_eligible_at, lease_lost_at, handler_started_at",
         )
         .bind(attempt_id)
         .bind(workflow_id)
@@ -471,7 +709,7 @@ impl WorkflowRepository {
         .await?;
 
         sqlx::query(
-            "UPDATE workflow_steps SET status = 'RUNNING', lease_owner = $2, lease_expires_at = $3, fencing_token = $4, current_attempt_id = $5, heartbeat_at = $6, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1",
+            "UPDATE workflow_steps SET status = 'RUNNING', next_eligible_at = NULL, lease_owner = $2, lease_expires_at = $3, fencing_token = $4, current_attempt_id = $5, heartbeat_at = $6, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1",
         )
         .bind(candidate.id)
         .bind(worker_id.as_uuid())
@@ -519,6 +757,10 @@ impl WorkflowRepository {
             worker_id,
             fencing_token,
             lease_expires_at: attempt.lease_expires_at,
+            retry_policy,
+            operation_key: candidate.operation_key,
+            reclaimed: was_reclaimed,
+            reconciliation_required: was_reclaimed && prior_handler_started,
         }))
     }
 
@@ -556,6 +798,36 @@ impl WorkflowRepository {
         Ok(lease_expires_at)
     }
 
+    pub async fn mark_handler_invocation_started(
+        &self,
+        claim: &ClaimedStep,
+    ) -> Result<(), PersistenceError> {
+        let mut transaction = self.pool.begin().await?;
+        lock_valid_claim(&mut transaction, claim).await?;
+        let started = sqlx::query("UPDATE workflow_step_attempts SET handler_started_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING' AND handler_started_at IS NULL")
+            .bind(claim.attempt_id)
+            .execute(&mut *transaction)
+            .await?;
+        if started.rows_affected() > 0 {
+            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            insert_execution_event(
+                &mut transaction,
+                ExecutionEvent {
+                    run_id: claim.workflow_run_id.as_uuid(),
+                    step_id: Some(claim.step_id.as_uuid()),
+                    sequence,
+                    event_type: "step.handler_invocation_started",
+                    previous_status: Some("RUNNING"),
+                    new_status: Some("RUNNING"),
+                    metadata: claim_event_metadata(claim),
+                },
+            )
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     pub async fn complete_step(
         &self,
         claim: &ClaimedStep,
@@ -564,19 +836,31 @@ impl WorkflowRepository {
         validate_json_size(&output)?;
         let mut transaction = self.pool.begin().await?;
         lock_valid_claim(&mut transaction, claim).await?;
+        let operation = sqlx::query(
+            "SELECT status FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
+        )
+        .bind(claim.step_id.as_uuid())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if operation.as_ref().is_some_and(|row| {
+            row.get::<String, _>("status") != ExternalOperationStatus::ConfirmedApplied.as_str()
+        }) {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
         let completed_attempt = sqlx::query(
-            "UPDATE workflow_step_attempts SET status = 'SUCCEEDED', completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2 AND fencing_token = $3",
+            "UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = CASE WHEN EXISTS (SELECT 1 FROM workflow_external_operations WHERE step_id = $4 AND status = 'CONFIRMED_APPLIED') THEN 'CONFIRMED_APPLIED' ELSE outcome_category END, completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2 AND fencing_token = $3",
         )
         .bind(claim.attempt_id)
         .bind(claim.worker_id.as_uuid())
         .bind(claim.fencing_token)
+        .bind(claim.step_id.as_uuid())
         .execute(&mut *transaction)
         .await?;
         if completed_attempt.rows_affected() != 1 {
             return Err(PersistenceError::LeaseLost);
         }
         let updated = query_as::<_, StepRow>(
-            "UPDATE workflow_steps SET status = 'COMPLETED', output = $3, error_code = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version",
+            "UPDATE workflow_steps SET status = 'COMPLETED', output = $3, error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key",
         )
         .bind(claim.step_id.as_uuid())
         .bind(claim.workflow_run_id.as_uuid())
@@ -590,7 +874,11 @@ impl WorkflowRepository {
                 run_id: claim.workflow_run_id.as_uuid(),
                 step_id: Some(claim.step_id.as_uuid()),
                 sequence,
-                event_type: "step.completed",
+                event_type: if operation.is_some() {
+                    "step.completed_from_external_evidence"
+                } else {
+                    "step.completed"
+                },
                 previous_status: Some("RUNNING"),
                 new_status: Some("COMPLETED"),
                 metadata: claim_event_metadata(claim),
@@ -709,6 +997,544 @@ impl WorkflowRepository {
         Ok(())
     }
 
+    pub async fn fail_step_with_retry(
+        &self,
+        claim: &ClaimedStep,
+        attempt_status: AttemptStatus,
+        error_code: &str,
+        category: ExecutionErrorCategory,
+        mut outcome: AttemptOutcomeCategory,
+        mut retry_safe: bool,
+    ) -> Result<RetryDecision, PersistenceError> {
+        if !matches!(
+            attempt_status,
+            AttemptStatus::Failed | AttemptStatus::TimedOut
+        ) {
+            return Err(PersistenceError::InvalidTransition);
+        }
+        validate_error_code(Some(error_code))?;
+
+        let operation = query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE step_id = $1")
+            .bind(claim.step_id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?;
+        if let Some(operation) = operation {
+            match operation
+                .status
+                .parse::<ExternalOperationStatus>()
+                .map_err(|_| PersistenceError::CorruptState)?
+            {
+                ExternalOperationStatus::ConfirmedApplied => {
+                    let result = operation.result.ok_or(PersistenceError::CorruptState)?;
+                    self.complete_step(claim, result).await?;
+                    return Ok(RetryDecision::CompletedFromEvidence);
+                }
+                ExternalOperationStatus::ConfirmedNotApplied => {
+                    outcome = AttemptOutcomeCategory::ConfirmedNotApplied;
+                    retry_safe = true;
+                }
+                ExternalOperationStatus::Declared | ExternalOperationStatus::Unknown => {
+                    outcome = AttemptOutcomeCategory::Ambiguous;
+                }
+            }
+        }
+
+        if outcome == AttemptOutcomeCategory::Ambiguous {
+            if retry_safe
+                && claim.retry_policy.allows(category)
+                && claim.attempt_number < i64::from(claim.retry_policy.max_attempts)
+            {
+                let attempt_number = u16::try_from(claim.attempt_number)
+                    .map_err(|_| PersistenceError::CorruptState)?;
+                let delay_ms = claim
+                    .retry_policy
+                    .delay_after_attempt(attempt_number, claim.step_id)
+                    .ok_or(PersistenceError::InvalidRetryPolicy)?;
+                let mut transaction = self.pool.begin().await?;
+                lock_valid_claim(&mut transaction, claim).await?;
+                StepStatus::Running
+                    .transition_to(StepStatus::RetryWait)
+                    .map_err(|_| PersistenceError::InvalidTransition)?;
+                let due = sqlx::query("UPDATE workflow_steps SET status = 'RETRY_WAIT', error_code = $3, next_eligible_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 RETURNING next_eligible_at")
+                    .bind(claim.step_id.as_uuid())
+                    .bind(claim.workflow_run_id.as_uuid())
+                    .bind(error_code)
+                    .bind(i64::try_from(delay_ms).map_err(|_| PersistenceError::InvalidRetryPolicy)?)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                let due_at: DateTime<Utc> = due.try_get("next_eligible_at")?;
+                let changed = sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'AMBIGUOUS', retry_decision = 'SCHEDULED', next_eligible_at = $2, completed_at = clock_timestamp(), error_code = $3 WHERE id = $1 AND status = 'RUNNING'")
+                    .bind(claim.attempt_id)
+                    .bind(due_at)
+                    .bind(error_code)
+                    .execute(&mut *transaction)
+                    .await?;
+                if changed.rows_affected() != 1 {
+                    return Err(PersistenceError::LeaseLost);
+                }
+                sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"reason\":\"ambiguous_retry_scheduled\"}'::jsonb) ON CONFLICT (step_id) DO UPDATE SET status = 'UNKNOWN', last_attempt_id = EXCLUDED.last_attempt_id, result = NULL, evidence = workflow_external_operations.evidence || EXCLUDED.evidence, version = workflow_external_operations.version + 1, updated_at = clock_timestamp(), resolved_at = NULL")
+                    .bind(claim.workflow_run_id.as_uuid())
+                    .bind(claim.step_id.as_uuid())
+                    .bind(claim.operation_key)
+                    .bind(claim.attempt_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                let sequence =
+                    next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+                insert_execution_event(&mut transaction, ExecutionEvent { run_id: claim.workflow_run_id.as_uuid(), step_id: Some(claim.step_id.as_uuid()), sequence, event_type: "step.retry_scheduled", previous_status: Some("RUNNING"), new_status: Some("RETRY_WAIT"), metadata: json!({"attempt_id": claim.attempt_id, "attempt_number": claim.attempt_number, "error_category": category.as_str(), "outcome": "AMBIGUOUS", "next_eligible_at": due_at, "provider_idempotency_required": true}) }).await?;
+                transaction.commit().await?;
+                return Ok(RetryDecision::Scheduled);
+            }
+            let mut transaction = self.pool.begin().await?;
+            lock_valid_claim(&mut transaction, claim).await?;
+            StepStatus::Running
+                .transition_to(StepStatus::NeedsAttention)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
+            WorkflowStatus::Running
+                .transition_to(WorkflowStatus::NeedsAttention)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
+            let changed = sqlx::query("UPDATE workflow_step_attempts SET status = 'AMBIGUOUS', outcome_category = 'AMBIGUOUS', retry_decision = 'BLOCKED_AMBIGUOUS', completed_at = clock_timestamp(), error_code = $2 WHERE id = $1 AND status = 'RUNNING'")
+                .bind(claim.attempt_id)
+                .bind(error_code)
+                .execute(&mut *transaction)
+                .await?;
+            if changed.rows_affected() != 1 {
+                return Err(PersistenceError::LeaseLost);
+            }
+            sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"reason\":\"ambiguous_handler_outcome\"}'::jsonb) ON CONFLICT (step_id) DO UPDATE SET status = 'UNKNOWN', last_attempt_id = EXCLUDED.last_attempt_id, result = NULL, evidence = workflow_external_operations.evidence || EXCLUDED.evidence, version = workflow_external_operations.version + 1, updated_at = clock_timestamp(), resolved_at = NULL")
+                .bind(claim.workflow_run_id.as_uuid())
+                .bind(claim.step_id.as_uuid())
+                .bind(claim.operation_key)
+                .bind(claim.attempt_id)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("UPDATE workflow_steps SET status = 'NEEDS_ATTENTION', error_code = $3, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2")
+                .bind(claim.step_id.as_uuid())
+                .bind(claim.workflow_run_id.as_uuid())
+                .bind(error_code)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("UPDATE workflow_runs SET status = 'NEEDS_ATTENTION', error_code = 'external_outcome_unknown', version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+                .bind(claim.workflow_run_id.as_uuid())
+                .execute(&mut *transaction)
+                .await?;
+            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            insert_execution_event(
+                &mut transaction,
+                ExecutionEvent {
+                    run_id: claim.workflow_run_id.as_uuid(),
+                    step_id: Some(claim.step_id.as_uuid()),
+                    sequence,
+                    event_type: "step.outcome_ambiguous",
+                    previous_status: Some("RUNNING"),
+                    new_status: Some("NEEDS_ATTENTION"),
+                    metadata: json!({"error_code": error_code, "attempt_id": claim.attempt_id}),
+                },
+            )
+            .await?;
+            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            insert_event(
+                &mut transaction,
+                claim.workflow_run_id.as_uuid(),
+                None,
+                sequence,
+                "workflow.needs_attention",
+                Some("RUNNING"),
+                Some("NEEDS_ATTENTION"),
+            )
+            .await?;
+            transaction.commit().await?;
+            return Ok(RetryDecision::BlockedAmbiguous);
+        }
+
+        let can_schedule = retry_safe
+            && claim.retry_policy.allows(category)
+            && claim.attempt_number < i64::from(claim.retry_policy.max_attempts);
+        if can_schedule {
+            let attempt_number =
+                u16::try_from(claim.attempt_number).map_err(|_| PersistenceError::CorruptState)?;
+            let delay_ms = claim
+                .retry_policy
+                .delay_after_attempt(attempt_number, claim.step_id)
+                .ok_or(PersistenceError::InvalidRetryPolicy)?;
+            let mut transaction = self.pool.begin().await?;
+            lock_valid_claim(&mut transaction, claim).await?;
+            StepStatus::Running
+                .transition_to(StepStatus::RetryWait)
+                .map_err(|_| PersistenceError::InvalidTransition)?;
+            let row = sqlx::query("UPDATE workflow_steps SET status = 'RETRY_WAIT', error_code = $3, next_eligible_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1 AND workflow_run_id = $2 RETURNING next_eligible_at")
+                .bind(claim.step_id.as_uuid())
+                .bind(claim.workflow_run_id.as_uuid())
+                .bind(error_code)
+                .bind(i64::try_from(delay_ms).map_err(|_| PersistenceError::InvalidRetryPolicy)?)
+                .fetch_one(&mut *transaction)
+                .await?;
+            let next_eligible_at: DateTime<Utc> = row.try_get("next_eligible_at")?;
+            let changed = sqlx::query("UPDATE workflow_step_attempts SET status = $2, outcome_category = $3, retry_decision = 'SCHEDULED', next_eligible_at = $4, completed_at = clock_timestamp(), error_code = $5 WHERE id = $1 AND status = 'RUNNING'")
+                .bind(claim.attempt_id)
+                .bind(attempt_status.as_str())
+                .bind(outcome.as_str())
+                .bind(next_eligible_at)
+                .bind(error_code)
+                .execute(&mut *transaction)
+                .await?;
+            if changed.rows_affected() != 1 {
+                return Err(PersistenceError::LeaseLost);
+            }
+            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            insert_execution_event(&mut transaction, ExecutionEvent { run_id: claim.workflow_run_id.as_uuid(), step_id: Some(claim.step_id.as_uuid()), sequence, event_type: "step.retry_scheduled", previous_status: Some("RUNNING"), new_status: Some("RETRY_WAIT"), metadata: json!({"attempt_id": claim.attempt_id, "attempt_number": claim.attempt_number, "error_category": category.as_str(), "next_eligible_at": next_eligible_at}) }).await?;
+            transaction.commit().await?;
+            return Ok(RetryDecision::Scheduled);
+        }
+
+        let decision = if retry_safe
+            && claim.retry_policy.allows(category)
+            && claim.attempt_number >= i64::from(claim.retry_policy.max_attempts)
+        {
+            RetryDecision::Exhausted
+        } else {
+            RetryDecision::NotRetryable
+        };
+        let mut transaction = self.pool.begin().await?;
+        lock_valid_claim(&mut transaction, claim).await?;
+        StepStatus::Running
+            .transition_to(StepStatus::Failed)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        WorkflowStatus::Running
+            .transition_to(WorkflowStatus::Failed)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        let changed = sqlx::query("UPDATE workflow_step_attempts SET status = $2, outcome_category = $3, retry_decision = $4, completed_at = clock_timestamp(), error_code = $5 WHERE id = $1 AND status = 'RUNNING'")
+            .bind(claim.attempt_id)
+            .bind(attempt_status.as_str())
+            .bind(outcome.as_str())
+            .bind(decision.as_str())
+            .bind(error_code)
+            .execute(&mut *transaction)
+            .await?;
+        if changed.rows_affected() != 1 {
+            return Err(PersistenceError::LeaseLost);
+        }
+        sqlx::query("UPDATE workflow_steps SET status = 'FAILED', error_code = $3, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2")
+            .bind(claim.step_id.as_uuid())
+            .bind(claim.workflow_run_id.as_uuid())
+            .bind(if decision == RetryDecision::Exhausted { "retry_exhausted" } else { error_code })
+            .execute(&mut *transaction)
+            .await?;
+        let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+        insert_execution_event(&mut transaction, ExecutionEvent { run_id: claim.workflow_run_id.as_uuid(), step_id: Some(claim.step_id.as_uuid()), sequence, event_type: if decision == RetryDecision::Exhausted { "step.retry_exhausted" } else if attempt_status == AttemptStatus::TimedOut { "step.timed_out" } else { "step.failed" }, previous_status: Some("RUNNING"), new_status: Some("FAILED"), metadata: json!({"error_code": error_code, "attempt_id": claim.attempt_id, "retry_decision": decision.as_str()}) }).await?;
+        cancel_pending_steps(
+            &mut transaction,
+            claim.workflow_run_id.as_uuid(),
+            "workflow_failed",
+        )
+        .await?;
+        sqlx::query("UPDATE workflow_runs SET status = 'FAILED', error_code = 'step_failed', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+            .bind(claim.workflow_run_id.as_uuid())
+            .execute(&mut *transaction)
+            .await?;
+        let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+        insert_event(
+            &mut transaction,
+            claim.workflow_run_id.as_uuid(),
+            None,
+            sequence,
+            "workflow.failed",
+            Some("RUNNING"),
+            Some("FAILED"),
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(decision)
+    }
+
+    pub async fn declare_external_operation(
+        &self,
+        claim: &ClaimedStep,
+    ) -> Result<ExternalOperationRecord, PersistenceError> {
+        let mut transaction = self.pool.begin().await?;
+        lock_valid_claim(&mut transaction, claim).await?;
+        let existing = query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE")
+            .bind(claim.step_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let (row, previous_status, should_emit_event) = if let Some(row) = existing {
+            if row.operation_key != claim.operation_key
+                || row.status == ExternalOperationStatus::ConfirmedApplied.as_str()
+            {
+                return Err(PersistenceError::ExternalOperationConflict);
+            }
+            if row.last_attempt_id == claim.attempt_id {
+                (row, None, false)
+            } else {
+                let previous_status = row.status.clone();
+                let updated = query_as::<_, ExternalOperationRow>("UPDATE workflow_external_operations SET status = CASE WHEN status = 'CONFIRMED_NOT_APPLIED' THEN 'DECLARED' ELSE status END, last_attempt_id = $2, result = NULL, version = version + 1, updated_at = clock_timestamp(), resolved_at = CASE WHEN status = 'CONFIRMED_NOT_APPLIED' THEN NULL ELSE resolved_at END WHERE step_id = $1 RETURNING workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at")
+                    .bind(claim.step_id.as_uuid())
+                    .bind(claim.attempt_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                (updated, Some(previous_status), true)
+            }
+        } else {
+            (
+                query_as::<_, ExternalOperationRow>("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id) VALUES ($1, $2, $3, 'DECLARED', $4, $4) RETURNING workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at")
+                    .bind(claim.workflow_run_id.as_uuid())
+                    .bind(claim.step_id.as_uuid())
+                    .bind(claim.operation_key)
+                    .bind(claim.attempt_id)
+                    .fetch_one(&mut *transaction)
+                    .await?,
+                None,
+                true,
+            )
+        };
+        if should_emit_event {
+            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            insert_execution_event(
+                &mut transaction,
+                ExecutionEvent {
+                    run_id: claim.workflow_run_id.as_uuid(),
+                    step_id: Some(claim.step_id.as_uuid()),
+                    sequence,
+                    event_type: "external_operation.declared",
+                    previous_status: previous_status.as_deref(),
+                    new_status: Some(row.status.as_str()),
+                    metadata: json!({"attempt_id": claim.attempt_id}),
+                },
+            )
+            .await?;
+        }
+        transaction.commit().await?;
+        row.try_into()
+    }
+
+    pub async fn record_external_outcome(
+        &self,
+        claim: &ClaimedStep,
+        status: ExternalOperationStatus,
+        result: Option<Value>,
+        evidence: Value,
+    ) -> Result<ExternalOperationRecord, PersistenceError> {
+        if !matches!(
+            status,
+            ExternalOperationStatus::ConfirmedApplied
+                | ExternalOperationStatus::ConfirmedNotApplied
+                | ExternalOperationStatus::Unknown
+        ) || (status == ExternalOperationStatus::ConfirmedApplied) != result.is_some()
+            || !evidence.is_object()
+        {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        let result = result.map(redact_sensitive_json);
+        validate_optional_payload(result.as_ref())?;
+        let evidence = redact_sensitive_json(evidence);
+        validate_json_size(&evidence)?;
+        let mut transaction = self.pool.begin().await?;
+        lock_valid_claim(&mut transaction, claim).await?;
+        let prior = query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE")
+            .bind(claim.step_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(PersistenceError::ExternalOperationNotFound)?;
+        if prior.operation_key != claim.operation_key
+            || prior.status == ExternalOperationStatus::ConfirmedApplied.as_str()
+            || (status == ExternalOperationStatus::ConfirmedApplied && result.is_none())
+        {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        let row = query_as::<_, ExternalOperationRow>("UPDATE workflow_external_operations SET status = $2, last_attempt_id = $3, result = $4, evidence = $5, version = version + 1, updated_at = clock_timestamp(), resolved_at = CASE WHEN $2 IN ('CONFIRMED_APPLIED', 'CONFIRMED_NOT_APPLIED') THEN clock_timestamp() ELSE NULL END WHERE step_id = $1 RETURNING workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at")
+            .bind(claim.step_id.as_uuid())
+            .bind(status.as_str())
+            .bind(claim.attempt_id)
+            .bind(result.clone())
+            .bind(&evidence)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+        insert_execution_event(
+            &mut transaction,
+            ExecutionEvent {
+                run_id: claim.workflow_run_id.as_uuid(),
+                step_id: Some(claim.step_id.as_uuid()),
+                sequence,
+                event_type: "external_operation.outcome_observed",
+                previous_status: Some(&prior.status),
+                new_status: Some(status.as_str()),
+                metadata: json!({"attempt_id": claim.attempt_id, "evidence": evidence}),
+            },
+        )
+        .await?;
+        transaction.commit().await?;
+        row.try_into()
+    }
+
+    pub async fn get_external_operation(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+    ) -> Result<ExternalOperationRecord, PersistenceError> {
+        query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE workflow_run_id = $1 AND step_id = $2")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(PersistenceError::ExternalOperationNotFound)?
+            .try_into()
+    }
+
+    pub async fn resolve_external_operation(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        expected_operation_version: i64,
+        status: ExternalOperationStatus,
+        result: Option<Value>,
+        evidence: Value,
+    ) -> Result<StepRecord, PersistenceError> {
+        validate_version(expected_operation_version)?;
+        if !matches!(
+            status,
+            ExternalOperationStatus::ConfirmedApplied
+                | ExternalOperationStatus::ConfirmedNotApplied
+        ) || (status == ExternalOperationStatus::ConfirmedApplied) != result.is_some()
+            || !evidence.is_object()
+        {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        let result = result.map(redact_sensitive_json);
+        validate_optional_payload(result.as_ref())?;
+        let evidence = redact_sensitive_json(evidence);
+        validate_json_size(&evidence)?;
+        let mut transaction = self.pool.begin().await?;
+        let workflow: WorkflowRow = query_as("SELECT id, name, status, input, output, error_code, created_at, updated_at, completed_at, version FROM workflow_runs WHERE id = $1 FOR UPDATE")
+            .bind(run_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(PersistenceError::NotFound)?;
+        let workflow_status: WorkflowStatus = workflow
+            .status
+            .parse()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        if workflow_status != WorkflowStatus::NeedsAttention {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        let operation = query_as::<_, ExternalOperationRow>("SELECT workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, result, evidence, version, created_at, updated_at, resolved_at FROM workflow_external_operations WHERE workflow_run_id = $1 AND step_id = $2 FOR UPDATE")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(PersistenceError::ExternalOperationNotFound)?;
+        if operation.version != expected_operation_version
+            || operation.status != ExternalOperationStatus::Unknown.as_str()
+        {
+            return Err(PersistenceError::VersionConflict);
+        }
+        let step = query_as::<_, StepRow>("SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND id = $2 FOR UPDATE")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(PersistenceError::NotFound)?;
+        if step.status != StepStatus::NeedsAttention.as_str() {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        let retry_policy: RetryPolicy = serde_json::from_value(step.retry_policy.clone())
+            .map_err(|_| PersistenceError::CorruptState)?;
+        let target_step_status = if status == ExternalOperationStatus::ConfirmedApplied {
+            StepStatus::Completed
+        } else {
+            let attempts: i64 =
+                query_scalar("SELECT count(*) FROM workflow_step_attempts WHERE step_id = $1")
+                    .bind(step_id.as_uuid())
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            if attempts >= i64::from(retry_policy.max_attempts) {
+                return Err(PersistenceError::ExternalOperationConflict);
+            }
+            StepStatus::RetryWait
+        };
+        StepStatus::NeedsAttention
+            .transition_to(target_step_status)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        let operation_update = sqlx::query("UPDATE workflow_external_operations SET status = $3, result = $4, evidence = $5, version = version + 1, updated_at = clock_timestamp(), resolved_at = clock_timestamp() WHERE workflow_run_id = $1 AND step_id = $2 AND version = $6")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .bind(status.as_str())
+            .bind(result.clone())
+            .bind(&evidence)
+            .bind(expected_operation_version)
+            .execute(&mut *transaction)
+            .await?;
+        if operation_update.rows_affected() != 1 {
+            return Err(PersistenceError::VersionConflict);
+        }
+        let updated_step = query_as::<_, StepRow>("UPDATE workflow_steps SET status = $3, output = CASE WHEN $3 = 'COMPLETED' THEN $4 ELSE output END, error_code = NULL, next_eligible_at = CASE WHEN $3 = 'RETRY_WAIT' THEN clock_timestamp() ELSE NULL END, version = version + 1, updated_at = clock_timestamp(), completed_at = CASE WHEN $3 = 'COMPLETED' THEN clock_timestamp() ELSE NULL END WHERE workflow_run_id = $1 AND id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .bind(target_step_status.as_str())
+            .bind(result)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let sequence = next_sequence(&mut transaction, run_id.as_uuid()).await?;
+        insert_execution_event(
+            &mut transaction,
+            ExecutionEvent {
+                run_id: run_id.as_uuid(),
+                step_id: Some(step_id.as_uuid()),
+                sequence,
+                event_type: "external_operation.manually_resolved",
+                previous_status: Some(ExternalOperationStatus::Unknown.as_str()),
+                new_status: Some(status.as_str()),
+                metadata: json!({"evidence": evidence}),
+            },
+        )
+        .await?;
+        let sequence = next_sequence(&mut transaction, run_id.as_uuid()).await?;
+        insert_execution_event(
+            &mut transaction,
+            ExecutionEvent {
+                run_id: run_id.as_uuid(),
+                step_id: Some(step_id.as_uuid()),
+                sequence,
+                event_type: "step.resolved_from_external_evidence",
+                previous_status: Some(StepStatus::NeedsAttention.as_str()),
+                new_status: Some(target_step_status.as_str()),
+                metadata: json!({"step_id": step_id}),
+            },
+        )
+        .await?;
+        let unfinished: i64 = query_scalar("SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status <> 'COMPLETED'")
+            .bind(run_id.as_uuid())
+            .fetch_one(&mut *transaction)
+            .await?;
+        let target_workflow_status = if unfinished == 0 {
+            WorkflowStatus::Completed
+        } else {
+            WorkflowStatus::Running
+        };
+        workflow_status
+            .transition_to(target_workflow_status)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        let updated_workflow = query_as::<_, WorkflowRow>("UPDATE workflow_runs SET status = $2, error_code = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = CASE WHEN $2 = 'COMPLETED' THEN clock_timestamp() ELSE NULL END WHERE id = $1 AND status = 'NEEDS_ATTENTION' RETURNING id, name, status, input, output, error_code, created_at, updated_at, completed_at, version")
+            .bind(run_id.as_uuid())
+            .bind(target_workflow_status.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+        let sequence = next_sequence(&mut transaction, run_id.as_uuid()).await?;
+        insert_event(
+            &mut transaction,
+            run_id.as_uuid(),
+            None,
+            sequence,
+            "workflow.resolved",
+            Some(WorkflowStatus::NeedsAttention.as_str()),
+            Some(target_workflow_status.as_str()),
+        )
+        .await?;
+        transaction.commit().await?;
+        let _ = updated_workflow;
+        updated_step.try_into()
+    }
+
     pub async fn cancel_workflow(&self, run_id: RunId) -> Result<WorkflowRecord, PersistenceError> {
         let mut transaction = self.pool.begin().await?;
         let row = query_as::<_, WorkflowRow>(
@@ -731,7 +1557,7 @@ impl WorkflowRepository {
             .map_err(|_| PersistenceError::InvalidTransition)?;
 
         let running_steps = query_as::<_, ClaimCandidateRow>(
-            "SELECT id, ordinal, name, handler_id, status, input, fencing_token, current_attempt_id FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RUNNING') ORDER BY ordinal FOR UPDATE",
+            "SELECT id, ordinal, name, handler_id, status, input, fencing_token, current_attempt_id, retry_policy, operation_key, next_eligible_at FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'NEEDS_ATTENTION') ORDER BY ordinal FOR UPDATE",
         )
         .bind(run_id.as_uuid())
         .fetch_all(&mut *transaction)
@@ -745,15 +1571,60 @@ impl WorkflowRepository {
                 .transition_to(StepStatus::Cancelled)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
             if let Some(attempt_id) = step.current_attempt_id {
-                let _ = sqlx::query(
-                    "UPDATE workflow_step_attempts SET status = 'CANCELLED', completed_at = clock_timestamp(), error_code = 'workflow_cancelled' WHERE id = $1 AND status = 'RUNNING'",
+                let handler_started: bool = query_scalar(
+                    "SELECT handler_started_at IS NOT NULL FROM workflow_step_attempts WHERE id = $1 FOR UPDATE",
                 )
                 .bind(attempt_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+                let _ = sqlx::query(
+                    "UPDATE workflow_step_attempts SET status = 'CANCELLED', outcome_category = $2, retry_decision = 'NOT_RETRYABLE', completed_at = clock_timestamp(), error_code = 'workflow_cancelled' WHERE id = $1 AND status = 'RUNNING'",
+                )
+                .bind(attempt_id)
+                .bind(if handler_started { "CANCELLED" } else { "NOT_INVOKED" })
                 .execute(&mut *transaction)
                 .await?;
+                let policy: RetryPolicy = serde_json::from_value(step.retry_policy.clone())
+                    .map_err(|_| PersistenceError::CorruptState)?;
+                if handler_started
+                    && policy.handler_safety != agentrix_core::retry::HandlerRetrySafety::Pure
+                {
+                    let previous_operation_status = query_scalar::<_, String>(
+                        "SELECT status FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
+                    )
+                    .bind(step.id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                    if !matches!(
+                        previous_operation_status.as_deref(),
+                        Some("CONFIRMED_APPLIED" | "CONFIRMED_NOT_APPLIED")
+                    ) {
+                        sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"reason\":\"workflow_cancelled_after_handler_invocation\"}'::jsonb) ON CONFLICT (step_id) DO UPDATE SET status = 'UNKNOWN', last_attempt_id = EXCLUDED.last_attempt_id, result = NULL, evidence = workflow_external_operations.evidence || EXCLUDED.evidence, version = workflow_external_operations.version + 1, updated_at = clock_timestamp(), resolved_at = NULL")
+                            .bind(run_id.as_uuid())
+                            .bind(step.id)
+                            .bind(step.operation_key)
+                            .bind(attempt_id)
+                            .execute(&mut *transaction)
+                            .await?;
+                        let sequence = next_sequence(&mut transaction, run_id.as_uuid()).await?;
+                        insert_execution_event(
+                            &mut transaction,
+                            ExecutionEvent {
+                                run_id: run_id.as_uuid(),
+                                step_id: Some(step.id),
+                                sequence,
+                                event_type: "external_operation.cancellation_ambiguous",
+                                previous_status: previous_operation_status.as_deref(),
+                                new_status: Some("UNKNOWN"),
+                                metadata: json!({"attempt_id": attempt_id}),
+                            },
+                        )
+                        .await?;
+                    }
+                }
             }
             sqlx::query(
-                "UPDATE workflow_steps SET status = 'CANCELLED', error_code = 'workflow_cancelled', lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = CASE WHEN status = 'RUNNING' THEN fencing_token + 1 ELSE fencing_token END, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
+                "UPDATE workflow_steps SET status = 'CANCELLED', error_code = 'workflow_cancelled', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = CASE WHEN status = 'RUNNING' THEN fencing_token + 1 ELSE fencing_token END, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
             )
             .bind(step.id)
             .execute(&mut *transaction)
@@ -814,7 +1685,7 @@ impl WorkflowRepository {
             return Err(PersistenceError::NotFound);
         }
         let rows = query_as::<_, AttemptRow>(
-            "SELECT id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code FROM workflow_step_attempts WHERE workflow_run_id = $1 AND step_id = $2 ORDER BY attempt_number LIMIT $3",
+            "SELECT id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, next_eligible_at, lease_lost_at, handler_started_at FROM workflow_step_attempts WHERE workflow_run_id = $1 AND step_id = $2 ORDER BY attempt_number LIMIT $3",
         )
         .bind(run_id.as_uuid())
         .bind(step_id.as_uuid())
@@ -862,7 +1733,7 @@ async fn cancel_pending_steps(
     reason: &str,
 ) -> Result<(), PersistenceError> {
     let pending_steps = query_as::<_, StepRow>(
-        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version FROM workflow_steps WHERE workflow_run_id = $1 AND status = 'PENDING' ORDER BY ordinal FOR UPDATE",
+        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND status = 'PENDING' ORDER BY ordinal FOR UPDATE",
     )
     .bind(run_id)
     .fetch_all(&mut **transaction)
@@ -940,6 +1811,44 @@ fn validate_json_size(value: &Value) -> Result<usize, PersistenceError> {
         return Err(PersistenceError::PayloadTooLarge);
     }
     Ok(size)
+}
+
+fn redact_sensitive_json(value: Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| {
+                    let normalized = key.to_ascii_lowercase().replace('-', "_");
+                    let sensitive = [
+                        "password",
+                        "secret",
+                        "credential",
+                        "authorization",
+                        "cookie",
+                        "api_key",
+                        "access_token",
+                        "refresh_token",
+                        "idempotency_key",
+                    ]
+                    .iter()
+                    .any(|part| normalized.contains(part));
+                    (
+                        key,
+                        if sensitive {
+                            Value::String("[REDACTED]".to_owned())
+                        } else {
+                            redact_sensitive_json(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(values) => {
+            Value::Array(values.into_iter().map(redact_sensitive_json).collect())
+        }
+        other => other,
+    }
 }
 
 fn validate_optional_payload(value: Option<&Value>) -> Result<(), PersistenceError> {

@@ -35,12 +35,13 @@
 
 **Deferred M2 follow-up:** Multi-run baseline management and broader prompt/model/scenario provenance comparison are not implemented by M2.6 and remain future work; this hardening milestone does not imply those capabilities exist.
 
-## M3 — Durable workflow execution [IN PROGRESS; M3.1–M3.3 COMPLETE LOCALLY; HOSTED CI PENDING]
+## M3 — Durable workflow execution [IN PROGRESS; M3.1–M3.4 COMPLETE LOCALLY; HOSTED CI PENDING]
 **Tasks:**
 - [x] M3.1 Rust workspace, typed core identifiers, coordinator configuration, health/version endpoints, tracing, bounded graceful shutdown, and independent Rust CI. Local Rust/Python checks pass; hosted CI is pending and `uv sync` was unavailable in the local shell.
 - [x] M3.2 PostgreSQL schema and embedded migrations; transactional workflow/step state transitions and append-only event history; bounded create/read API; persistent readiness and restart verification. Local Rust checks and 14 PostgreSQL integration tests pass against a disposable PostgreSQL 18 cluster; hosted CI is pending.
 - [x] M3.3 Sequential in-process Rust step execution, PostgreSQL-backed worker leases/heartbeats/fencing, cancellation, and expired-lease recovery. Local Rust checks pass with a disposable PostgreSQL 18.6 cluster; hosted CI remains pending.
-- [ ] M3.4–M3.6 Python worker protocol, advanced retries/checkpoints, external-effect reconciliation, and distributed coordination. Not started.
+- [x] M3.4 Bounded durable retry policies, attempt history, stable step-operation identities, external-effect reconciliation, and versioned manual resolution. Local PostgreSQL recovery/reconciliation tests pass; hosted CI remains pending.
+- [ ] M3.5–M3.6. Not started.
 **Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency.
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 

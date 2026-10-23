@@ -4,7 +4,7 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and eventually durably executing AI agents**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; a Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; later milestones add permissioned tools and approvals, a local observability UI, and distributed workers.
 
-> **Status: M1–M2 and M3.1–M3.3 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential workflow execution and lease recovery. M3.4–M3.6 remain not started. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md).
+> **Status: M1–M2 and M3.1–M3.4 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, and explicit external-effect reconciliation. M3.5–M3.6 remain not started. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -34,7 +34,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 |---|---|---|
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
-| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.3 complete locally; M3.4–M3.6 not started |
+| M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.4 complete locally; M3.5–M3.6 not started |
 | M4 | Tool permissions, approvals, audit and isolation | Not started |
 | M5 | OpenTelemetry and React dashboard | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
@@ -345,7 +345,7 @@ In metadata-only mode, M3.2 transitions remain repository-level operations:
 PENDING → RUNNING/CANCELLED and RUNNING → COMPLETED/FAILED/CANCELLED.
 PostgreSQL is authoritative; restart preserves queryable metadata and events.
 
-### Sequential execution (M3.3)
+### Sequential execution and retry safety (M3.3–M3.4)
 
 Execution is deliberately opt-in and requires PostgreSQL:
 
@@ -387,16 +387,30 @@ GET routes, then inspect attempts with
 `GET /v1/workflows/{run-id}/steps/{step-id}/attempts`. Cancel a nonterminal run
 with `POST /v1/workflows/{run-id}/cancel`.
 
-Workers claim with PostgreSQL leases and fencing tokens. Expired claims may be
-executed again after restart, while already completed steps remain complete.
-This is at-least-once handler execution: external effects may repeat after a
-crash before result commit. Fencing protects persisted Agentrix state, not
-external services. Handler errors/panics/timeouts fail the workflow and cancel
-unstarted steps. Workflow cancellation invalidates active claims but cannot undo
-side effects. No DAG scheduling, advanced retry policy, Python handler protocol,
-or distributed worker queue is implemented. The local HTTP API remains
-unauthenticated and loopback-only; custom Rust handlers are trusted code, not a
-sandbox.
+Workers claim with PostgreSQL leases and fencing tokens. Retry policies are
+stored with each step, and attempt limits count all claims, including lease
+recovery. Defaults allow no handler-error retries and conservatively treat
+handlers as non-repeatable. To opt into retries, configure retryable error
+categories and register a handler with matching `PURE`, `PROVIDER_IDEMPOTENT`,
+or `RECONCILIABLE` safety. `register()` defaults to `NON_REPEATABLE`.
+
+Every step receives a persisted operation UUID that remains stable across
+attempts; attempt IDs and fencing generations change on every claim. Effectful
+handlers should declare the operation before calling a provider and record
+`CONFIRMED_APPLIED`, `CONFIRMED_NOT_APPLIED`, or `UNKNOWN` evidence. A
+reconciliable handler queries provider state; reconciliation never repeats the
+action. Unknown outcomes pause the workflow for attention unless the handler's
+declared idempotency contract permits a retry. Provider idempotency is only as
+strong as the provider's behavior. This is bounded at-least-once execution, not
+exactly-once external effects.
+
+Read retry schedules and attempts through the existing workflow APIs. Unknown
+external operations can be resolved with an expected operation version and
+structured evidence using `POST /v1/workflows/{id}/steps/{step_id}/resolve`.
+That unauthenticated administrative route is available only on the loopback
+local-development API. No DAG scheduling, Python worker protocol, Redis queue,
+or distributed worker execution is implemented. Custom Rust handlers are
+trusted code, not a sandbox.
 
 In persistent mode /health/live remains independent of PostgreSQL, while
 /health/ready returns 503 when the database cannot be reached. Execution mode

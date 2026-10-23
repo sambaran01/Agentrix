@@ -16,7 +16,10 @@ use serde_json::Value;
 use tower_http::trace::TraceLayer;
 use tracing::{Level, Span, field};
 
-use agentrix_core::{RunId, StepId};
+use agentrix_core::{
+    RunId, StepId,
+    retry::{ExternalOperationStatus, RetryPolicy},
+};
 
 use crate::{
     config::{AppConfig, PersistenceMode, WorkflowExecutionMode},
@@ -24,8 +27,8 @@ use crate::{
     execution::{StepHandlerRegistry, WorkerReadiness},
     health,
     persistence::{
-        PersistenceError, StepCreate, StepRecord, WorkflowCreate, WorkflowEvent, WorkflowRecord,
-        WorkflowRepository,
+        ExternalOperationRecord, PersistenceError, StepCreate, StepRecord, WorkflowCreate,
+        WorkflowEvent, WorkflowRecord, WorkflowRepository,
     },
 };
 
@@ -88,6 +91,14 @@ fn build_router_internal(
             "/v1/workflows/{id}/steps/{step_id}/attempts",
             get(list_attempts),
         )
+        .route(
+            "/v1/workflows/{id}/steps/{step_id}/external-operation",
+            get(get_external_operation),
+        )
+        .route(
+            "/v1/workflows/{id}/steps/{step_id}/resolve",
+            post(resolve_external_operation),
+        )
         .route("/v1/workflows/{id}/events", get(list_events))
         .fallback(errors::not_found)
         .method_not_allowed_fallback(errors::method_not_allowed)
@@ -140,6 +151,8 @@ struct CreateStepRequest {
     handler_id: Option<String>,
     #[serde(default)]
     input: Option<Value>,
+    #[serde(default)]
+    retry_policy: RetryPolicy,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +161,16 @@ struct PageQuery {
     limit: Option<i64>,
     offset: Option<i64>,
     after_sequence: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveExternalOperationRequest {
+    expected_version: i64,
+    status: ExternalOperationStatus,
+    #[serde(default)]
+    result: Option<Value>,
+    evidence: Value,
 }
 
 #[derive(Serialize)]
@@ -169,6 +192,8 @@ struct StepSummary {
     name: String,
     handler_id: Option<String>,
     status: agentrix_core::workflow::StepStatus,
+    retry_policy: RetryPolicy,
+    next_eligible_at: Option<chrono::DateTime<chrono::Utc>>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
     completed_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -212,6 +237,7 @@ async fn create_workflow(
             name: step.name,
             handler_id: step.handler_id,
             input: step.input,
+            retry_policy: step.retry_policy,
         })
         .collect();
     let record = repository
@@ -317,6 +343,49 @@ async fn list_attempts(
     Ok(Json(attempts))
 }
 
+async fn get_external_operation(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<ExternalOperationRecord>, ApiError> {
+    let Path((raw_run_id, raw_step_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let run_id = parse_run_id(&raw_run_id)?;
+    let step_id = raw_step_id.parse().map_err(|_| ApiError::BadRequest)?;
+    let operation = required_repository(&state)?
+        .get_external_operation(run_id, step_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(operation))
+}
+
+async fn resolve_external_operation(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    payload: Result<Json<ResolveExternalOperationRequest>, JsonRejection>,
+) -> Result<Json<StepSummary>, ApiError> {
+    let Path((raw_run_id, raw_step_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::Persistence(PersistenceError::PayloadTooLarge)
+        } else {
+            ApiError::BadRequest
+        }
+    })?;
+    let run_id = parse_run_id(&raw_run_id)?;
+    let step_id = raw_step_id.parse().map_err(|_| ApiError::BadRequest)?;
+    let record = required_repository(&state)?
+        .resolve_external_operation(
+            run_id,
+            step_id,
+            request.expected_version,
+            request.status,
+            request.result,
+            request.evidence,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(record.into()))
+}
+
 fn parse_run_id(raw_id: &str) -> Result<RunId, ApiError> {
     raw_id.parse().map_err(|_| ApiError::BadRequest)
 }
@@ -351,6 +420,8 @@ impl From<StepRecord> for StepSummary {
             name: record.name,
             handler_id: record.handler_id,
             status: record.status,
+            retry_policy: record.retry_policy,
+            next_eligible_at: record.next_eligible_at,
             created_at: record.created_at,
             updated_at: record.updated_at,
             completed_at: record.completed_at,
@@ -388,6 +459,18 @@ fn route_label(path: &str) -> &'static str {
             .is_some_and(|tail| tail.ends_with("/attempts") && tail.matches('/').count() == 3) =>
         {
             "/v1/workflows/:id/steps/:step_id/attempts"
+        }
+        _ if path.strip_prefix("/v1/workflows/").is_some_and(|tail| {
+            tail.ends_with("/external-operation") && tail.matches('/').count() == 3
+        }) =>
+        {
+            "/v1/workflows/:id/steps/:step_id/external-operation"
+        }
+        _ if path
+            .strip_prefix("/v1/workflows/")
+            .is_some_and(|tail| tail.ends_with("/resolve") && tail.matches('/').count() == 3) =>
+        {
+            "/v1/workflows/:id/steps/:step_id/resolve"
         }
         _ if path
             .strip_prefix("/v1/workflows/")

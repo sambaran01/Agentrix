@@ -132,7 +132,7 @@ run `pip check`, inspect entry points, and exercise the installed console script
 Audit locked dependencies. Use exact repo configuration. No claims of green
 checks before running; hosted workflow completion is a separate result.
 
-## M3.1–M3.3 Rust gates
+## M3.1–M3.4 Rust gates
 The independent Rust CI job uses stable Rust and runs:
 
 - `cargo fmt --all -- --check`
@@ -158,9 +158,16 @@ coordinator process resuming expired work without rerunning a completed step.
 Run that dedicated suite with
 `cargo test --locked -p agentrix-coordinator --test execution_integration -- --test-threads=1`.
 It uses the same isolated `agentrix_test` database and never silently skips.
-M3.4+ tests will cover Python worker protocol compatibility and additional
-failure/reconciliation policies. M6 tests additionally cover duplicate Redis
-Streams delivery against PostgreSQL truth.
+M3.4 retry tests run against real PostgreSQL in
+`cargo test --locked -p agentrix-coordinator --test retry_integration -- --test-threads=1`.
+They verify transient retries and backoff, exhaustion without an extra claim,
+retry eligibility and concurrent claims, cancellation during retry wait, stable
+operation keys, non-repeatable ambiguous outcomes, versioned manual resolution,
+confirmed-applied recovery, query-only reconciliation, timeout-after-commit,
+pre-invocation lease expiry, event evidence, and sanitized evidence. All tests
+use disposable `agentrix_test[_suffix]` schemas. M3.5+ will cover Python worker
+protocol compatibility; M6 tests additionally cover duplicate Redis Streams
+delivery against PostgreSQL truth.
 
 ## Test design rules
 Use deterministic reference agents and simulators, fixed seeds, bounded waits, and isolated temporary directories. Do not require paid LLM APIs or network for core CI. Separate measured benchmarks from synthetic expected outputs.

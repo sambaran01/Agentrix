@@ -53,6 +53,48 @@ fn attempt_statuses_allow_only_terminal_completion_from_running() {
 }
 
 #[test]
+fn retry_and_attention_states_have_explicit_nonterminal_transitions() {
+    assert!(
+        StepStatus::Running
+            .transition_to(StepStatus::RetryWait)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::RetryWait
+            .transition_to(StepStatus::Running)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::Running
+            .transition_to(StepStatus::NeedsAttention)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::NeedsAttention
+            .transition_to(StepStatus::RetryWait)
+            .is_ok()
+    );
+    assert!(
+        WorkflowStatus::Running
+            .transition_to(WorkflowStatus::NeedsAttention)
+            .is_ok()
+    );
+    assert!(
+        WorkflowStatus::NeedsAttention
+            .transition_to(WorkflowStatus::Running)
+            .is_ok()
+    );
+    assert!(
+        WorkflowStatus::NeedsAttention
+            .transition_to(WorkflowStatus::Completed)
+            .is_ok()
+    );
+    assert!(!WorkflowStatus::NeedsAttention.is_terminal());
+    assert!(!StepStatus::RetryWait.is_terminal());
+    assert!(!StepStatus::NeedsAttention.is_terminal());
+}
+
+#[test]
 fn workflow_lifecycle_accepts_only_documented_transitions() {
     let transitions = [
         (WorkflowStatus::Pending, WorkflowStatus::Running),

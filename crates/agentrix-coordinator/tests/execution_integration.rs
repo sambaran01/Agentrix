@@ -17,6 +17,7 @@ use agentrix_coordinator::persistence::{
 use agentrix_coordinator::{app::build_router_with_execution, config::AppConfig};
 use agentrix_core::{
     RunId, StepId, WorkerId,
+    retry::{AttemptOutcomeCategory, HandlerRetrySafety},
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 use axum::{
@@ -41,6 +42,7 @@ async fn create_workflow(repository: &WorkflowRepository, count: usize) -> (RunI
             name: format!("step-{ordinal}"),
             handler_id: Some("json.identity".to_owned()),
             input: Some(json!({"ordinal": ordinal})),
+            retry_policy: Default::default(),
         })
         .collect();
     let step_ids = steps.iter().map(|step| step.id).collect();
@@ -429,6 +431,15 @@ async fn heartbeat_is_fenced_and_cancellation_invalidates_active_claim() {
         .await
         .unwrap();
     database.repository.cancel_workflow(run_id).await.unwrap();
+    let attempts = database
+        .repository
+        .list_attempts(run_id, step_ids[0], 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts[0].outcome_category,
+        Some(AttemptOutcomeCategory::NotInvoked)
+    );
     assert!(matches!(
         database
             .repository
@@ -709,12 +720,12 @@ async fn worker_pool_persists_handler_panics_and_enforces_handler_deadlines() {
         .await
         .unwrap()[0]
         .id;
-    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.panic' WHERE id = $1")
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.panic', retry_policy = jsonb_set(retry_policy, '{handler_safety}', '\"PURE\"'::jsonb) WHERE id = $1")
         .bind(panic_step.as_uuid())
         .execute(database.repository.pool())
         .await
         .unwrap();
-    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.wait' WHERE id = $1")
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.wait', retry_policy = jsonb_set(retry_policy, '{handler_safety}', '\"PURE\"'::jsonb) WHERE id = $1")
         .bind(timeout_step.as_uuid())
         .execute(database.repository.pool())
         .await
@@ -731,8 +742,12 @@ async fn worker_pool_persists_handler_panics_and_enforces_handler_deadlines() {
         .unwrap();
 
     let mut handlers = reference_handlers().unwrap();
-    handlers.register("test.panic", panic_handler).unwrap();
-    handlers.register("test.wait", wait_forever).unwrap();
+    handlers
+        .register_with_safety("test.panic", HandlerRetrySafety::Pure, panic_handler)
+        .unwrap();
+    handlers
+        .register_with_safety("test.wait", HandlerRetrySafety::Pure, wait_forever)
+        .unwrap();
     handlers
         .register("test.typed", typed_string_handler)
         .unwrap();
@@ -982,7 +997,7 @@ async fn shutdown_deadline_aborts_active_handler_and_leaves_step_reclaimable() {
     let database = support::TestDatabase::migrated().await;
     let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
     let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
-    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.blocked' WHERE id = $1")
+    sqlx::query("UPDATE workflow_steps SET handler_id = 'test.blocked', retry_policy = jsonb_set(retry_policy, '{handler_safety}', '\"PURE\"'::jsonb) WHERE id = $1")
         .bind(steps[0].id.as_uuid())
         .execute(database.repository.pool())
         .await
@@ -994,15 +1009,19 @@ async fn shutdown_deadline_aborts_active_handler_and_leaves_step_reclaimable() {
     let handler_started = Arc::clone(&started);
     let handler_dropped_signal = Arc::clone(&handler_dropped);
     handlers
-        .register("test.blocked", move |_input: Value| {
-            let handler_started = Arc::clone(&handler_started);
-            let handler_dropped_signal = Arc::clone(&handler_dropped_signal);
-            async move {
-                let _drop_signal = NotifyOnDrop(handler_dropped_signal);
-                handler_started.notify_one();
-                std::future::pending::<Result<Value, HandlerError>>().await
-            }
-        })
+        .register_with_safety(
+            "test.blocked",
+            HandlerRetrySafety::Pure,
+            move |_input: Value| {
+                let handler_started = Arc::clone(&handler_started);
+                let handler_dropped_signal = Arc::clone(&handler_dropped_signal);
+                async move {
+                    let _drop_signal = NotifyOnDrop(handler_dropped_signal);
+                    handler_started.notify_one();
+                    std::future::pending::<Result<Value, HandlerError>>().await
+                }
+            },
+        )
         .unwrap();
     let config = ExecutionConfig {
         concurrency: 1,

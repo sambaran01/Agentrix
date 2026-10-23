@@ -8,8 +8,9 @@ use agentrix_coordinator::{
     config::{AppConfig, PersistenceMode},
 };
 use agentrix_core::{
-    RunId, StepId,
-    workflow::{StepStatus, WorkflowStatus},
+    RunId, StepId, WorkerId,
+    retry::{AttemptOutcomeCategory, ExecutionErrorCategory, ExternalOperationStatus, RetryPolicy},
+    workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 use axum::{
     body::{Body, to_bytes},
@@ -61,12 +62,14 @@ async fn workflow_steps_and_creation_events_commit_together_in_order() {
                     name: "load-order".to_owned(),
                     handler_id: None,
                     input: Some(json!({"source": "fixture"})),
+                    retry_policy: Default::default(),
                 },
                 StepCreate {
                     id: second_step,
                     name: "check-policy".to_owned(),
                     handler_id: None,
                     input: None,
+                    retry_policy: Default::default(),
                 },
             ],
         })
@@ -126,12 +129,14 @@ async fn duplicate_step_ids_are_rejected_without_creating_a_run() {
                     name: "first".to_owned(),
                     handler_id: None,
                     input: None,
+                    retry_policy: Default::default(),
                 },
                 StepCreate {
                     id: duplicate_step_id,
                     name: "second".to_owned(),
                     handler_id: None,
                     input: None,
+                    retry_policy: Default::default(),
                 },
             ],
         })
@@ -161,12 +166,14 @@ async fn duplicate_step_names_are_rejected() {
                     name: "same-name".to_owned(),
                     handler_id: None,
                     input: None,
+                    retry_policy: Default::default(),
                 },
                 StepCreate {
                     id: StepId::new(),
                     name: "same-name".to_owned(),
                     handler_id: None,
                     input: None,
+                    retry_policy: Default::default(),
                 },
             ],
         })
@@ -193,6 +200,7 @@ async fn database_step_id_conflict_rolls_back_entire_workflow_creation() {
                 name: "first-step".to_owned(),
                 handler_id: None,
                 input: None,
+                retry_policy: Default::default(),
             }],
         })
         .await
@@ -210,6 +218,7 @@ async fn database_step_id_conflict_rolls_back_entire_workflow_creation() {
                 name: "duplicate-across-runs".to_owned(),
                 handler_id: None,
                 input: None,
+                retry_policy: Default::default(),
             }],
         })
         .await;
@@ -323,6 +332,7 @@ async fn step_transitions_are_ordered_with_workflow_events() {
                 name: "step-one".to_owned(),
                 handler_id: None,
                 input: None,
+                retry_policy: Default::default(),
             }],
         })
         .await
@@ -614,6 +624,7 @@ async fn workflow_creation_rejects_oversized_aggregate_payloads() {
                 name: "large-step-input".to_owned(),
                 handler_id: None,
                 input: Some(json!({"padding": "x".repeat(100_000)})),
+                retry_policy: Default::default(),
             }],
         })
         .await;
@@ -823,4 +834,129 @@ async fn http_request(
     let mut response = String::new();
     stream.read_to_string(&mut response).await?;
     Ok(response)
+}
+
+#[tokio::test]
+async fn external_operation_http_resolution_is_versioned_and_hides_operation_key() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let step_id = StepId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: run_id,
+            name: format!("resolution-{run_id}"),
+            input: json!({}),
+            steps: vec![StepCreate {
+                id: step_id,
+                name: "refund".to_owned(),
+                handler_id: Some("test.refund".to_owned()),
+                input: Some(json!({})),
+                retry_policy: RetryPolicy::default(),
+            }],
+        })
+        .await
+        .unwrap();
+    let claim = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .mark_handler_invocation_started(&claim)
+        .await
+        .unwrap();
+    database
+        .repository
+        .declare_external_operation(&claim)
+        .await
+        .unwrap();
+    database
+        .repository
+        .fail_step_with_retry(
+            &claim,
+            AttemptStatus::Failed,
+            "provider_timeout",
+            ExecutionErrorCategory::Timeout,
+            AttemptOutcomeCategory::Ambiguous,
+            false,
+        )
+        .await
+        .unwrap();
+    let operation = database
+        .repository
+        .get_external_operation(run_id, step_id)
+        .await
+        .unwrap();
+    assert_eq!(operation.status, ExternalOperationStatus::Unknown);
+
+    let app = build_router_with_repository(
+        AppConfig {
+            persistence_mode: PersistenceMode::Postgres,
+            ..AppConfig::default()
+        },
+        Some(database.repository.clone()),
+    );
+    let operation_path = format!("/v1/workflows/{run_id}/steps/{step_id}/external-operation");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&operation_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let response_json: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    assert_eq!(response_json["status"], "UNKNOWN");
+    assert!(response_json.get("operation_key").is_none());
+
+    let resolution_request = json!({
+        "expected_version": operation.version,
+        "status": "CONFIRMED_APPLIED",
+        "result": {"refund_id": "refund-1"},
+        "evidence": {"operator_ticket": "CASE-1"}
+    });
+    let resolve_path = format!("/v1/workflows/{run_id}/steps/{step_id}/resolve");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&resolve_path)
+                .header("content-type", "application/json")
+                .body(Body::from(resolution_request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&resolve_path)
+                .header("content-type", "application/json")
+                .body(Body::from(resolution_request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    database.cleanup().await;
 }

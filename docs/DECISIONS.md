@@ -570,3 +570,75 @@ and attempts; repository claim/heartbeat/commit/cancel operations; a local
 worker pool and execution-enabled HTTP mode; attempts/cancel APIs; PostgreSQL
 recovery tests; and CI coverage. M3.4–M3.6 remain not started. M1–M2 and
 M3.1–M3.2 contracts remain preserved.
+
+## ADR-024 — M3.4 Durable Retry and External-Effect Safety (2026-10-23)
+**Status:** Accepted for the initial M3.4 execution contract.
+
+### Context
+M3.3 persists attempts and recovers expired leases, but a handler failure and a
+lease expiry are not the same event. An expired lease proves only that the
+coordinator cannot accept the old fencing generation; it does not prove that a
+handler stopped or that an external request did not commit. Retrying an
+ambiguous side effect can duplicate it, while refusing all retries makes
+transient pure operations unnecessarily brittle.
+
+### Decision
+Persist a strict retry policy with each step and count every durable claim
+(including lease recovery) against its bounded `max_attempts`. Use PostgreSQL
+time for `next_eligible_at`, deterministic capped exponential backoff, and a
+`RETRY_WAIT` step state. Only configured error categories with a retry-safe
+outcome can be scheduled. Defaults remain bounded but do not retry handler
+errors: three claims maximum, 1000 ms initial delay, 60000 ms maximum delay,
+2x multiplier, zero jitter, and no retryable categories.
+
+The default safety class is `NON_REPEATABLE`, including the legacy `register()`
+adapter and migration defaults applied to M3.3 rows. A handler and its step
+policy must agree on one of `PURE`, `PROVIDER_IDEMPOTENT`, `RECONCILIABLE`, or
+`NON_REPEATABLE`. This is a trusted code contract. Each step also receives one
+persisted UUID operation key that remains stable across attempts, restarts, and
+fencing generations; attempt IDs and fencing tokens remain per-claim values.
+
+Effectful handlers can declare the operation before an external call, then
+record `CONFIRMED_APPLIED`, `CONFIRMED_NOT_APPLIED`, or `UNKNOWN` with structured
+evidence. An explicit reconciler may query provider state but must not execute
+the action. Unknown, non-repeatable outcomes move the workflow to
+`NEEDS_ATTENTION`; a version-checked local resolution can record evidence and
+resume or complete the workflow. Confirmed applied evidence is completed from
+the ledger without re-executing the external operation. Provider-idempotent
+retry is allowed only if the provider honors the stable key and the configured
+error category permits retry.
+
+Lease expiry before the handler-invocation marker is persisted is recorded as
+`NOT_INVOKED`, but still consumes a claim. Once marked, recovery is
+conservative: it may have reached user code. `PURE`/provider-idempotent steps
+may reclaim within budget; reconciliable operations are queried on the next
+claim; non-repeatable ambiguity requires attention. A timeout or database
+failure never by itself proves no effect.
+While PostgreSQL is unavailable, the coordinator cannot durably record that
+outage. A later claim records lease expiry and classifies a started handler
+conservatively; `LEASE_EXPIRED` does not prove the coordinator process crashed.
+
+### Tradeoffs and limits
+This adds an additive migration, a new step state, attempt metadata, an
+external-operation ledger, and manual resolution without changing existing
+workflow or step IDs. Conservative defaults can stop a legacy effectful run
+that M3.3 would have blindly re-executed; this is an intentional fail-safe
+behavior. Policy declarations, provider idempotency, reconciliation results,
+and operator evidence are trusted and cannot be proven by the coordinator.
+Cancellation and fencing do not undo or fence provider effects. Agentrix
+therefore provides bounded at-least-once behavior for explicitly safe
+operations, not universal exactly-once execution.
+
+Cancellation records whether handler invocation had begun. If an effectful
+handler had started without confirmed provider evidence, its external operation
+is persisted as `UNKNOWN`; cancellation prevents another attempt but does not
+undo or resolve that external action. The local resolution endpoint does not
+resume a cancelled workflow.
+
+### Milestone impact
+M3.4 adds PostgreSQL-backed retry schedules, attempt/outcome history, stable
+operation identity, transactional external-operation evidence, reconciliation,
+version-checked local resolution, and PostgreSQL integration tests. Python
+worker communication, Redis, DAG scheduling, dashboards, and M3.5–M3.6 remain
+out of scope. M1–M3.3 behavior outside the explicit retry-safety contract is
+preserved.

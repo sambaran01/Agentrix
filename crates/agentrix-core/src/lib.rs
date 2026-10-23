@@ -12,6 +12,7 @@ pub enum CoreError {
     InvalidIdentifier { identifier_type: &'static str },
 }
 
+pub mod retry;
 pub mod workflow;
 
 macro_rules! define_identifier {

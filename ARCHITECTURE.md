@@ -15,9 +15,9 @@ flowchart TD
     SDK -->|Versioned HTTP/JSON workflow API - M3| API
 
     subgraph Control[Control plane - Rust, M3]
-        API[Axum health/version and workflow API - M3.1-M3.3]
-        Scheduler[Tokio scheduler, bounded worker pool and lease manager - M3.3]
-        Handlers[Registered in-process Rust step handlers - M3.3]
+        API[Axum health/version, workflow and resolution API - M3.1-M3.4]
+        Scheduler[Tokio scheduler, retries, bounded workers and lease manager - M3.3-M3.4]
+        Handlers[Registered Rust handlers and reconciliation callbacks - M3.3-M3.4]
         API <--> Scheduler
         Scheduler --> Handlers
     end
@@ -86,9 +86,11 @@ workflow/step state transitions, append-only events, and create/read APIs. M3.3
 adds an explicitly enabled sequential executor: bounded Tokio workers claim
 registered Rust handlers through PostgreSQL leases and fenced transactions.
 Stateless and metadata-only modes remain available. Execution readiness checks
-PostgreSQL and local worker-pool availability. Python agent/worker integration,
-advanced retries, checkpoints, and distributed coordination are not included.
-The Python SDK and all M1–M2 execution paths remain unchanged.
+PostgreSQL and local worker-pool availability. M3.4 adds durable bounded retry
+schedules, stable per-step operation identities, external-operation outcomes,
+query-only reconciliation, and version-checked manual resolution. Python
+worker integration, checkpoints, DAG scheduling, and distributed coordination
+remain future work. The Python SDK and all M1–M2 paths remain unchanged.
 
 ```mermaid
 stateDiagram-v2
@@ -98,16 +100,43 @@ stateDiagram-v2
     RUNNING --> COMPLETED
     RUNNING --> FAILED
     RUNNING --> CANCELLED
+    RUNNING --> NEEDS_ATTENTION
+    NEEDS_ATTENTION --> RUNNING
+    NEEDS_ATTENTION --> COMPLETED
+    NEEDS_ATTENTION --> FAILED
+    NEEDS_ATTENTION --> CANCELLED
     COMPLETED --> [*]
     FAILED --> [*]
     CANCELLED --> [*]
 ```
 
-Persisted M3 workflow transitions are defined in `docs/EXECUTION_MODEL.md`; terminal states are immutable. Step attempts separately record RUNNING, SUCCEEDED, FAILED, ABANDONED, CANCELLED, or TIMED_OUT.
+Persisted M3 workflow transitions are defined in `docs/EXECUTION_MODEL.md`; terminal states are immutable. Step attempts separately record RUNNING, SUCCEEDED, FAILED, ABANDONED, CANCELLED, TIMED_OUT, or AMBIGUOUS. Retry safety is cooperative: unknown external outcomes block rather than imply failure, and Agentrix does not guarantee exactly-once provider effects.
+
+The step lifecycle separately includes retry waiting:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> RUNNING
+    RUNNING --> RETRY_WAIT
+    RETRY_WAIT --> RUNNING
+    RUNNING --> NEEDS_ATTENTION
+    RETRY_WAIT --> NEEDS_ATTENTION
+    NEEDS_ATTENTION --> RETRY_WAIT
+    NEEDS_ATTENTION --> COMPLETED
+    PENDING --> CANCELLED
+    RUNNING --> CANCELLED
+    RETRY_WAIT --> CANCELLED
+    NEEDS_ATTENTION --> CANCELLED
+    RUNNING --> COMPLETED
+    RUNNING --> FAILED
+    RETRY_WAIT --> FAILED
+    NEEDS_ATTENTION --> FAILED
+```
 
 ## Failure boundaries
-- Worker crash before effect: retry can be safe with claim fencing.
-- Crash after effect but before acknowledgment: external outcome is **ambiguous**. Require provider idempotency or reconciliation; otherwise do not auto-retry unsafe writes.
+- Worker crash before invocation marker: record `NOT_INVOKED`; lease recovery still consumes bounded attempt budget.
+- Crash after effect but before acknowledgment: external outcome is **ambiguous**. Retry only under a declared safe contract, reconcile by querying the provider, or pause for explicit versioned resolution.
 - Coordinator crash: recover persisted state and expired leases from PostgreSQL.
 - Replay missing capture: fail closed rather than call a live service.
 - Tool timeout after commit: committed effect remains in simulated state.

@@ -82,6 +82,7 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
         | PersistenceError::InvalidPagination
         | PersistenceError::InvalidLeaseDuration
         | PersistenceError::InvalidErrorCode
+        | PersistenceError::InvalidRetryPolicy
         | PersistenceError::InvalidTransition => (
             StatusCode::BAD_REQUEST,
             "invalid_workflow",
@@ -101,6 +102,16 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             StatusCode::CONFLICT,
             "version_conflict",
             "The workflow state changed; reload it and retry with the current version.",
+        ),
+        PersistenceError::ExternalOperationNotFound => (
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "The requested external operation was not found.",
+        ),
+        PersistenceError::ExternalOperationConflict => (
+            StatusCode::CONFLICT,
+            "external_operation_conflict",
+            "The external operation has changed; reload it before resolving it.",
         ),
         PersistenceError::Database
         | PersistenceError::Migration

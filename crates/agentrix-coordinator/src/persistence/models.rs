@@ -2,10 +2,12 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::FromRow;
+use std::fmt;
 use uuid::Uuid;
 
 use agentrix_core::{
     RunId, StepId, WorkerId,
+    retry::{AttemptOutcomeCategory, ExternalOperationStatus, RetryDecision, RetryPolicy},
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 
@@ -15,6 +17,7 @@ pub struct StepCreate {
     pub name: String,
     pub handler_id: Option<String>,
     pub input: Option<Value>,
+    pub retry_policy: RetryPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +42,7 @@ pub struct WorkflowRecord {
     pub version: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct StepRecord {
     pub id: StepId,
     pub workflow_run_id: RunId,
@@ -54,6 +57,10 @@ pub struct StepRecord {
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub version: i64,
+    pub retry_policy: RetryPolicy,
+    pub next_eligible_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
+    pub operation_key: Uuid,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -69,7 +76,7 @@ pub struct WorkflowEvent {
     pub metadata: Value,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ClaimedStep {
     pub workflow_run_id: RunId,
     pub step_id: StepId,
@@ -82,6 +89,10 @@ pub struct ClaimedStep {
     pub worker_id: WorkerId,
     pub fencing_token: i64,
     pub lease_expires_at: DateTime<Utc>,
+    pub retry_policy: RetryPolicy,
+    pub operation_key: Uuid,
+    pub reclaimed: bool,
+    pub reconciliation_required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -98,6 +109,86 @@ pub struct StepAttemptRecord {
     pub lease_expires_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub error_code: Option<String>,
+    pub outcome_category: Option<AttemptOutcomeCategory>,
+    pub retry_decision: Option<RetryDecision>,
+    pub next_eligible_at: Option<DateTime<Utc>>,
+    pub lease_lost_at: Option<DateTime<Utc>>,
+    pub handler_started_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub struct ExternalOperationRecord {
+    pub workflow_run_id: RunId,
+    pub step_id: StepId,
+    #[serde(skip_serializing)]
+    pub operation_key: Uuid,
+    pub status: ExternalOperationStatus,
+    pub declared_attempt_id: Uuid,
+    pub last_attempt_id: Uuid,
+    pub result: Option<Value>,
+    pub evidence: Value,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for StepRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StepRecord")
+            .field("id", &self.id)
+            .field("workflow_run_id", &self.workflow_run_id)
+            .field("ordinal", &self.ordinal)
+            .field("name", &self.name)
+            .field("handler_id", &self.handler_id)
+            .field("status", &self.status)
+            .field("input", &self.input)
+            .field("output", &self.output)
+            .field("error_code", &self.error_code)
+            .field("version", &self.version)
+            .field("retry_policy", &self.retry_policy)
+            .field("next_eligible_at", &self.next_eligible_at)
+            .field("operation_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for ClaimedStep {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaimedStep")
+            .field("workflow_run_id", &self.workflow_run_id)
+            .field("step_id", &self.step_id)
+            .field("ordinal", &self.ordinal)
+            .field("name", &self.name)
+            .field("handler_id", &self.handler_id)
+            .field("attempt_id", &self.attempt_id)
+            .field("attempt_number", &self.attempt_number)
+            .field("worker_id", &self.worker_id)
+            .field("fencing_token", &self.fencing_token)
+            .field("operation_key", &"[REDACTED]")
+            .field("reclaimed", &self.reclaimed)
+            .field("reconciliation_required", &self.reconciliation_required)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ExternalOperationRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExternalOperationRecord")
+            .field("workflow_run_id", &self.workflow_run_id)
+            .field("step_id", &self.step_id)
+            .field("operation_key", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("declared_attempt_id", &self.declared_attempt_id)
+            .field("last_attempt_id", &self.last_attempt_id)
+            .field("result", &self.result)
+            .field("evidence", &self.evidence)
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 #[derive(FromRow)]
@@ -129,6 +220,9 @@ pub(super) struct StepRow {
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub version: i64,
+    pub retry_policy: Value,
+    pub next_eligible_at: Option<DateTime<Utc>>,
+    pub operation_key: Uuid,
 }
 
 #[derive(FromRow)]
@@ -158,6 +252,27 @@ pub(super) struct AttemptRow {
     pub lease_expires_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
     pub error_code: Option<String>,
+    pub outcome_category: Option<String>,
+    pub retry_decision: Option<String>,
+    pub next_eligible_at: Option<DateTime<Utc>>,
+    pub lease_lost_at: Option<DateTime<Utc>>,
+    pub handler_started_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
+pub(super) struct ExternalOperationRow {
+    pub workflow_run_id: Uuid,
+    pub step_id: Uuid,
+    pub operation_key: Uuid,
+    pub status: String,
+    pub declared_attempt_id: Uuid,
+    pub last_attempt_id: Uuid,
+    pub result: Option<Value>,
+    pub evidence: Value,
+    pub version: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
 }
 
 #[derive(FromRow)]
@@ -170,6 +285,8 @@ pub(super) struct ClaimCandidateRow {
     pub input: Option<Value>,
     pub fencing_token: i64,
     pub current_attempt_id: Option<Uuid>,
+    pub retry_policy: Value,
+    pub operation_key: Uuid,
 }
 
 #[derive(FromRow)]
@@ -204,6 +321,8 @@ impl TryFrom<StepRow> for StepRecord {
     type Error = crate::persistence::PersistenceError;
 
     fn try_from(row: StepRow) -> Result<Self, Self::Error> {
+        let retry_policy =
+            serde_json::from_value(row.retry_policy).map_err(|_| Self::Error::CorruptState)?;
         Ok(Self {
             id: StepId::from_uuid(row.id),
             workflow_run_id: RunId::from_uuid(row.workflow_run_id),
@@ -218,6 +337,9 @@ impl TryFrom<StepRow> for StepRecord {
             updated_at: row.updated_at,
             completed_at: row.completed_at,
             version: row.version,
+            retry_policy,
+            next_eligible_at: row.next_eligible_at,
+            operation_key: row.operation_key,
         })
     }
 }
@@ -255,6 +377,46 @@ impl TryFrom<AttemptRow> for StepAttemptRecord {
             lease_expires_at: row.lease_expires_at,
             completed_at: row.completed_at,
             error_code: row.error_code,
+            outcome_category: row
+                .outcome_category
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| Self::Error::CorruptState)?,
+            retry_decision: row
+                .retry_decision
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| Self::Error::CorruptState)?,
+            next_eligible_at: row.next_eligible_at,
+            lease_lost_at: row.lease_lost_at,
+            handler_started_at: row.handler_started_at,
+        })
+    }
+}
+
+impl TryFrom<ExternalOperationRow> for ExternalOperationRecord {
+    type Error = crate::persistence::PersistenceError;
+
+    fn try_from(row: ExternalOperationRow) -> Result<Self, Self::Error> {
+        let status = row
+            .status
+            .parse::<ExternalOperationStatus>()
+            .map_err(|_| Self::Error::CorruptState)?;
+        Ok(Self {
+            workflow_run_id: RunId::from_uuid(row.workflow_run_id),
+            step_id: StepId::from_uuid(row.step_id),
+            operation_key: row.operation_key,
+            status,
+            declared_attempt_id: row.declared_attempt_id,
+            last_attempt_id: row.last_attempt_id,
+            result: row.result,
+            evidence: row.evidence,
+            version: row.version,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            resolved_at: row.resolved_at,
         })
     }
 }

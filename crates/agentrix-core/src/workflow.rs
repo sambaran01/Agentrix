@@ -8,6 +8,7 @@ use thiserror::Error;
 pub enum WorkflowStatus {
     Pending,
     Running,
+    NeedsAttention,
     Completed,
     Failed,
     Cancelled,
@@ -18,6 +19,7 @@ impl WorkflowStatus {
         match self {
             Self::Pending => "PENDING",
             Self::Running => "RUNNING",
+            Self::NeedsAttention => "NEEDS_ATTENTION",
             Self::Completed => "COMPLETED",
             Self::Failed => "FAILED",
             Self::Cancelled => "CANCELLED",
@@ -46,6 +48,7 @@ impl FromStr for WorkflowStatus {
         match value {
             "PENDING" => Ok(Self::Pending),
             "RUNNING" => Ok(Self::Running),
+            "NEEDS_ATTENTION" => Ok(Self::NeedsAttention),
             "COMPLETED" => Ok(Self::Completed),
             "FAILED" => Ok(Self::Failed),
             "CANCELLED" => Ok(Self::Cancelled),
@@ -59,6 +62,8 @@ impl FromStr for WorkflowStatus {
 pub enum StepStatus {
     Pending,
     Running,
+    RetryWait,
+    NeedsAttention,
     Completed,
     Failed,
     Cancelled,
@@ -69,6 +74,8 @@ impl StepStatus {
         match self {
             Self::Pending => "PENDING",
             Self::Running => "RUNNING",
+            Self::RetryWait => "RETRY_WAIT",
+            Self::NeedsAttention => "NEEDS_ATTENTION",
             Self::Completed => "COMPLETED",
             Self::Failed => "FAILED",
             Self::Cancelled => "CANCELLED",
@@ -93,6 +100,7 @@ pub enum AttemptStatus {
     Abandoned,
     Cancelled,
     TimedOut,
+    Ambiguous,
 }
 
 impl AttemptStatus {
@@ -104,6 +112,7 @@ impl AttemptStatus {
             Self::Abandoned => "ABANDONED",
             Self::Cancelled => "CANCELLED",
             Self::TimedOut => "TIMED_OUT",
+            Self::Ambiguous => "AMBIGUOUS",
         }
     }
 
@@ -143,6 +152,7 @@ impl FromStr for AttemptStatus {
             "ABANDONED" => Ok(Self::Abandoned),
             "CANCELLED" => Ok(Self::Cancelled),
             "TIMED_OUT" => Ok(Self::TimedOut),
+            "AMBIGUOUS" => Ok(Self::Ambiguous),
             _ => Err(InvalidAttemptStatus),
         }
     }
@@ -161,6 +171,8 @@ impl FromStr for StepStatus {
         match value {
             "PENDING" => Ok(Self::Pending),
             "RUNNING" => Ok(Self::Running),
+            "RETRY_WAIT" => Ok(Self::RetryWait),
+            "NEEDS_ATTENTION" => Ok(Self::NeedsAttention),
             "COMPLETED" => Ok(Self::Completed),
             "FAILED" => Ok(Self::Failed),
             "CANCELLED" => Ok(Self::Cancelled),
@@ -204,10 +216,37 @@ fn validate_transition(
         return Ok(TransitionOutcome::Unchanged);
     }
 
-    let allowed = matches!(
-        (current, requested),
-        ("PENDING", "RUNNING" | "CANCELLED") | ("RUNNING", "COMPLETED" | "FAILED" | "CANCELLED")
-    );
+    let allowed = if entity == "workflow" {
+        matches!(
+            (current, requested),
+            ("PENDING", "RUNNING" | "CANCELLED")
+                | (
+                    "RUNNING",
+                    "COMPLETED" | "FAILED" | "CANCELLED" | "NEEDS_ATTENTION"
+                )
+                | (
+                    "NEEDS_ATTENTION",
+                    "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
+                )
+        )
+    } else {
+        matches!(
+            (current, requested),
+            ("PENDING", "RUNNING" | "CANCELLED")
+                | (
+                    "RUNNING",
+                    "COMPLETED" | "FAILED" | "CANCELLED" | "RETRY_WAIT" | "NEEDS_ATTENTION"
+                )
+                | (
+                    "RETRY_WAIT",
+                    "RUNNING" | "FAILED" | "CANCELLED" | "NEEDS_ATTENTION"
+                )
+                | (
+                    "NEEDS_ATTENTION",
+                    "COMPLETED" | "RETRY_WAIT" | "RUNNING" | "FAILED" | "CANCELLED"
+                )
+        )
+    };
 
     if allowed {
         Ok(TransitionOutcome::Changed)

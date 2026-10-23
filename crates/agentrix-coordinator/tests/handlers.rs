@@ -1,4 +1,5 @@
 use agentrix_coordinator::execution::handlers::{HandlerError, StepHandlerRegistry};
+use agentrix_core::retry::{AttemptOutcomeCategory, HandlerRetrySafety};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -54,6 +55,36 @@ fn registry_rejects_duplicate_and_invalid_handler_identifiers() {
                 Ok::<_, HandlerError>(json!({}))
             })
             .is_err()
+    );
+}
+
+#[test]
+fn legacy_registration_defaults_to_nonrepeatable_safety() {
+    let mut registry = StepHandlerRegistry::new();
+    registry
+        .register("math.add", |_: Value| async {
+            Ok::<_, HandlerError>(json!({}))
+        })
+        .unwrap();
+    assert_eq!(
+        registry.retry_safety("math.add"),
+        Some(HandlerRetrySafety::NonRepeatable)
+    );
+}
+
+#[test]
+fn generic_handler_errors_are_ambiguous_but_pre_handler_validation_is_known_safe() {
+    assert_eq!(
+        HandlerError::new("handler_failed").outcome(),
+        AttemptOutcomeCategory::Ambiguous
+    );
+    assert_eq!(
+        HandlerError::new("invalid_input").outcome(),
+        AttemptOutcomeCategory::KnownNoEffect
+    );
+    assert_eq!(
+        HandlerError::new("invalid_output").outcome(),
+        AttemptOutcomeCategory::Ambiguous
     );
 }
 

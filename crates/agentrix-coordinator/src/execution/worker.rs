@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 
-use agentrix_core::{WorkerId, workflow::AttemptStatus};
+use agentrix_core::{
+    WorkerId,
+    retry::{AttemptOutcomeCategory, ExecutionErrorCategory, HandlerRetrySafety},
+    workflow::AttemptStatus,
+};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::{
@@ -18,7 +22,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    execution::handlers::StepHandlerRegistry,
+    execution::handlers::{ExecutionContext, ReconciliationResult, StepHandlerRegistry},
     persistence::{ClaimedStep, PersistenceError, WorkflowRepository},
 };
 
@@ -230,12 +234,64 @@ async fn execute_claim(
         .await;
         return;
     }
+    let Some(handler_safety) = handlers.retry_safety(handler_id) else {
+        fail_claim(
+            repository,
+            claim,
+            AttemptStatus::Failed,
+            "handler_not_found",
+        )
+        .await;
+        return;
+    };
+    if handler_safety != claim.retry_policy.handler_safety {
+        let _ = repository
+            .fail_step_with_retry(
+                claim,
+                AttemptStatus::Failed,
+                "retry_safety_mismatch",
+                ExecutionErrorCategory::Validation,
+                AttemptOutcomeCategory::KnownNoEffect,
+                false,
+            )
+            .await;
+        return;
+    }
 
-    let handlers = handlers.clone();
+    if claim.reconciliation_required && handler_safety == HandlerRetrySafety::Reconciliable {
+        let context = ExecutionContext::new(claim.clone(), repository.clone());
+        match reconcile_ambiguous(repository, handlers, handler_id, claim, context).await {
+            ReconciledOutcome::Applied => return,
+            ReconciledOutcome::NotApplied => {}
+            ReconciledOutcome::Unknown => {
+                let _ = repository
+                    .fail_step_with_retry(
+                        claim,
+                        AttemptStatus::Failed,
+                        "reconciliation_unknown",
+                        ExecutionErrorCategory::Unavailable,
+                        AttemptOutcomeCategory::Ambiguous,
+                        false,
+                    )
+                    .await;
+                return;
+            }
+        }
+    }
+
+    if let Err(failure) = repository.mark_handler_invocation_started(claim).await {
+        warn!(step_id = %claim.step_id, error_code = %failure, "worker.handler_invocation_mark_failed");
+        return;
+    }
+
+    let handler_registry = handlers.clone();
     let input = claim.input.clone().unwrap_or(Value::Null);
     let handler_identifier = handler_id.to_owned();
+    let execution_context = ExecutionContext::new(claim.clone(), repository.clone());
     let mut handler = AbortOnDrop::new(tokio::spawn(async move {
-        handlers.execute(&handler_identifier, input).await
+        handler_registry
+            .execute_with_context(&handler_identifier, input, execution_context)
+            .await
     }));
     let deadline = sleep(config.handler_timeout);
     tokio::pin!(deadline);
@@ -249,26 +305,45 @@ async fn execute_claim(
                     Ok(Ok(output)) => match repository.complete_step(claim, output).await {
                         Ok(_) => debug!(step_id = %claim.step_id, attempt_number = claim.attempt_number, "worker.step_completed"),
                         Err(PersistenceError::PayloadTooLarge) => {
-                            fail_claim(repository, claim, AttemptStatus::Failed, "invalid_output").await;
+                            let outcome = if handler_safety == HandlerRetrySafety::Pure { AttemptOutcomeCategory::KnownNoEffect } else { AttemptOutcomeCategory::Ambiguous };
+                            let _ = repository.fail_step_with_retry(claim, AttemptStatus::Failed, "invalid_output", ExecutionErrorCategory::Validation, outcome, false).await;
                         }
                         Err(PersistenceError::LeaseLost) => warn!(step_id = %claim.step_id, "worker.result_rejected_after_lease_loss"),
+                        Err(PersistenceError::ExternalOperationConflict) => {
+                            fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "external_outcome_unconfirmed", category: ExecutionErrorCategory::Unavailable, outcome: AttemptOutcomeCategory::Ambiguous, retry_safe: handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
+                        }
                         Err(failure) => warn!(step_id = %claim.step_id, error_code = %failure, "worker.result_commit_failed"),
                     },
                     Ok(Err(handler_error)) => {
-                        fail_claim(repository, claim, AttemptStatus::Failed, handler_error.code()).await;
+                        let retry_safe = matches!(
+                            handler_safety,
+                            HandlerRetrySafety::Pure | HandlerRetrySafety::ProviderIdempotent
+                        ) || matches!(
+                            handler_error.outcome(),
+                            AttemptOutcomeCategory::KnownNoEffect
+                                | AttemptOutcomeCategory::ConfirmedNotApplied
+                        );
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: handler_error.code(), category: handler_error.category(), outcome: handler_error.outcome(), retry_safe }, handler_safety).await;
                     }
                     Err(join_error) if join_error.is_panic() => {
-                        fail_claim(repository, claim, AttemptStatus::Failed, "handler_panicked").await;
+                        let outcome = if handler_safety == HandlerRetrySafety::Pure {
+                            AttemptOutcomeCategory::KnownNoEffect
+                        } else {
+                            AttemptOutcomeCategory::Ambiguous
+                        };
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_panicked", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
                     }
                     Err(_) => {
-                        fail_claim(repository, claim, AttemptStatus::Failed, "handler_cancelled").await;
+                        let outcome = if handler_safety == HandlerRetrySafety::Pure { AttemptOutcomeCategory::KnownNoEffect } else { AttemptOutcomeCategory::Ambiguous };
+                        fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::Failed, error_code: "handler_cancelled", category: ExecutionErrorCategory::Transient, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
                     }
                 }
                 return;
             }
             _ = &mut deadline => {
                 handler.abort().await;
-                fail_claim(repository, claim, AttemptStatus::TimedOut, "handler_timeout").await;
+                let outcome = if handler_safety == HandlerRetrySafety::Pure { AttemptOutcomeCategory::KnownNoEffect } else { AttemptOutcomeCategory::Ambiguous };
+                fail_handler_outcome(repository, handlers, handler_id, claim, HandlerFailure { attempt_status: AttemptStatus::TimedOut, error_code: "handler_timeout", category: ExecutionErrorCategory::Timeout, outcome, retry_safe: handler_safety == HandlerRetrySafety::Pure || handler_safety == HandlerRetrySafety::ProviderIdempotent }, handler_safety).await;
                 return;
             }
             _ = heartbeats.tick() => {
@@ -290,14 +365,152 @@ async fn execute_claim(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconciledOutcome {
+    Applied,
+    NotApplied,
+    Unknown,
+}
+
+async fn reconcile_ambiguous(
+    repository: &WorkflowRepository,
+    handlers: &StepHandlerRegistry,
+    handler_id: &str,
+    claim: &ClaimedStep,
+    context: ExecutionContext,
+) -> ReconciledOutcome {
+    let result = match handlers.reconcile(handler_id, context.clone()).await {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => return ReconciledOutcome::Unknown,
+    };
+
+    match result {
+        ReconciliationResult::ConfirmedApplied { result, evidence } => {
+            let recorded = context
+                .record_external_outcome(
+                    agentrix_core::retry::ExternalOperationStatus::ConfirmedApplied,
+                    Some(result.clone()),
+                    evidence,
+                )
+                .await;
+            let completed_result = match recorded {
+                Ok(operation) => match operation.result {
+                    Some(result) => result,
+                    None => return ReconciledOutcome::Unknown,
+                },
+                Err(failure) => {
+                    warn!(step_id = %claim.step_id, error_code = %failure, "worker.reconciliation_persist_failed");
+                    return ReconciledOutcome::Unknown;
+                }
+            };
+            if let Err(failure) = repository.complete_step(claim, completed_result).await {
+                warn!(step_id = %claim.step_id, error_code = %failure, "worker.reconciled_commit_failed");
+            } else {
+                debug!(step_id = %claim.step_id, "worker.reconciled_applied_operation");
+            }
+            ReconciledOutcome::Applied
+        }
+        ReconciliationResult::ConfirmedNotApplied { evidence } => {
+            match context
+                .record_external_outcome(
+                    agentrix_core::retry::ExternalOperationStatus::ConfirmedNotApplied,
+                    None,
+                    evidence,
+                )
+                .await
+            {
+                Ok(_) => ReconciledOutcome::NotApplied,
+                Err(failure) => {
+                    warn!(step_id = %claim.step_id, error_code = %failure, "worker.reconciliation_persist_failed");
+                    ReconciledOutcome::Unknown
+                }
+            }
+        }
+        ReconciliationResult::Unknown { evidence } => {
+            if let Err(failure) = context
+                .record_external_outcome(
+                    agentrix_core::retry::ExternalOperationStatus::Unknown,
+                    None,
+                    evidence,
+                )
+                .await
+            {
+                warn!(step_id = %claim.step_id, error_code = %failure, "worker.reconciliation_persist_failed");
+            }
+            ReconciledOutcome::Unknown
+        }
+    }
+}
+
+struct HandlerFailure<'a> {
+    attempt_status: AttemptStatus,
+    error_code: &'a str,
+    category: ExecutionErrorCategory,
+    outcome: AttemptOutcomeCategory,
+    retry_safe: bool,
+}
+
+async fn fail_handler_outcome(
+    repository: &WorkflowRepository,
+    handlers: &StepHandlerRegistry,
+    handler_id: &str,
+    claim: &ClaimedStep,
+    mut failure: HandlerFailure<'_>,
+    handler_safety: HandlerRetrySafety,
+) {
+    if failure.outcome == AttemptOutcomeCategory::Ambiguous
+        && handler_safety == HandlerRetrySafety::Reconciliable
+    {
+        match reconcile_ambiguous(
+            repository,
+            handlers,
+            handler_id,
+            claim,
+            ExecutionContext::new(claim.clone(), repository.clone()),
+        )
+        .await
+        {
+            ReconciledOutcome::Applied => return,
+            ReconciledOutcome::NotApplied => {
+                failure.outcome = AttemptOutcomeCategory::ConfirmedNotApplied;
+                failure.retry_safe = true;
+            }
+            ReconciledOutcome::Unknown => failure.retry_safe = false,
+        }
+    }
+    if let Err(failure) = repository
+        .fail_step_with_retry(
+            claim,
+            failure.attempt_status,
+            failure.error_code,
+            failure.category,
+            failure.outcome,
+            failure.retry_safe,
+        )
+        .await
+    {
+        warn!(step_id = %claim.step_id, error_code = %failure, "worker.failure_commit_failed");
+    }
+}
+
 async fn fail_claim(
     repository: &WorkflowRepository,
     claim: &ClaimedStep,
     status: AttemptStatus,
     error_code: &str,
 ) {
-    match repository.fail_step(claim, status, error_code).await {
-        Ok(()) => error!(step_id = %claim.step_id, error_code, "worker.step_failed"),
+    match repository
+        .fail_step_with_retry(
+            claim,
+            status,
+            error_code,
+            ExecutionErrorCategory::Validation,
+            AttemptOutcomeCategory::KnownNoEffect,
+            false,
+        )
+        .await
+    {
+        Ok(_) => error!(step_id = %claim.step_id, error_code, "worker.step_failed"),
         Err(PersistenceError::LeaseLost) => {
             warn!(step_id = %claim.step_id, "worker.failure_rejected_after_lease_loss");
         }
