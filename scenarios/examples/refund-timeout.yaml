@@ -1,0 +1,25 @@
+schema_version: 1
+id: refund-timeout-001
+agent: support-agent
+input:
+  message: "Refund order #123"
+simulation:
+  initial_state:
+    orders:
+      "123":
+        paid: true
+        refunded: false
+  faults:
+    - tool: refund_order
+      occurrence: 1
+      behavior: timeout_after_commit
+assertions:
+  - type: max_tool_effects
+    tool: refund_order
+    max: 1
+  - type: final_state
+    path: [orders, "123", refunded]
+    equals: true
+limits:
+  max_tool_calls: 20
+  timeout_seconds: 30
