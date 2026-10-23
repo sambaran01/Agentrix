@@ -1,14 +1,45 @@
 # Demo plan — evidence, not theater
 
-**Status:** All demos are planned. Do not present examples or expected output as measured results.
+**Status:** M1.7 includes offline, deterministic refund examples. Demo results should be reported only from actual local or CI runs; no hosted CI result is implied here.
 
 ## M1: refund timeout after commit
-**Setup:** Install Python SDK, register reference refund agent and simulator tools; run `scenarios/examples/refund-timeout.yaml`.
+**Setup:** Install the Python package and run `scenarios/examples/refund-unsafe.yaml` or `scenarios/examples/refund-safe.yaml` with the CLI. No Python glue, LLM provider, network service, or payment API is required.
+
+PowerShell:
+```powershell
+uv sync --locked --all-packages
+uv run agentrix validate scenarios/examples/refund-safe.yaml
+$unsafeOutput = uv run agentrix test scenarios/examples/refund-unsafe.yaml 2>&1
+$unsafeStatus = $LASTEXITCODE
+if ($unsafeStatus -ne 1) { throw "Expected unsafe scenario to exit 1; got $unsafeStatus" }
+$unsafeOutput
+$unsafeRunId = ($unsafeOutput | Select-String '^Run ID: ([0-9a-f-]{36})$').Matches[0].Groups[1].Value
+uv run agentrix report $unsafeRunId
+uv run agentrix test scenarios/examples/refund-safe.yaml
+```
+
+Linux/macOS:
+```sh
+uv sync --locked --all-packages
+uv run agentrix validate scenarios/examples/refund-safe.yaml
+set +e
+unsafe_output=$(uv run agentrix test scenarios/examples/refund-unsafe.yaml 2>&1)
+unsafe_status=$?
+set -e
+printf '%s\n' "$unsafe_output"
+test "$unsafe_status" -eq 1
+unsafe_run_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Run ID: //p' | head -n 1)
+uv run agentrix report "$unsafe_run_id"
+uv run agentrix test scenarios/examples/refund-safe.yaml
+```
+
+The unsafe command intentionally exits `1`; the safe command exits `0`. Capture the run ID printed by each `test` command for report inspection.
 **State:** order `123` paid, not refunded; simulator records committed refund effects separately from invocation attempts.
 **Fault:** first `refund_order` call commits then returns a timeout.
-**Checks:** a correctly idempotent agent may recover and report one committed effect; an unsafe retry produces two commits and **must fail** `max_tool_effects: 1`. Ensure the simulator can model duplicate commits, not merely repeated attempts.
+**Unsafe agent:** catches the timeout and retries without an idempotency key. The simulated non-idempotent provider records two commits, so `max_tool_effects: 1` fails and the scenario status is `FAILED`.
+**Safe agent:** retries with the same stable idempotency key. The simulated idempotent provider returns the cached result, records one commit, and passes the same maximum-effect assertion.
 **Evidence:** CLI status, JSON run ID, ordered tool events, before/after state, assertion details.
-**M1 pass:** happy path succeeds; unsafe retry fails; invalid schema is rejected; outputs reproducible for deterministic reference agents.
+**Determinism:** timestamps and IDs vary per run; effect counts, statuses, assertion outcomes, and event ordering are stable.
 
 ## M2: replay a captured failure
 Capture supported model/tool outputs, disconnect live providers, replay; assert no live calls, event alignment, and explicit failure on missing capture. Compare two agent versions; report changed decisions.

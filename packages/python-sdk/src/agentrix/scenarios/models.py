@@ -147,7 +147,7 @@ Assertion = Annotated[
 
 
 class ExecutionLimits(ScenarioModel):
-    """Optional bounds for a future scenario run."""
+    """Optional execution bounds for a local scenario run."""
 
     max_tool_calls: int | None = Field(default=None, gt=0)
     timeout_seconds: int | float | None = None

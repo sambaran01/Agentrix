@@ -4,11 +4,11 @@
 |---|---|---|---|
 | `scenarios` | M1 | Schema, YAML parsing, validation | Running agents |
 | `adapters` | M1 | Sync/async agent protocol, explicit registration, immutable execution context | Tool effects or arbitrary-call interception |
-| `simulation` | M1 | Tool handlers, state, fault schedule, effect ledger | Assertions |
-| `evaluation` | M1 | Deterministic assertions, evidence | Side effects |
-| `runner` | M1 | Local invocation, run IDs, timeout/error classification, intermediate outcome | Schema definition, simulation, assertion evaluation |
-| `reports` | M1 | Versioned JSON output and CLI summaries | Execution logic |
-| `cli` | M1 | User commands, exit codes | Business logic |
+| `simulation` | M1.4–M1.5 | Explicit tool registry, per-run state, fault schedule, invocation budget, lifecycle events, effect ledger, idempotency | Assertion evaluation |
+| `evaluation` | M1.6 | Pure deterministic assertion evaluation and typed evidence | Side effects, status classification |
+| `runner` | M1 | Local invocation, run IDs, simulation session/context, timeout/error classification, assertion integration, final status | Schema definition, assertion rules |
+| `reports` | M1.6–M1.7 | Redacted versioned JSON report contracts, atomic bounded persistence, safe schema-checked reads | Execution logic, command rendering |
+| `cli` | M1 | `validate`, `test`, `report`, agent plugin discovery, exit codes | Business logic |
 | `recording` | M2 | Capture envelopes, sensitive-field filters | Durable scheduling |
 | `replay` | M2 | Strict output substitution, divergence | Live fallback |
 | `regression` | M2 | Baselines, comparisons, CI results | LLM judge authority |
@@ -23,7 +23,7 @@
 | `telemetry` | M5 | OpenTelemetry from Rust and Python | Source of workflow truth |
 
 ## M1 dependency direction
-`cli → runner → (adapters, simulation, evaluation, reports)`; `runner → scenarios`; no circular imports. Public SDK facade composes these modules. All runtime components accept typed interfaces and can be tested without a live LLM.
+`cli → (plugins, reports, runner)`; `runner → (adapters, simulation, evaluation, reports, scenarios)`; no circular imports. The CLI loads only the selected trusted `agentrix.agents` registration entry point; plugins use the public SDK to register their agent and tools. M1.4–M1.5 adapters expose a typed tool-access protocol while simulation owns handler dispatch, run-local state, fault matching, invocation limits, effect commits, and events. M1.6 evaluation consumes snapshots without side effects; the runner combines invocation outcome with assertion results, and reports persist redacted artifacts that the CLI reads with size and schema checks. Public SDK facade composes these modules. All runtime components can be tested without a live LLM.
 
 ## Integration contract
 An adapter receives input and registered tool handles, returns structured output, and may emit supported events. If an external framework bypasses the handles, declare the observation gap. Optional adapters must be separately installable.

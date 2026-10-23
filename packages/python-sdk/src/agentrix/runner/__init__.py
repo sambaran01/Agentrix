@@ -6,6 +6,7 @@ from agentrix.runner.models import (
     ExecutionError,
     ExecutionErrorCode,
     ExecutionResult,
+    InvocationOutcome,
     RunStatus,
 )
 
@@ -14,6 +15,7 @@ __all__ = [
     "ExecutionError",
     "ExecutionErrorCode",
     "ExecutionResult",
+    "InvocationOutcome",
     "LocalRunner",
     "RunStatus",
 ]

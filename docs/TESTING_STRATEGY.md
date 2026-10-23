@@ -2,7 +2,7 @@
 
 ## Test pyramid
 **Unit (M1):** schema validity, invalid YAML, path resolution, fault matching, effect counting, report serialization.
-**Integration (M1):** callable agent through simulator to assertions and CLI report; clean-install smoke test.
+**Integration (M1):** callable agent through simulator to assertions and atomic JSON report; clean-install smoke test.
 **Replay (M2):** captured calls only; no network fallback; missing/mismatched recording; adapter coverage gaps.
 **Recovery (M3):** crash at every state/effect boundary, stale leases, duplicate delivery, coordinator restart.
 **Security (M4):** unauthorized tool blocked, approval persisted/expired/rejected, input injection and redaction.
@@ -20,9 +20,12 @@
 8. Missing state path fails.
 9. CLI nonzero exit for failing scenario.
 10. Atomic JSON report with version and event evidence.
+11. Offline CLI unsafe refund exits `1` with two actual committed effects and a failed maximum-effect assertion.
+12. Offline CLI safe refund exits `0` with one actual committed effect and passing assertions.
+13. Report retrieval validates schema version, bounds file size, and rejects unsafe run IDs without executing code.
 
 ## CI gates (M1)
-`uv sync --all-packages`, `ruff check`, `ruff format --check`, `mypy`, `pytest`; use exact repo configuration. No claims of green checks before running.
+`uv sync --locked --all-packages`, `ruff check`, `ruff format --check`, `mypy`, `pytest`, CLI help and scenario validation, and both offline refund demos (including the expected failure exit code). Use exact repo configuration. No claims of green checks before running.
 
 ## M3 Rust gates
 When Rust implementation begins, run `cargo fmt`, `cargo clippy`, and `cargo test` for Rust changes. Add Rust CI jobs only with M3; current M1/M2 CI remains Python-only. Integration tests must cover coordinator/worker HTTP/JSON compatibility, PostgreSQL transaction boundaries, crashes, retries, lease expiry, stale-worker fencing, graceful shutdown, and recovery. M6 tests additionally cover duplicate Redis Streams delivery against PostgreSQL truth.

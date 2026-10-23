@@ -1,6 +1,11 @@
 """Public agent adapter contracts and registry."""
 
-from agentrix.adapters.context import AgentOutput, ExecutionContext, ToolHandle
+from agentrix.adapters.context import (
+    AgentOutput,
+    ExecutionContext,
+    ToolAccess,
+    ToolHandle,
+)
 from agentrix.adapters.protocols import Agent
 from agentrix.adapters.registry import (
     AgentNotFoundError,
@@ -19,5 +24,6 @@ __all__ = [
     "DuplicateAgentError",
     "ExecutionContext",
     "InvalidAgentError",
+    "ToolAccess",
     "ToolHandle",
 ]

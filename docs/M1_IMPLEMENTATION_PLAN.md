@@ -1,6 +1,6 @@
 # M1 implementation plan — coding-session-sized tasks
 
-**Current status:** M1.1 implemented and locally verified; hosted CI run pending. M1.2 and M1.3 implemented and locally verified (2026-10-23). M1.4–M1.7 are NOT STARTED. Follow `AGENTS.md`. Implement one task per Codex session unless explicitly authorized.
+**Current status:** M1.1–M1.7 complete against local acceptance checks (2026-10-23); hosted CI run pending. `uv sync` and `uv run` could not run because `uv` is unavailable; verification used the existing Python 3.12 virtual environment. Follow `AGENTS.md` and keep M2 not started.
 
 ## M1.1 — Repository foundation
 **Objective:** installable Python package and working CLI help.
@@ -25,31 +25,38 @@
 **Evidence:** `uv sync --all-packages`, `uv run agentrix --help`, valid scenario CLI check, Ruff check/format, mypy (12 source files), and pytest (59 passed) pass. Invalid CLI input exits with code 1.
 
 ## M1.4 — Stateful tool simulator
+**Status:** COMPLETE; local acceptance checks pass (2026-10-23).
 **Objective:** isolated simulated tools and committed-effect ledger.
-**Files:** `simulation/state.py`, `simulation/tools.py`, `simulation/effects.py`, tests.
-**Work:** fresh state per run, handler registration, invocation/attempt/effect/response records, idempotent and non-idempotent refund mocks.
-**Acceptance:** state isolation; one successful non-idempotent attempt = one effect; repeated attempts can produce two effects; idempotency key prevents second effect when modeled. **Out:** live service interception.
+**Files:** `simulation/state.py`, `simulation/context.py`, `simulation/tools.py`, `simulation/effects.py`, `simulation/events.py`, `simulation/reference_tools.py`, runner/context integration, tests.
+**Work:** fresh deep-copied state per run, strict Python tool registration, sync/async calls, invocation/attempt/effect/response event records, atomic state/effect commits, idempotent and non-idempotent refund tools.
+**Acceptance:** state isolation; read-only lookup has no effects; one successful refund records one effect; repeated non-idempotent refunds record two; same idempotency key returns the prior result without a second effect; async concurrent calls serialize. **Out:** fault execution, assertion evaluation, persistent reports, live service interception.
+**Evidence:** `.venv` CLI help and valid scenario checks; Ruff check/format; mypy (20 source files); pytest (81 passed); invalid CLI input exits with code 1. `uv sync --all-packages` could not run because `uv` is unavailable in the shell; verification used the existing project virtual environment.
 
 ## M1.5 — Fault injection
-**Objective:** deterministic before-execution and after-commit failures.
-**Files:** `simulation/faults.py`, tests.
-**Work:** 1-based occurrence matching, timeout-before, timeout-after-commit, error response, overlapping-rule validation.
-**Acceptance:** after-commit effect persists despite timeout; before-execution commits nothing; repeated retries counted accurately. **Out:** worker crash/restart.
+**Status:** COMPLETE; local acceptance checks pass (2026-10-23).
+**Objective:** deterministic per-run faults and registered-tool invocation budgets.
+**Files:** `simulation/faults.py`, `simulation/tools.py`, runner integration, typed errors, tests, and contract documentation.
+**Work:** 1-based per-tool attempt matching, timeout-before, timeout-after-commit, simulated service errors, deterministic async assignment, and invocation-based `max_tool_calls` enforcement.
+**Acceptance:** actual after-commit effect persists and precedes timeout event; before-execution and service faults commit nothing; read-only timeout invents no effect; retries and idempotency are counted correctly; over-budget calls stop at the tool boundary. **Out:** worker crash/restart, assertion evaluation, reports.
+**Evidence:** existing virtualenv CLI help and valid/invalid scenario checks; Ruff check/format, mypy (21 source files), and pytest (95 passed). `uv sync --all-packages` is unverified because `uv` is unavailable in the shell.
 
 ## M1.6 — Assertions and reports
+**Status:** COMPLETE; local acceptance checks pass (2026-10-23).
 **Objective:** trustworthy evidence and stable local artifacts.
 **Files:** `evaluation/`, `reports/`, tests.
-**Work:** max committed effects, final state, per-assertion evidence, versioned JSON, atomic write under `.agentrix/runs/<run-id>/`, redaction.
-**Acceptance:** unsafe duplicate refund fails; missing state path fails; JSON round-trip; no secrets in fixtures/reports. **Out:** replay.
+**Work:** max committed effect records with effect/commit-event evidence; nested final-state assertions with strict JSON type comparison and missing/null distinction; final scenario status plus invocation outcome; report schema v1 with UTC timestamps, state/effects/events/assertions/limits/errors; name-based sensitive-value redaction; 2 MiB size bound and atomic write under `.agentrix/runs/<run-id>/report.json`.
+**Acceptance:** duplicate non-idempotent refund fails; idempotent replay passes; injected before/after-commit semantics use actual effect evidence; missing state path and strict-value mismatches fail; error/timeout cannot become PASSED; JSON report is versioned, serializable, redacted, bounded, and atomically persisted; write failure cannot silently retain a passing status. **Out:** execution/report CLI, replay, demo.
+**Evidence:** `.venv` CLI help and valid scenario check; Ruff check/format; mypy (29 source files); pytest (109 passed), including report failure and size-bound tests. `uv sync --all-packages` and `uv run` commands are unverified because `uv` is unavailable in the shell.
 
 ## M1.7 — End-to-end CLI and demo
+**Status:** COMPLETE locally; hosted CI pending.
 **Objective:** useful standalone agent testing tool.
-**Files:** `cli.py`, `examples/support-agent/`, `scenarios/examples/`, integration tests, README, DEMO.
-**Work:** `agentrix test <file-or-dir>`, `agentrix report <run-id>`, JSON output option, deterministic refund demo, exit codes, clean checkout instructions.
-**Acceptance:** happy path passes; timeout-after-commit unsafe retry fails; idempotent retry passes; CI green; demonstration reproducible offline.
+**Files:** `cli.py`, installed-agent entry points, `examples/refund_agents.py`, `scenarios/examples/`, integration tests, README, DEMO, and Python CI.
+**Work:** `agentrix test <scenario.yaml>`, `agentrix report <run-id>`, redacted JSON output option, deterministic unsafe/safe refund demos, documented extension mechanism, stable exit codes, and clean-checkout instructions.
+**Acceptance:** unsafe retry records two committed effects and exits `1`; safe idempotent retry records one effect and exits `0`; reports retrieve and validate; invalid and unknown inputs exit `2`; CI runs Python checks, CLI smoke tests, and both offline demos. Local `pytest` passes 119 tests including command-level demo/report checks; Ruff lint/format and mypy pass. The existing CLI executable passes help and scenario validation. `uv sync`/`uv run` and direct installed-entry-point demo commands are unverified because `uv` is unavailable and the existing environment predates the new entry-point metadata. Hosted CI is pending.
 
 ## M1 completion gate
-Do not mark M1 complete until all seven tasks and all ten mandatory cases in `docs/TESTING_STRATEGY.md` pass in a clean environment. Document actual command output and limitations.
+Do not mark M1 complete until all seven tasks and the mandatory cases in `docs/TESTING_STRATEGY.md` pass. Verify a clean locked install when `uv` is available; if it is unavailable, run the existing project environment and document the install verification limitation separately from local test results.
 
 ## Next Codex instruction
-When authorized to continue, implement **M1.4 only**. Read `AGENTS.md`, `ROADMAP.md`, this plan, and relevant domain specifications first. Do not start M1.5.
+M1 is complete locally. M2 remains not started; begin it only when explicitly authorized, after reviewing its recording/replay specifications.

@@ -60,3 +60,35 @@ M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/To
 - Designate private vulnerability reporting contact before public release.
 - Consider tonic/Prost only if measured needs justify replacing or supplementing the initial versioned HTTP/JSON worker protocol.
 - Define hosted/multi-tenant requirements only if a hosted product is approved.
+
+## ADR-012 — Strict Assertion Equality and Report Failure Semantics (2026-10-23)
+**Status:** Accepted for M1.6; applies to Python scenario assertions and local reports.
+
+### Context
+Scenario v1 assertions compare JSON-compatible values and use committed-effect evidence. Python's native equality considers `True == 1` and `1 == 1.0`, and missing object keys otherwise risk appearing identical to JSON `null`. Reports are mandatory M1.6 run artifacts, but local filesystems can reject writes or artifacts can exceed configured bounds.
+
+### Decision
+Use recursive type-strict JSON comparison: JSON booleans, integers, floats, strings, arrays, objects, and null are not coerced. A missing path has an explicit `observed_present: false` marker and fails even when the expected value is null. `max_tool_effects` counts only matching committed effect records and includes supporting effect IDs and commit-event IDs where available.
+
+Persist version-1 run reports atomically under `.agentrix/runs/<canonical-run-uuid>/report.json`, with a 2 MiB serialized artifact cap and default sensitive-field redaction. If persistence fails after a completed assertion evaluation, an otherwise `PASSED` or `FAILED` result becomes `ERROR`; pre-existing execution errors and timeouts remain primary and surface `report_error` separately. In-memory results are not redacted; persisted reports are.
+
+### Tradeoffs
+Strict integer/float distinction is predictable and avoids Python coercion surprises but means an integer `1` assertion does not match observed float `1.0`. Redaction is name-based and conservative, not a substitute for choosing safe scenario data or external artifact access controls. The size cap rejects large reports rather than truncating evidence. Final-state assertions rely on the final snapshot and do not claim event provenance where events lack state paths.
+
+### Milestone impact
+M1.6 adds evaluation and report modules, result status integration, and SDK report-path configuration. M1.7 remains responsible for the end-to-end execution/report CLI and demo; no execution command is added here.
+
+## ADR-013 — Installed Agent Entry Points for the CLI (2026-10-23)
+**Status:** Accepted for M1.7; applies to local CLI agent discovery.
+
+### Context
+The CLI needs to resolve `scenario.agent` to Python code without allowing scenarios to name arbitrary modules or expressions. SDK callers already have explicit in-process agent and tool registration; the standalone CLI needs an installable extension boundary that supports third-party packages.
+
+### Decision
+Use the Python package entry-point group `agentrix.agents`. Each entry point is named for the scenario's agent identifier and loads a synchronous registration callable receiving an `Agentrix` instance. The selected plugin registers the named agent through `app.register_agent()` and explicitly registers the simulated tools it needs. The CLI loads only the exact matching entry point; missing or duplicate names fail closed. YAML is never used as an import path.
+
+### Tradeoffs
+Installed agent code runs with the invoking user's privileges and is not sandboxed. This preserves the minimal Python SDK interface and third-party extensibility without a new plugin dependency, but CLI users must trust installed packages. Direct SDK registration is unchanged.
+
+### Milestone impact
+M1.7 includes the entry-point protocol, reference refund plugins, and CLI documentation. No change is made to M1.1–M1.6 execution or scenario schema v1.

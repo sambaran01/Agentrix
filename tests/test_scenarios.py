@@ -161,6 +161,19 @@ def test_accepts_supported_fault_behaviors(tmp_path: Path, behavior: str) -> Non
     assert scenario.simulation.faults[0].behavior == behavior
 
 
+def test_rejects_conflicting_faults_for_same_tool_attempt(tmp_path: Path) -> None:
+    contents = VALID_SCENARIO.replace(
+        "      behavior: timeout_after_commit\n",
+        "      behavior: timeout_after_commit\n"
+        "    - tool: refund_order\n"
+        "      occurrence: 1\n"
+        "      behavior: error_response\n",
+    )
+
+    with pytest.raises(ScenarioValidationError, match="conflicting fault rules"):
+        load_scenario(write_scenario(tmp_path, contents))
+
+
 @pytest.mark.parametrize(
     ("old", "new", "field"),
     [

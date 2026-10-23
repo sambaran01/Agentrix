@@ -8,6 +8,10 @@ dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7", "typer>=0.12,<1"]
 [project.scripts]
 agentrix = "agentrix.cli:main"
 
+[project.entry-points."agentrix.agents"]
+unsafe-refund = "agentrix.examples.refund_agents:register_unsafe_refund"
+safe-refund = "agentrix.examples.refund_agents:register_safe_refund"
+
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14"]
 build-backend = "uv_build"

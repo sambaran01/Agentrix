@@ -11,32 +11,22 @@
 - **Checkpoint:** persisted resumable workflow state (M3).
 
 ## M1 run lifecycle
-The eventual scenario lifecycle is `CREATED → RUNNING → PASSED | FAILED | ERROR | TIMED_OUT`. `FAILED` means assertions fail; `ERROR` means runner/infrastructure error; `TIMED_OUT` means the run limit is reached. `PASSED` and `FAILED` require assertion evaluation and are not produced by M1.3.
+The scenario lifecycle is `CREATED → RUNNING → PASSED | FAILED | ERROR | TIMED_OUT`. `FAILED` means a valid agent invocation completed but at least one assertion failed; `ERROR` means invocation or infrastructure error; `TIMED_OUT` means the run deadline was reached. `PASSED` requires a valid completed invocation and every configured assertion passing.
 
-M1.3 returns `INVOCATION_SUCCEEDED` when the registered agent returns a valid JSON object. This is an intermediate runner outcome, not a passed scenario: the scenario remains unresolved at `RUNNING` until M1.6 evaluates assertions, then maps to `PASSED` or `FAILED`. Agent exceptions, missing registrations, invalid contexts, and unsupported outputs return `ERROR`. No assertion results are fabricated.
+`ExecutionResult.status` is the final scenario status. `invocation_outcome` separately records `not_started`, `succeeded`, `error`, or `timed_out`, so successful invocation is never confused with scenario success. M1.6 evaluates each assertion against the actual final state, committed-effect ledger, and ordered events. Available evidence is evaluated for failed or timed-out invocations too, but matching assertions never upgrade those runs to `PASSED`. Missing agent/context is `ERROR` with `not_started`; invalid output and agent exceptions are `ERROR`; run deadlines are `TIMED_OUT`.
 
-M1.3 async timeouts use `asyncio.timeout` to request cooperative cancellation. Cancellation does not roll back or guarantee stopping external side effects; a coroutine that suppresses cancellation may finish after the deadline and is still classified `TIMED_OUT`, while one that never cooperates can keep the runner pending. Blocking code inside an async callable can prevent the event loop from delivering cancellation promptly. Synchronous agents run inline and cannot be forcibly stopped safely. If one completes after the deadline, the runner reports `TIMED_OUT` only after it returns, preserves a valid returned output, and notes that effects may already have occurred. The runner does not move sync work into an unmanaged thread or subprocess.
+Each run attempts to persist a redacted, schema-versioned JSON report under `.agentrix/runs/<run-id>/report.json`. Report persistence failure changes an otherwise `PASSED` or `FAILED` result to `ERROR`; execution errors/timeouts remain primary and expose the report failure separately. The SDK returns the report path only when atomic persistence succeeds.
 
-## Event envelope (proposed)
-```json
-{
-  "schema_version": 1,
-  "event_id": "uuid",
-  "run_id": "uuid",
-  "sequence": 7,
-  "type": "tool.effect_committed",
-  "timestamp": "2026-01-01T00:00:00Z",
-  "step_id": "step-1",
-  "invocation_id": "inv-1",
-  "attempt_id": "attempt-1",
-  "payload": {"tool": "refund_order", "effect_id": "effect-1"}
-}
-```
-Sequence number is authoritative for ordering inside a run. Timestamps are not an ordering guarantee. Persist schema version and redacted payloads.
+Async timeouts use `asyncio.timeout` to request cooperative cancellation. Cancellation does not roll back or guarantee stopping external side effects; a coroutine that suppresses cancellation may finish after the deadline and is still classified `TIMED_OUT`, while one that never cooperates can keep the runner pending. Blocking code inside an async callable or tool handler can prevent the event loop from delivering cancellation promptly. Synchronous agents and handlers run inline and cannot be forcibly stopped safely. If one completes after the deadline, the runner reports `TIMED_OUT` only after it returns, preserves valid output, and includes any simulation effects committed before return. The runner does not move sync work into an unmanaged thread or subprocess.
+
+## Event envelope
+The M1.5 in-memory event record contains `event_id`, `run_id`, monotonic `sequence`, `event_type`, `tool_name`, `invocation_id`, optional `attempt_id`, optional `effect_id`, optional idempotency key, and safe error metadata. Fault events identify the configured behavior; limit events include the invocation number and configured limit. It has no persisted envelope or timestamp yet. Sequence number is authoritative for ordering inside a run; later serialized event formats must be versioned and redact payloads.
 
 ## Typical tool sequence
 `tool.invoked → tool.attempt_started → [tool.effect_committed] → tool.response | tool.error`.
-`timeout_after_commit` emits effect before timeout error. A second retry has a distinct attempt ID and potentially a distinct effect ID.
+Before-execution timeouts and simulated service errors terminate at `tool.error` without invoking the handler. `timeout_after_commit` emits any actual effect before timeout error and no success response. A retry has a distinct attempt ID and may create a second effect unless the simulated provider recognizes the same idempotency key.
+
+`max_tool_calls` counts invocations at the registered tool boundary, not handler attempts. Every request through that boundary consumes budget, including failures, injected faults, and idempotent replays. An over-limit request gets an invocation plus a limit error and no attempt; direct external calls are unobserved and outside this limit.
 
 ## M3 workflow lifecycle
 States: `CREATED`, `QUEUED`, `RUNNING`, `WAITING`, `RETRYING`, `COMPLETED`, `FAILED`, `CANCELLED`.

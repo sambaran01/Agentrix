@@ -1,32 +1,27 @@
 # Simulation and fault injection
 
-## M1 design
-The M1 simulator remains a Python-local component, separate from the future Rust durable coordinator. It is an isolated, in-memory state store plus registered typed tool handlers. Each test run receives a deep copy of initial state. Handlers receive validated arguments and an execution context; they return a response and may append committed effects through a controlled ledger API.
+## M1.4–M1.5 simulator contract
+The simulator is a Python-local component, separate from the future Rust durable coordinator. `Agentrix.run()` deep-copies `scenario.simulation.initial_state` into a fresh in-memory session. Tool handlers are explicitly registered in Python with strict Pydantic argument models; scenario YAML never supplies executable handlers.
 
-## Required accounting
-Maintain separate records for:
-- Invocation (agent intent)
-- Attempt (dispatch)
-- Effect commit (accepted state mutation)
-- Response/error delivered to caller
+Agents call tools through `await context.tools.call(name, **arguments)` or, from a synchronous agent, `context.tools.call_sync(name, **arguments)`. A handler receives validated arguments and a per-attempt context containing a deep state snapshot. It returns a JSON object for read-only behavior or a `ToolOutcome` with effect proposals. Handlers do not mutate the session store directly.
 
-Effects need stable `effect_id`, tool name, invocation/attempt IDs, idempotency key if present, and structured state change metadata.
+The runner validates the response, effect metadata, and all state-update paths before applying changes. A commit replaces state and appends effect records with their matching `tool.effect_committed` events; validation or handler errors leave both state and ledger unchanged. This is in-memory atomicity within one session, not crash durability.
 
-## Fault schedule
-Match by tool and 1-based attempt occurrence. Fault application must be deterministic and documented:
-- `timeout_before_execution`: skip handler and effect; raise timeout.
-- `timeout_after_commit`: execute handler and commit its effect, then suppress success response and raise timeout.
-- `error_response`: fail before handler, no effect.
-Reject ambiguous overlapping rules.
+## Accounting and ordering
+Each call records an invocation. A handler attempt starts only after tool lookup, argument validation, and idempotency-cache lookup; invalid arguments, unknown tools, and cache hits therefore have no attempt. Each configured fault applies to one 1-based per-tool attempt occurrence, and injected before-execution/service faults still count as attempts. Sequence numbers, not timestamps, define run-local event ordering.
 
-## Idempotency models
-A non-idempotent refund handler commits on each successful dispatch; an idempotent handler keys by `(tool, idempotency_key)` and returns the prior outcome without another commit. Tests must demonstrate both. A timeout does not imply rollback.
+`timeout_before_execution` records invocation and attempt, skips the handler, and emits `tool.error` with `injected_timeout`; it cannot commit an effect. `error_response` has the same ordering but emits `simulated_service_error`. `timeout_after_commit` runs the handler and commits only its actual successful outcome, including any effect events, before emitting `tool.error` with `injected_timeout`; it suppresses `tool.response`. A failing handler produces its ordinary error without a synthetic effect or an injected after-commit timeout. A successful read-only handler produces no effect before its timeout. Fault occurrence counters reset per run; async attempt assignment follows the serialized lock order.
 
-## RAG simulation (M2+)
-Expose retrieval results as tool responses with document IDs, ranks, metadata, and controlled irrelevant/empty results. Do not embed a vector database into the core simulator.
+Each committed effect records a unique `effect_id`, `run_id`, tool name, invocation and attempt IDs, optional idempotency key, structured metadata, and the sequence of its `tool.effect_committed` event. Invocations, attempts, read-only calls, and idempotent replays do not count as effects.
 
-## Isolation and limits
-No scenario-provided executable code; no uncontrolled network from registered simulator tools. Cap run time, tool calls, serialized payload size, and event count. A plain callable agent may still make unregistered external calls; report that limitation until isolation is enforced.
+## Reference tools and idempotency
+`register_reference_tools()` adds deterministic `lookup_order` and `refund_order` handlers. Lookup returns the order without an effect. Refund requires an existing paid order, sets `refunded`, increments `refund_count`, and records one effect. The default refund registration is non-idempotent: each accepted call can commit another effect even when `refunded` is already true.
 
-## Tests
-State reset; attempt occurrence; fault overlap rejection; after-commit ordering; duplicate-effect detection; idempotency key behavior; no-effect before-execution timeout; handler exceptions.
+With `idempotent_refunds=True`, a non-empty key is scoped by tool name and run. Reusing it with the same validated arguments returns the original output without another attempt or effect. Reusing it with different arguments fails with `idempotency_key_conflict`; different keys represent distinct requests. Keys and cached results do not cross runs.
+
+## Concurrency and limits
+Async tool calls in one run are serialized with an `asyncio.Lock` on the run's event loop. Synchronous calls run inline on the owning runner thread and are rejected while an async tool call is active. The session is not thread-safe and does not promise cross-thread access. A synchronous handler cannot be forcibly stopped when the scenario timeout expires. Cooperative cancellation of an async agent does not prove that arbitrary external effects stopped.
+
+`max_tool_calls` counts boundary invocations, including successful, invalid, unknown, idempotent-replay, and faulted requests. A request beyond the limit records `tool.invoked` followed by `tool.error` with `tool_call_limit_exceeded`, and does not start an attempt. This bounds only calls through the registered tool interface. There is no network interception: agent code can still make unregistered external calls, which remain outside the limit. Registered handlers are Python code and must remain local and deterministic. M1.6 evaluates assertions against the actual final state and committed-effect ledger, then persists a bounded, redacted report atomically. Scenario status remains `ERROR` or `TIMED_OUT` if invocation did not complete successfully, regardless of matching assertions.
+
+RAG tool simulation is M2+; do not add a vector database to the core simulator.

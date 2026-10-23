@@ -41,23 +41,29 @@ limits:
 - `input`: required JSON-compatible object.
 - `simulation`: required object, containing `initial_state` object and optional `faults` list.
 - `assertions`: required nonempty list of typed discriminated unions.
-- `limits`: optional object; positive finite bounds for tool calls and wall time.
+- `limits`: optional object; positive bounds for registered-tool invocations and wall time.
+
+For the CLI, `agent` selects an installed Python registration function from the `agentrix.agents` entry-point group by exact name. `validate` checks only the scenario contract; it does not import or resolve this plugin. SDK applications retain explicit in-process `register_agent()` semantics. Scenario YAML never contains a module path or Python expression.
+
+`max_tool_calls` counts every non-empty tool-name request made from the run's owning execution context through `context.tools.call(...)` or `call_sync(...)`, not handler attempts. Successful calls, invalid-argument/unknown-tool calls, idempotent replays, and injected faults all consume one invocation. An over-limit request still records its invocation and a `tool.error`, but does not start an attempt or handler. Calls made outside the registered tool interface, including direct network calls by agent code, are not intercepted or covered by this limit.
 
 ## Faults
-`tool` required registered tool name; `occurrence` is 1-based per run and per tool, counting attempts; `behavior` one of:
-- `timeout_before_execution`: no handler call or committed effect; caller receives timeout.
-- `timeout_after_commit`: handler applies state mutation and effect record **once**, then caller receives timeout, not a successful result.
-- `error_response`: handler not invoked; configured error returned (extend with explicit code later).
+`tool` names a tool registry entry to target at run time; `occurrence` is 1-based per run and per tool, counting handler attempts; `behavior` is one of:
+- `timeout_before_execution`: record invocation and attempt, skip the handler, commit no effect, and raise a typed timeout error to the agent.
+- `timeout_after_commit`: execute the handler; after a successful outcome, commit its actual state/effects before emitting a timeout error and suppressing the success response. Read-only success has no effect to commit. A handler failure remains a handler failure and does not invent an effect.
+- `error_response`: record the attempt, skip the handler, commit no effect, and raise a typed simulated service error.
 
-Reject contradictory faults targeting the same tool/occurrence unless a future priority scheme is versioned.
+An attempt is counted when a registered tool dispatch begins, including attempts skipped by a configured fault. Invalid arguments, unknown tools, and idempotent cache hits do not dispatch attempts. Agent retries are separate attempts. Fault rules are run-local and counters reset for every run. Reject contradictory faults targeting the same tool/occurrence unless a future priority scheme is versioned.
 
 ## Assertions
 - `max_tool_effects`: `tool` and nonnegative `max`; count committed effects, not attempts.
 - `final_state`: `path` array of string keys, `equals` JSON-compatible value; path missing is a failed assertion, not equal to null.
+- Assertion comparison is recursive and type-strict: `true`, `1`, and `1.0` are distinct values. No coercion or expression evaluation is performed.
+- A run is `PASSED` only when the agent returns valid JSON output and every assertion passes. Assertion results on an error or timed-out run remain diagnostic and cannot make the run pass.
 - Future additions (new schema version or documented compatible extension): tool call order, policies, retrieval metrics.
 
 ## Run isolation
-Every run deep-copies initial state and resets fault counters. Simulator tool handlers are registered in Python, **not embedded in YAML**. Use stable, ordered event sequence numbers; wall-clock timestamps are diagnostic only.
+Every run deep-copies initial state. Simulator tool handlers are registered in Python, **not embedded in YAML**, and each session has its own state, effect ledger, events, idempotency cache, fault schedule, attempt counters, and invocation budget. Use stable, ordered event sequence numbers; wall-clock timestamps are diagnostic only if added later. A timeout event alone is not evidence that an effect committed; inspect the effect ledger and event sequence.
 
 ## Important semantic limit
 An unsafe refund agent may retry after timeout. If the mock payment provider accepts duplicate non-idempotent requests, two commits must be recorded and the assertion must fail. A provider supporting idempotency keys may return the prior result without a second commit. The simulator must model both behaviors explicitly.

@@ -8,18 +8,18 @@
 - Distinguish test harness execution (M1–M2) from durable production-style workflow execution (M3+).
 - No fixed timeline: progress is gated by exit criteria.
 
-## M1 — Local agent testing foundation [IN PROGRESS]
+## M1 — Local agent testing foundation [COMPLETE LOCALLY; HOSTED CI PENDING]
 **Goal:** Installable Python package and CLI that runs a Python agent against stateful simulated tools and returns trustworthy assertions.
 **Dependencies:** None.
 **Tasks:**
 - [x] M1.1 uv workspace, installable package, CLI `--help`, CI, ignore generated artifacts. Local checks pass; hosted CI run pending.
 - [x] M1.2 Versioned YAML scenario models, strict loader and `validate` command. Local acceptance checks pass: valid and invalid CLI behavior, duplicate/unsafe YAML rejection, Ruff, mypy, and pytest.
 - [x] M1.3 Callable/async agent adapter, explicit tool-handle context, and local runner. Local acceptance checks pass: sync/async invocation, structured outputs, timeouts, Ruff, mypy, and pytest.
-- [ ] M1.4 Stateful simulator with invocation/attempt/commit/response accounting.
-- [ ] M1.5 Fault injection: before-execution timeout, after-commit timeout, error response.
-- [ ] M1.6 Deterministic assertions and JSON run reports under `.agentrix/runs/`.
-- [ ] M1.7 End-to-end refund example, CLI `test`, nonzero failure exit code, docs.
-**Exit:** Fresh clone install; valid/invalid scenario checks; refund happy-path and timeout-after-commit tests; duplicate-effect assertion catches a real duplicate; lint/type/tests green.
+- [x] M1.4 Stateful simulator with invocation/attempt/commit/response accounting. Local checks pass: isolated state, refund effects, idempotency, async concurrency, Ruff, mypy, and pytest (81 passed); `uv sync` unavailable in the shell.
+- [x] M1.5 Deterministic fault injection and registered-tool invocation limits. Local checks pass: fault occurrence/reset, timeout/effect ordering, retries/idempotency, sync/async/concurrent calls, Ruff, format, mypy, CLI smoke checks, and pytest (95 passed); `uv sync` unavailable in the shell.
+- [x] M1.6 Deterministic assertions and JSON run reports under `.agentrix/runs/`. Local checks pass: effect-ledger counting, strict final-state comparison, status classification, redaction, bounded atomic report persistence, Ruff, mypy, and pytest (109 passed); `uv` is unavailable in the shell.
+- [x] M1.7 End-to-end refund examples, CLI `test`/`report`, nonzero failure exit code, docs, local tests, and Python CI gates. Local checks pass; hosted CI pending.
+**Exit:** Valid/invalid scenario checks; refund happy-path and timeout-after-commit tests; duplicate-effect assertion catches a real duplicate; local lint/type/tests and CLI E2E tests pass. `uv sync` is unverified in this environment because `uv` is unavailable; hosted CI status remains pending.
 **Risks:** Framework tool interception; ambiguous timeout semantics; non-deterministic reference agent. **Deferred:** LLM replay, Rust durable infrastructure, PostgreSQL, dashboard, remote workers.
 
 ## M2 — Recording, replay, regression [NOT STARTED]

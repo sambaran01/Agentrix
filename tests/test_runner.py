@@ -12,7 +12,7 @@ from agentrix.adapters import (
     DuplicateAgentError,
     InvalidAgentError,
 )
-from agentrix.runner import ExecutionContext, RunStatus
+from agentrix.runner import ExecutionContext, InvocationOutcome, RunStatus
 from agentrix.scenarios import Scenario, load_scenario
 
 
@@ -30,7 +30,7 @@ def scenario_with_agent(agent: str = "support-agent", timeout: float = 1) -> Sce
     )
 
 
-def test_sync_agent_execution_returns_intermediate_success() -> None:
+def test_sync_agent_execution_returns_passed_scenario() -> None:
     app = Agentrix()
 
     def agent(
@@ -41,7 +41,8 @@ def test_sync_agent_execution_returns_intermediate_success() -> None:
     app.register_agent("support-agent", agent)
     result = asyncio.run(app.run(scenario_with_agent()))
 
-    assert result.status is RunStatus.INVOCATION_SUCCEEDED
+    assert result.status is RunStatus.PASSED
+    assert result.invocation_outcome is InvocationOutcome.SUCCEEDED
     assert result.output == {"reply": "hello", "run_id": str(result.run_id)}
     assert result.error is None
 
@@ -58,7 +59,7 @@ def test_async_agent_execution() -> None:
     app.register_agent("support-agent", agent)
     result = asyncio.run(app.run(scenario_with_agent()))
 
-    assert result.status is RunStatus.INVOCATION_SUCCEEDED
+    assert result.status is RunStatus.PASSED
     assert result.output == {"reply": "hello"}
 
 
@@ -307,7 +308,7 @@ def test_agent_input_mutation_does_not_change_validated_scenario() -> None:
     assert scenario.input == {"message": "hello"}
 
 
-def test_successful_invocation_is_not_a_passed_scenario() -> None:
+def test_successful_invocation_can_fail_scenario_assertions() -> None:
     app = Agentrix()
 
     def agent(
@@ -316,10 +317,19 @@ def test_successful_invocation_is_not_a_passed_scenario() -> None:
         return {"ok": True}
 
     app.register_agent("support-agent", agent)
-    result = asyncio.run(app.run(scenario_with_agent()))
+    scenario = Scenario.model_validate(
+        {
+            **scenario_with_agent().model_dump(exclude_none=True),
+            "assertions": [
+                {"type": "final_state", "path": ["missing"], "equals": None}
+            ],
+        }
+    )
+    result = asyncio.run(app.run(scenario))
 
-    assert result.status is RunStatus.INVOCATION_SUCCEEDED
-    assert result.status is not RunStatus.PASSED
+    assert result.status is RunStatus.FAILED
+    assert result.invocation_outcome is InvocationOutcome.SUCCEEDED
+    assert result.assertions[0].passed is False
 
 
 def test_runner_accepts_scenario_from_yaml_loader() -> None:
@@ -337,7 +347,7 @@ def test_runner_accepts_scenario_from_yaml_loader() -> None:
     scenario = scenario.model_copy(update={"agent": "support-agent"})
     result = asyncio.run(app.run(scenario))
 
-    assert result.status is RunStatus.INVOCATION_SUCCEEDED
+    assert result.status is RunStatus.FAILED
     assert result.scenario_id == scenario.id
 
 
@@ -386,5 +396,5 @@ def test_sync_agent_can_return_an_awaitable() -> None:
     app.register_agent("support-agent", agent)
     result = asyncio.run(app.run(scenario_with_agent()))
 
-    assert result.status is RunStatus.INVOCATION_SUCCEEDED
+    assert result.status is RunStatus.PASSED
     assert result.output == {"ok": True}

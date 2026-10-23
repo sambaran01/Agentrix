@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol
 
-from agentrix.scenarios.models import JsonObject
+from agentrix.scenarios.models import JsonObject, JsonValue
 
 type AgentOutput = JsonObject
 
@@ -18,13 +18,56 @@ class ToolHandle(Protocol):
     ) -> AgentOutput | Awaitable[AgentOutput]: ...
 
 
+class ToolAccess(Protocol):
+    """Explicit async and sync interfaces exposed to agent callables."""
+
+    async def call(
+        self,
+        name: str,
+        /,
+        *,
+        idempotency_key: str | None = None,
+        **arguments: JsonValue,
+    ) -> AgentOutput: ...
+
+    def call_sync(
+        self,
+        name: str,
+        /,
+        *,
+        idempotency_key: str | None = None,
+        **arguments: JsonValue,
+    ) -> AgentOutput: ...
+
+
+class ToolAccessUnavailableError(RuntimeError):
+    """Raised when a context was created without a simulation session."""
+
+
+class _UnavailableToolAccess:
+    async def call(
+        self, name: str, /, *, idempotency_key: str | None = None, **arguments: object
+    ) -> AgentOutput:
+        raise ToolAccessUnavailableError(
+            "No simulation tool session is attached to this context."
+        )
+
+    def call_sync(
+        self, name: str, /, *, idempotency_key: str | None = None, **arguments: object
+    ) -> AgentOutput:
+        raise ToolAccessUnavailableError(
+            "No simulation tool session is attached to this context."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionContext:
-    """Immutable run metadata and explicitly supplied tool handles."""
+    """Immutable run metadata, legacy handles, and explicit tool access."""
 
     run_id: str
     agent_name: str
     tool_handles: Mapping[str, ToolHandle] = field(default_factory=dict)
+    tools: ToolAccess = field(default_factory=_UnavailableToolAccess)
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -40,4 +83,8 @@ class ExecutionContext:
             for name, handle in handles.items()
         ):
             raise ValueError("tool_handles must map non-empty names to callables")
+        if not callable(getattr(self.tools, "call", None)) or not callable(
+            getattr(self.tools, "call_sync", None)
+        ):
+            raise ValueError("tools must provide call and call_sync methods")
         object.__setattr__(self, "tool_handles", MappingProxyType(handles))

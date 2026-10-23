@@ -22,5 +22,24 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy packages/python-sdk/src
-      - run: uv run pytest
       - run: uv run agentrix --help
+      - run: uv run agentrix validate scenarios/examples/refund-safe.yaml
+      - run: uv run pytest tests/test_cli_e2e.py
+      - name: Exercise installed CLI refund demos
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run agentrix test scenarios/examples/refund-safe.yaml --runs-dir .agentrix/runs
+          if unsafe_output=$(uv run agentrix test scenarios/examples/refund-unsafe.yaml --runs-dir .agentrix/runs 2>&1); then
+            printf '%s\n' "$unsafe_output"
+            echo "Unsafe refund scenario unexpectedly passed." >&2
+            exit 1
+          else
+            unsafe_status=$?
+            printf '%s\n' "$unsafe_output"
+            test "$unsafe_status" -eq 1
+          fi
+          run_id=$(printf '%s\n' "$unsafe_output" | sed -n 's/^Run ID: //p' | head -n 1)
+          test -n "$run_id"
+          uv run agentrix report "$run_id" --runs-dir .agentrix/runs
+      - run: uv run pytest

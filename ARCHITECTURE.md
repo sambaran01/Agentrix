@@ -33,13 +33,13 @@ flowchart TD
 ```
 
 ## M1 target data flow
-This is the planned M1 end state. M1.3 currently stops after invoking a registered callable and validating its JSON-object output; simulator, fault, assertion, and report steps below are later M1 work.
+M1.6 implements the local SDK path: it invokes registered callables through explicit in-memory simulated tools, applies per-run fault rules and invocation limits, evaluates assertions against actual state/effect evidence, and writes a redacted versioned JSON report. M1.7 exposes this path through `agentrix test` and `agentrix report`, with installed-agent entry points and offline refund demonstrations.
 
 1. CLI loads YAML with size limits and strict schema validation.
 2. Agent registry resolves a callable/async callable.
-3. Runner creates a fresh simulator state and deterministic fault counters.
-4. Agent calls explicitly registered tool handles; simulator records attempts, commits, and responses.
-5. Runner evaluates assertions against committed effects and final state.
+3. Runner creates a fresh simulator state for every run.
+4. Agent calls explicitly registered tool handlers; simulator records invocations, attempts, commits, and responses.
+5. Runner applies scenario faults, then evaluates assertions against committed effects and final state.
 6. Runner writes an atomic, versioned JSON report to `.agentrix/runs/<run-id>/`.
 7. CLI emits summary and machine-readable exit status.
 
