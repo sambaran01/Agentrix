@@ -152,3 +152,23 @@ async fn malformed_payload_and_invalid_worker_id_are_rejected_without_internal_d
     assert!(!invalid_id.1.to_string().contains("postgres"));
     database.cleanup().await;
 }
+
+#[tokio::test]
+async fn worker_payload_limit_rejects_oversized_request_bodies() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let oversized_body = vec![b'x'; 2 * 1024 * 1024 + 1];
+    let response = router
+        .oneshot(
+            Request::post("/v1/workers/register")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(oversized_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    database.cleanup().await;
+}

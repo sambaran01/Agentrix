@@ -620,6 +620,9 @@ async fn wait_for_workflow_status(
 }
 
 fn worker_binary_path() -> PathBuf {
+    if let Some(configured) = std::env::var_os("AGENTRIX_WORKER_BINARY") {
+        return PathBuf::from(configured);
+    }
     let current = std::env::current_exe().unwrap();
     let debug_dir = current.parent().unwrap().parent().unwrap();
     debug_dir.join(format!("agentrix-worker{}", std::env::consts::EXE_SUFFIX))

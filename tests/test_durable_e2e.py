@@ -26,6 +26,430 @@ import pytest
 
 DATABASE_URL = os.environ.get("AGENTRIX_DURABLE_TEST_DATABASE_URL")
 M45_ACCEPTANCE_REQUIRED = os.environ.get("AGENTRIX_M45_ACCEPTANCE_REQUIRED") == "1"
+M46_POSTGRES_CONTAINER = os.environ.get("AGENTRIX_M46_PG_CONTAINER")
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None or M46_POSTGRES_CONTAINER is None,
+    reason=("requires the M4.6 disposable loopback PostgreSQL container runner"),
+)
+def test_disposable_postgres_restart_recovers_active_python_workflow(
+    tmp_path: Path,
+) -> None:
+    """Restart only the task-owned container while an independent worker runs."""
+    assert DATABASE_URL is not None
+    assert M46_POSTGRES_CONTAINER is not None
+    database = urlparse(DATABASE_URL)
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert database.path.lstrip("/").lower().startswith("agentrix_test")
+    assert M46_POSTGRES_CONTAINER.startswith("agentrix-m46-")
+    pytest.importorskip("psycopg")
+    httpx = pytest.importorskip("httpx")
+
+    container = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            "{{.Config.Image}} {{.State.Status}}",
+            M46_POSTGRES_CONTAINER,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert container.returncode == 0
+    assert container.stdout.strip().startswith("pgvector/pgvector:pg18")
+    assert container.stdout.strip().endswith("running")
+    port_mapping = subprocess.run(
+        ["docker", "port", M46_POSTGRES_CONTAINER, "5432/tcp"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert port_mapping.returncode == 0
+    assert all(
+        entry.startswith("127.0.0.1:")
+        for entry in port_mapping.stdout.splitlines()
+        if entry.strip()
+    )
+
+    import psycopg
+
+    schema_name = f"agentrix_m46_pg_restart_{uuid4().hex[:12]}"
+    isolated_url = _schema_database_url(DATABASE_URL, schema_name)
+    token = "m46-postgres-restart-worker-token-with-32-bytes"
+    worker_id = uuid4()
+    server = _CoordinatorProcess(
+        _coordinator_binary(), isolated_url, tmp_path / "m46-pg-restart-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log: _SanitizedProcessLog | None = None
+    recovery_worker: subprocess.Popen[bytes] | None = None
+    recovery_worker_log: _SanitizedProcessLog | None = None
+    schema_created = False
+    try:
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(f'CREATE SCHEMA "{schema_name}"')
+        schema_created = True
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist="python.agent.delay",
+            extra_environment={
+                "AGENTRIX_DATABASE_POOL_SIZE": "8",
+                "AGENTRIX_DATABASE_OPERATION_TIMEOUT_SECS": "5",
+            },
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        assert executable.is_file()
+
+        def start_python_worker(
+            selected_worker_id: UUID, log_path: Path
+        ) -> tuple[subprocess.Popen[bytes], _SanitizedProcessLog]:
+            process = subprocess.Popen(
+                [
+                    str(executable),
+                    "worker",
+                    "start",
+                    "--app",
+                    "benchmarks.distributed.workers:build_distributed_stress_registry",
+                ],
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(
+                        filter(
+                            None,
+                            (
+                                str(Path(__file__).resolve().parents[1]),
+                                os.environ.get("PYTHONPATH"),
+                            ),
+                        )
+                    ),
+                    "AGENTRIX_WORKER_ID": str(selected_worker_id),
+                    "AGENTRIX_COORDINATOR_URL": server.base_url,
+                    "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                    "AGENTRIX_WORKER_MAX_CONCURRENCY": "1",
+                    "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                    "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                    "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                    "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "30",
+                    "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+                    "AGENTRIX_DIAGNOSTICS_ENABLED": "true",
+                    "AGENTRIX_OTEL_EXPORTER": "none",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            assert process.stdout is not None
+            log = _SanitizedProcessLog(
+                process.stdout,
+                log_path,
+                secrets=(DATABASE_URL, isolated_url, token),
+            )
+            return process, log
+
+        worker, worker_log = start_python_worker(
+            worker_id, tmp_path / "m46-pg-restart-worker.log"
+        )
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
+
+        async def submit_and_wait_for_handler() -> tuple[UUID, UUID]:
+            from agentrix.durable import AsyncDurableClient
+            from agentrix.durable.models import (
+                DurableRetryPolicy,
+                DurableStepInput,
+                HandlerRetrySafety,
+            )
+
+            async with AsyncDurableClient(server.base_url) as client:
+                workflow = await client.create_workflow(
+                    name="m46-postgres-restart-during-handler",
+                    steps=[
+                        DurableStepInput(
+                            name="durable-delay",
+                            handler_id="python.agent.delay",
+                            input={"duration_ms": 12_000, "value": "pg-restart"},
+                            retry_policy=DurableRetryPolicy(
+                                max_attempts=2,
+                                initial_delay_ms=50,
+                                max_delay_ms=50,
+                                handler_safety=HandlerRetrySafety.PURE,
+                            ),
+                        )
+                    ],
+                )
+                step = (await client.list_steps(workflow.id))[0]
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    attempts = await client.list_attempts(workflow.id, step.id)
+                    if attempts and attempts[0].handler_started_at is not None:
+                        return workflow.id, step.id
+                    await asyncio.sleep(0.05)
+                raise AssertionError(
+                    "Python handler never reached its persisted started boundary"
+                )
+
+        workflow_id, step_id = asyncio.run(submit_and_wait_for_handler())
+        restart = subprocess.run(
+            ["docker", "restart", "--time", "1", M46_POSTGRES_CONTAINER],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert restart.returncode == 0, "task-owned PostgreSQL restart failed"
+        restarted_mapping = subprocess.run(
+            ["docker", "port", M46_POSTGRES_CONTAINER, "5432/tcp"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert restarted_mapping.returncode == 0
+        assert restarted_mapping.stdout.strip() == port_mapping.stdout.strip(), (
+            "disposable PostgreSQL restart changed its loopback port mapping"
+        )
+
+        deadline = time.monotonic() + 30
+        postgres_ready = False
+        while time.monotonic() < deadline:
+            try:
+                with psycopg.connect(DATABASE_URL, connect_timeout=1) as connection:
+                    connection.execute("SELECT 1")
+                postgres_ready = True
+                break
+            except psycopg.Error:
+                time.sleep(0.1)
+        if not postgres_ready:
+            state = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    (
+                        "{{.State.Status}} exit={{.State.ExitCode}} "
+                        "error={{json .State.Error}} "
+                        "ports={{json .NetworkSettings.Ports}}"
+                    ),
+                    M46_POSTGRES_CONTAINER,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            mapping = subprocess.run(
+                ["docker", "port", M46_POSTGRES_CONTAINER, "5432/tcp"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            logs = subprocess.run(
+                ["docker", "logs", "--tail", "30", M46_POSTGRES_CONTAINER],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            password = database.password or ""
+            safe_logs = (logs.stdout + logs.stderr).replace(password, "[REDACTED]")
+            safe_logs = safe_logs.replace(DATABASE_URL, "[REDACTED_DSN]")
+            raise AssertionError(
+                "PostgreSQL did not reconnect within 30 seconds; "
+                f"connection_error=ConnectionTimeout; state={state.stdout.strip()}; "
+                f"published_port={mapping.stdout.strip()}; logs={safe_logs[-4000:]}"
+            )
+
+        recovery_worker_id = uuid4()
+        recovery_worker, recovery_worker_log = start_python_worker(
+            recovery_worker_id, tmp_path / "m46-pg-recovery-worker.log"
+        )
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [recovery_worker],
+            expected_worker_ids={recovery_worker_id},
+        )
+
+        async def inspect_recovered_workflow() -> None:
+            from agentrix.durable import AsyncDurableClient
+            from agentrix.durable.errors import (
+                CoordinatorApiError,
+                CoordinatorTimeoutError,
+                CoordinatorUnavailableError,
+            )
+            from agentrix.durable.models import AttemptStatus, WorkflowStatus
+
+            async with AsyncDurableClient(server.base_url) as client:
+                deadline = time.monotonic() + 45
+                workflow = None
+                while time.monotonic() < deadline:
+                    try:
+                        workflow = await client.get_workflow(workflow_id)
+                    except (
+                        httpx.HTTPError,
+                        CoordinatorUnavailableError,
+                        CoordinatorTimeoutError,
+                    ):
+                        await asyncio.sleep(0.1)
+                        continue
+                    except CoordinatorApiError as error:
+                        if error.status_code not in {502, 503, 504}:
+                            raise
+                        await asyncio.sleep(0.1)
+                        continue
+                    if workflow.status in {
+                        WorkflowStatus.COMPLETED,
+                        WorkflowStatus.FAILED,
+                        WorkflowStatus.CANCELLED,
+                    }:
+                        break
+                    await asyncio.sleep(0.1)
+                assert workflow is not None
+                if workflow.status is not WorkflowStatus.COMPLETED:
+                    try:
+                        diagnostic_attempts = await client.list_attempts(
+                            workflow_id, step_id
+                        )
+                    except Exception as error:
+                        attempt_summary = f"unavailable ({type(error).__name__})"
+                    else:
+                        attempt_summary = [
+                            {
+                                "attempt_number": attempt.attempt_number,
+                                "status": attempt.status.value,
+                                "fencing_token": attempt.fencing_token,
+                                "error_code": attempt.error_code,
+                            }
+                            for attempt in diagnostic_attempts
+                        ]
+                    with psycopg.connect(isolated_url, connect_timeout=5) as connection:
+                        database_attempts = connection.execute(
+                            "SELECT attempt_number, status, worker_id::text, "
+                            "fencing_token, round(EXTRACT(EPOCH FROM "
+                            "(lease_expires_at - clock_timestamp())) * 1000)::integer "
+                            "FROM workflow_step_attempts WHERE workflow_run_id = %s "
+                            "ORDER BY attempt_number",
+                            (workflow_id,),
+                        ).fetchall()
+                        database_workers = connection.execute(
+                            "SELECT worker_id::text, lifecycle_status, "
+                            "registration_generation, "
+                            "round(EXTRACT(EPOCH FROM "
+                            "(lease_expires_at - clock_timestamp())) * 1000)::integer "
+                            "FROM worker_registrations ORDER BY worker_id"
+                        ).fetchall()
+                    worker_log_text = (
+                        tmp_path / "m46-pg-restart-worker.log"
+                    ).read_text(encoding="utf-8", errors="replace")[-3000:]
+                    recovery_log_text = (
+                        tmp_path / "m46-pg-recovery-worker.log"
+                    ).read_text(encoding="utf-8", errors="replace")[-3000:]
+                    raise AssertionError(
+                        "workflow did not recover after PostgreSQL restart: "
+                        f"status={workflow.status.value}, attempts={attempt_summary}, "
+                        f"database_attempts={database_attempts}, "
+                        f"database_workers={database_workers}, "
+                        f"worker_exit={worker.returncode if worker else None}, "
+                        "recovery_worker_exit="
+                        f"{recovery_worker.returncode if recovery_worker else None}, "
+                        f"coordinator_log={server._logs()[-2000:]}, "
+                        f"worker_log={worker_log_text}, "
+                        f"recovery_worker_log={recovery_log_text}"
+                    )
+                results = await client.list_results(workflow_id)
+                assert len(results) == 1
+                attempts = await client.list_attempts(workflow_id, step_id)
+                assert 1 <= len(attempts) <= 2
+                final_attempt = attempts[-1]
+                assert final_attempt.status is AttemptStatus.SUCCEEDED
+                assert final_attempt.worker_id in {worker_id, recovery_worker_id}
+                assert results[0].output == {
+                    "worker_id": str(final_attempt.worker_id),
+                    "attempt_number": final_attempt.attempt_number,
+                    "value": "pg-restart",
+                }
+                assert all(
+                    newer.fencing_token > older.fencing_token
+                    for older, newer in zip(attempts, attempts[1:], strict=False)
+                )
+                events = await client.list_events(workflow_id, limit=100)
+                assert (
+                    sum(
+                        event.event_type == "step.completed"
+                        and event.step_id == step_id
+                        for event in events
+                    )
+                    == 1
+                )
+                timeline = await client.get_workflow_timeline(workflow_id, limit=100)
+                assert any(
+                    entry.source == "workflow_event" for entry in timeline.entries
+                )
+                assert any(
+                    entry.source == "attempt_record" for entry in timeline.entries
+                )
+
+        asyncio.run(inspect_recovered_workflow())
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        if worker_log is not None:
+            worker_log.close()
+        if recovery_worker is not None and recovery_worker.poll() is None:
+            recovery_worker.terminate()
+        if recovery_worker is not None:
+            try:
+                recovery_worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                recovery_worker.kill()
+                recovery_worker.wait(timeout=5)
+        if recovery_worker_log is not None:
+            recovery_worker_log.close()
+        server.stop()
+        state = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                M46_POSTGRES_CONTAINER,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if state.returncode == 0 and state.stdout.strip() != "running":
+            subprocess.run(
+                ["docker", "start", M46_POSTGRES_CONTAINER],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        if schema_created:
+            try:
+                with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+                    connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+            except psycopg.Error:
+                pass
 
 
 @pytest.mark.skipif(
@@ -1053,7 +1477,20 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             log_paths=worker_logs,
         )
         assert server.process is not None and server.process.poll() is None
-        assert all(process.poll() is None for process in worker_processes)
+        exited_workers = [
+            {
+                "worker_id": str(worker_id),
+                "returncode": process.poll(),
+                "sanitized_log_tail": worker_logs[index]
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()[-20:],
+            }
+            for index, (worker_id, process) in enumerate(
+                zip((rust_id, *python_ids), worker_processes, strict=True)
+            )
+            if process.poll() is not None
+        ]
+        assert not exited_workers, f"workers exited unexpectedly: {exited_workers}"
 
         python_apps = (
             "agentrix.examples.observability_worker:build_observability_worker_a",
@@ -1647,7 +2084,20 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             assert secret_marker not in log
 
         assert server.process is not None and server.process.poll() is None
-        assert all(process.poll() is None for process in worker_processes)
+        exited_workers = [
+            {
+                "worker_id": str(worker_id),
+                "returncode": process.poll(),
+                "sanitized_log_tail": worker_logs[index]
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()[-20:],
+            }
+            for index, (worker_id, process) in enumerate(
+                zip((rust_id, *python_ids), worker_processes, strict=True)
+            )
+            if process.poll() is not None
+        ]
+        assert not exited_workers, f"workers exited unexpectedly: {exited_workers}"
         for worker in worker_processes:
             if worker.poll() is None:
                 worker.terminate()
@@ -2240,8 +2690,12 @@ def _coordinator_binary() -> Path:
 
 
 def _worker_binary() -> Path:
-    name = "agentrix-worker.exe" if os.name == "nt" else "agentrix-worker"
-    binary = Path("target") / "debug" / name
+    configured = os.environ.get("AGENTRIX_WORKER_BINARY")
+    if configured:
+        binary = Path(configured)
+    else:
+        name = "agentrix-worker.exe" if os.name == "nt" else "agentrix-worker"
+        binary = Path("target") / "debug" / name
     if not binary.is_file():
         raise AssertionError(
             "build the worker with `cargo build --locked --workspace` first"

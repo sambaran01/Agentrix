@@ -237,6 +237,14 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
         ]
     });
     let diagnostic_path = format!("/v1/workers/{worker_id}/diagnostics");
+    let mut cross_workflow = diagnostic_batch.clone();
+    cross_workflow["spans"][0]["workflow_id"] = json!(second_workflow_id);
+    let (cross_workflow_status, _) = send_json(
+        &router,
+        authorized_post(diagnostic_path.clone(), cross_workflow),
+    )
+    .await;
+    assert_eq!(cross_workflow_status, StatusCode::BAD_REQUEST);
     let mut wrong_operation = diagnostic_batch.clone();
     wrong_operation["spans"][0]["operation_id"] = json!("f0e5f34f-444f-4e85-b2b9-d31a433a19a6");
     let (wrong_operation_status, _) = send_json(

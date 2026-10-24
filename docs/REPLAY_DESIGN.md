@@ -259,3 +259,12 @@ recording ID is a separate identity and is not inferred from a trace ID,
 workflow ID, or attempt ID. Diagnostic spans may be removed by their retention
 policy, while M2 recordings remain governed by their own storage lifecycle.
 Trace completeness does not upgrade diagnostic data into replay evidence.
+
+## M4.6 distributed reliability evidence
+
+Distributed stress and recovery reports are separate from M2 replay artifacts.
+The local M4.6 harness records workflow outputs, attempt/fence and diagnostic
+correlation, latency samples, and PostgreSQL growth; it does not create
+replayable recordings or establish deterministic behavior for new external
+LLM/provider calls. See `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for the
+measured local scope and untested fault boundaries.

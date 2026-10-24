@@ -507,7 +507,7 @@ it has no external effects, but the worker's attempt result is not attached to
 M2 recording artifacts. Distributed replay and vector-store network isolation
 are not provided.
 
-## M4.5 observability and diagnostic evidence (acceptance in progress)
+## M4.5 observability and diagnostic evidence (locally accepted)
 
 The coordinator keeps authoritative workflow transitions, attempts, leases,
 retries, and effect evidence separate from optional diagnostic span summaries.
@@ -534,5 +534,8 @@ occurrence timestamp; timeline output separates `occurred_at` from
 capture status, not universal instrumentation coverage. Missing telemetry
 remains missing. These summaries are not M2 recordings and do not make
 distributed attempts replayable. Diagnostic retention defaults to 30 days and
-uses bounded indexed deletion. Full mixed-worker and performance acceptance
-remain outstanding; see `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+uses bounded indexed deletion. M4.5 technical acceptance passed locally.
+M4.6 stress and selected recovery tests also pass, but the complete fault
+matrix is not verified and does not change the at-least-once execution
+contract. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md` and
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for scope and limits.

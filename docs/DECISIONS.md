@@ -1043,3 +1043,43 @@ times unless an occurrence timestamp is verified. There is no performance
 baseline yet; full mixed-worker acceptance and a real OTLP outage run remain
 required. Chroma dependency advisories remain a separate unaccepted release
 security blocker. M4.6 remains not started.
+
+## ADR-034 — Keep M4.6 acceptance evidence scoped to observed failures (2026-10-25)
+
+### Status
+
+Accepted as the M4.6 local evidence and release-gate decision.
+
+### Context
+
+The M4.6 local work added real-process distributed stress profiles, repeated
+mixed-worker acceptance, an active-workflow PostgreSQL restart test, focused
+security checks, and release-artifact smoke checks. The measured profiles
+passed at requested concurrency 10, 50, and 100 and for a 10-minute sustained
+run. However, not every requested failure boundary was injected, and one
+earlier combined-process run failed a liveness assertion whose exiting process
+was not captured. Nine later combined-process runs passed after the assertion
+was improved; the initial cause remains unknown.
+
+### Decision
+
+Report the measurements and tested recovery paths as local evidence, but keep
+M4.6 technical acceptance open until remaining registration/lease/diagnostic
+and database-pressure cases have bounded real-process or database evidence and
+the transient process exit is understood. Do not derive missing metrics from
+unrelated timestamps. Keep queue-wait duration, result-submission latency,
+global workflow rate, OTLP queue/drop counts, and per-process CPU/RSS explicitly
+unavailable where their source boundaries are absent.
+
+Keep M4.6 technical acceptance, release-security approval, hosted CI
+verification, and production readiness as separate decisions. The locked
+Chroma advisories remain an unresolved release-security blocker; clean core and
+non-Chroma extras do not make the Chroma feature safe.
+
+### Consequences
+
+The raw profiles and exact limitations are recorded in
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`. Current local evidence does not
+claim universal exactly-once execution, complete fault-matrix coverage,
+production capacity, hosted CI success, or production readiness. Worker drain
+and resume remain deferred until a durable fenced claim-pause mechanism exists.

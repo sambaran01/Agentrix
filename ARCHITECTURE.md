@@ -210,7 +210,7 @@ is supported only as a locally registered pure handler using local fixtures;
 M4.3 distributed attempts do not produce M2 recording/replay artifacts, and
 unmanaged network access is not intercepted.
 
-### M4.5 observability boundary (implementation in progress)
+### M4.5 observability boundary (locally accepted)
 
 The implementation adds an additive PostgreSQL table for bounded, attempt-bound
 diagnostic summaries and loopback timeline/trace/metrics/explanation and worker
@@ -220,6 +220,19 @@ summaries remain a separate, authenticated persistence path. Graph and chain
 callbacks cover instrumented framework events, not arbitrary unmanaged work.
 Retention deletes only expired diagnostic spans in bounded batches. Buffered
 diagnostics use database receipt timestamps rather than fabricated occurrence
-times. These records do not make distributed attempts M2-replayable. Full mixed
-process acceptance and performance evidence remain pending; see
-`docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+times. These records do not make distributed attempts M2-replayable. M4.5
+technical acceptance passed locally; see `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+
+### M4.6 reliability evidence boundary
+
+Local load profiles used a disposable PostgreSQL/pgvector instance and one
+coordinator with two Rust and two Python worker processes. The profiles passed
+at requested concurrency 10, 50, and 100, and during a 10-minute sustained
+run. They are workload-specific measurements, not a supported capacity claim.
+Handler-crash reclaim, coordinator restart, duplicate result acknowledgment,
+cancellation, OTLP outage, and PostgreSQL restart recovery have process-level
+evidence. The full registration/lease/upload/database-pressure fault matrix
+does not yet have evidence, so M4.6 technical acceptance remains open. See
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for the verified scope and
+remaining gaps. Release security, hosted CI, and production readiness are
+separate gates.

@@ -1,10 +1,12 @@
 # M4 Observability Acceptance (M4.5)
 
-**Status: M4.5 technically accepted locally; M4.6 not started.** This records
-local technical evidence only. Release-security approval remains blocked by the
-four unresolved Chroma advisories in `docs/M4_RAG_ACCEPTANCE.md` and ADR-031.
-Hosted CI and production readiness are separate and remain unverified. No risk
-acceptance is granted.
+**Status: M4.5 technically accepted locally.** The 2026-10-24 M4.5.3 section
+below is a historical run record. Follow-up M4.6 measurements and the current
+local technical-acceptance gate are recorded in
+[`M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`](M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md).
+Release-security approval remains blocked by the four unresolved Chroma
+advisories. Hosted CI and production readiness are separate and remain
+unverified. No risk acceptance is granted.
 
 ## M4.5.3 final local acceptance (2026-10-24)
 

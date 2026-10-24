@@ -27,7 +27,7 @@
 | LangChain Core / LangGraph | Optional Python adapters (`langchain`, `langgraph` extras) | M2.4 / M4.3 | Existing local integrations plus trusted, locally constructed remote handler wrappers; no mandatory framework dependency |
 | tonic / Prost | Optional future Rust RPC | M3+ only if justified | Adopt only for demonstrated protocol requirements |
 | cargo test / cargo fmt / cargo clippy | Rust tests, formatting, linting | M3.1 | Rust quality gates begin with the Rust workspace |
-| OpenTelemetry SDK/exporters | Optional Python/Rust external trace export | M4.5 in progress | Optional OTLP exporter and payload-free spans exist; external collector outage/process behavior remains to be acceptance-tested |
+| OpenTelemetry SDK/exporters | Optional Python/Rust external trace export | M4.5 | Optional OTLP exporter and payload-free spans are locally tested; queues, batches, and request/flush waits are bounded; queue/drop counters are unavailable |
 | React/TypeScript/Vite | Local dashboard | M5 | Browser debugging experience |
 | Tailwind/shadcn/ui | UI implementation | M5 | Consistent components |
 | React Flow | DAG visualization | M5 | Workflow graph |
@@ -40,7 +40,7 @@
 Kubernetes, service mesh, hosted auth, managed queues beyond the M6 Redis Streams coordination role, cloud billing. Introduce only with measurable need.
 
 ## Dependency boundaries
-Core Python `agentrix` imports no optional agent framework or HTTP client. Use extras for durable client, worker, and framework integrations. M1/M2 local artifacts live under `.agentrix/runs/`; PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend owns durable scheduling and state; M4.3 Python workers execute only trusted, explicitly registered pure handlers through the existing fenced protocol. Remote Rust and Python dispatch are opt-in and gated by coordinator allowlists. Neither runtime receives executable workflow payloads or direct database access.
+Core Python `agentrix` imports no optional agent framework or HTTP client. Use extras for durable client, worker, and framework integrations. M1/M2 local artifacts live under `.agentrix/runs/`; PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend owns durable scheduling and state; durable execution requires a supported PostgreSQL deployment. M4.3 Python workers execute only trusted, explicitly registered pure handlers through the existing fenced protocol. Remote Rust and Python dispatch are opt-in and gated by coordinator allowlists. Neither runtime receives executable workflow payloads or direct database access. Core Python installs do not require Docker, PostgreSQL, OpenTelemetry Collector, Chroma, Qdrant, or cloud LLM credentials.
 
 ## Decisions to revisit
 Consider tonic/Prost only if measured worker-protocol requirements justify RPC; object storage for large traces; dashboard deployment mode. Record implementation decisions without changing the defined system boundaries.
@@ -59,3 +59,6 @@ default. PostgreSQL persists bounded diagnostic summaries separately from
 authoritative events, with indexed retention. Framework callbacks cover only
 observed APIs, not arbitrary internal or unmanaged operations. Do not equate a
 diagnostic trace with an M2 replay recording or universal execution coverage.
+M4.5 passed local technical acceptance; the M4.6 local stress results and
+remaining fault-matrix gaps are in
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.

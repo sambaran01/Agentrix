@@ -354,3 +354,23 @@ configuring an isolated loopback `agentrix_test[_suffix]` database. It creates
 and removes temporary schemas; it does not start or alter the host database
 service. A run without that DSN cannot count as multi-process or benchmark
 acceptance evidence.
+
+## M4.6 distributed reliability evidence
+
+`scripts/run_m46_distributed_stress.ps1` creates and removes an isolated
+loopback pgvector container and temporary credential, then reuses the existing
+Rust and Python test infrastructure. The default worker topology is two Rust
+and two Python processes. It supports baseline (10), moderate (50), stress
+(100), and sustained (at least 600 seconds) concurrency profiles. Each profile
+uses fixed fixtures, three warmups per workload, and writes raw JSON under
+ignored `target/distributed/`. The runner can also execute the full local
+acceptance checks, combined process matrix, PostgreSQL interruption test, and
+explicit ignored Rust worker-process tests. Usage and measured evidence are
+in `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
+
+The local profiles passed, but several requested point-of-failure tests remain
+unverified, including interruption at registration/lease renewal/diagnostic
+upload and database pool exhaustion/slow query/contention. One combined
+process run failed a late liveness assertion once; twelve later runs passed and
+the original cause is unknown. Do not interpret the available results as
+universal fault-matrix coverage or a production capacity claim.

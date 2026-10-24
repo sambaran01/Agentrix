@@ -403,3 +403,50 @@ instrumented capture reports and is not proof of arbitrary trace coverage.
 Trace identifiers are correlation values, never credentials.
 The M4.4 Chroma advisories remain unresolved and release-security blocked; this
 work does not accept that risk. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+
+## Coordinator endpoint security matrix (M4.6 audit)
+
+The coordinator listener is loopback-only. Workflow routes below have no
+application authentication or per-user authorization; the OS/local-user and
+loopback boundary is the authorization boundary. Do not publish or proxy these
+routes to a network. Every JSON request is limited to 2 MiB, workflow creation
+also validates aggregate persisted payload size, and list routes use bounded
+pagination. No per-client rate limiter is implemented. Malformed paths, query
+parameters, and JSON are rejected with sanitized errors.
+
+| Route | Authentication and authorization | Input bounds/validation | Sensitive response fields and failure behavior |
+|---|---|---|---|
+| `GET /health/live`, `GET /health/ready`, `GET /version` | No auth; loopback only; process health/metadata | No body | Health/readiness and static package metadata; stable sanitized envelopes |
+| `POST /v1/workflows` | No auth; any local caller can create work | 2 MiB body, strict JSON schema, aggregate payload cap, registered-handler validation in execution modes | Returns workflow summary only; input/output omitted; sanitized validation/storage errors |
+| `GET /v1/workflows/{id}` | No auth; any local caller with workflow ID | UUID path validation | Workflow summary, no input/output; not a tenant boundary |
+| `POST /v1/workflows/{id}/cancel` | No auth; any local caller with workflow ID can request cancellation | UUID path validation | Returns workflow summary; cancellation is durable and terminal-state guarded |
+| `GET /v1/workflows/{id}/steps` | No auth; workflow ID is the only scope | Bounded `limit`/`offset` | Step names, handler IDs, state and retry policy; step inputs/outputs omitted |
+| `GET /v1/workflows/{id}/results` | No auth; workflow ID is the only scope | Bounded `limit`/`offset` | Returns step outputs, which may contain sensitive application data |
+| `GET /v1/workflows/{id}/steps/{step_id}/attempts` | No auth; workflow and step IDs scope lookup | Bounded `limit`; malformed IDs rejected | Worker IDs, attempt state, timing and error codes |
+| `GET /v1/workflows/{id}/steps/{step_id}/external-operation` | No auth; workflow and step IDs scope lookup | Path validation | Returns external-effect status, result and operator evidence; evidence may be sensitive; operation key is omitted |
+| `POST /v1/workflows/{id}/steps/{step_id}/resolve` | No auth; any local caller can submit an operator resolution | 2 MiB body; strict status/version/result/evidence schema; versioned state transition | Returns step summary; resolutions are durable evidence and require a protected local host |
+| `GET /v1/workflows/{id}/events` | No auth; workflow ID is the only scope | Bounded `limit` and sequence cursor | Authoritative lifecycle metadata; do not place secrets in event metadata |
+| `GET /v1/workflows/{id}/timeline`, `GET /v1/workflows/{id}/trace` | No auth; workflow ID is the only scope | Bounded `limit`/`offset` | Correlation IDs, worker IDs, operation targets and timing; diagnostic schema excludes raw prompt/tool payloads |
+| `GET /v1/workflows/{id}/metrics`, `GET /v1/workflows/{id}/explain` | No auth; workflow ID is the only scope | UUID path validation | Per-workflow aggregates or evidence IDs/reason codes; no global metrics or raw payloads |
+| `POST /v1/workers/register`, `GET /v1/workers`, `GET /v1/workers/{id}`, `POST /v1/workers/{id}/heartbeat`, `GET /v1/workers/{id}/events` | Shared Bearer credential required; fixed-size digest comparison; no per-worker identity or tenant roles | 2 MiB body; bounded metadata, identifiers and pagination; generation checked | Worker ID/capability/metadata and lifecycle state; known sensitive metadata field names are redacted, not arbitrary secret text |
+| `POST /v1/workers/{id}/tasks/claim`, `POST /v1/workers/{id}/tasks/{attempt_id}/start`, `POST /v1/workers/{id}/tasks/{attempt_id}/heartbeat`, `POST /v1/workers/{id}/tasks/{attempt_id}/result` | Shared Bearer credential plus active worker registration generation, exact attempt owner and fencing token | 2 MiB body; protocol version and registered handler allowlist validated | Claims include workflow/step input and operation identity for trusted workers; results are accepted only under current fence; stale or conflicting submissions return bounded errors |
+| `POST /v1/workers/{id}/diagnostics` | Shared Bearer credential plus active generation and exact workflow/step/attempt/fence binding | 2 MiB body; closed span schema and bounded batch; references validated against the same attempt | Stores allowlisted diagnostic attributes and operation fingerprint; rejects cross-workflow, wrong-operation, stale-generation and stale-fence references |
+
+Worker routes are mounted only when worker control-plane authentication is
+configured. Authentication does not make the shared token a per-worker
+identity: every token holder is trusted to use any coordinator-allowlisted
+worker capability. Inspection, cancellation, result retrieval, and effect
+resolution remain unauthenticated local operations. Negative coverage includes
+missing/invalid/duplicate credentials, malformed payloads and IDs, unsupported
+protocol versions, expired/stale generations, stale fencing, attempt/operation
+reference mismatch, cross-workflow diagnostic references, oversized HTTP
+bodies, duplicate/replayed result submissions, and sanitized error responses.
+
+M4.6 verification on 2026-10-25 ran `uv audit --locked`: exit code 1, eight
+records representing the four Chroma advisory IDs, with no fix versions
+reported. A clean core wheel and clean `otel,qdrant` extra installation both
+omitted Chroma; the `chroma` and `rag` extras still install the affected
+integration and remain release-blocked. Optional dependency isolation does
+not remediate the vulnerable Chroma feature. The local M4.6 technical gate is
+also open pending the remaining process/database fault matrix; see
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
