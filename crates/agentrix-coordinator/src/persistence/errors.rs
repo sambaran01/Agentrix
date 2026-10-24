@@ -18,6 +18,12 @@ pub enum PersistenceError {
     InvalidHandler,
     #[error("current step lease is no longer valid")]
     LeaseLost,
+    #[error("worker registration is no longer valid for remote execution")]
+    WorkerRegistrationLost,
+    #[error("worker result submission conflicts with an accepted result")]
+    RemoteResultConflict,
+    #[error("remote execution is not enabled for this handler")]
+    RemoteExecutionNotAllowed,
     #[error("executable workflows require at least one step")]
     EmptyExecutableWorkflow,
     #[error("workflow execution is not available")]

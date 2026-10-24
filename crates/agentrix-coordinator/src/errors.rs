@@ -4,6 +4,7 @@ use thiserror::Error;
 use tracing::error;
 
 use crate::persistence::PersistenceError;
+use crate::worker_registry::WorkerRegistryError;
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -17,6 +18,12 @@ pub enum ApiError {
     BadRequest,
     #[error("persistence error")]
     Persistence(PersistenceError),
+    #[error("worker registry operation failed")]
+    WorkerRegistry(WorkerRegistryError),
+    #[error("worker control plane is disabled")]
+    WorkerControlDisabled,
+    #[error("remote execution is disabled")]
+    WorkerExecutionDisabled,
 }
 
 impl ApiError {
@@ -52,6 +59,17 @@ impl IntoResponse for ApiError {
                 "The request is invalid.",
             ),
             Self::Persistence(error) => persistence_response(error),
+            Self::WorkerRegistry(error) => worker_registry_response(error),
+            Self::WorkerControlDisabled => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "The requested resource was not found.",
+            ),
+            Self::WorkerExecutionDisabled => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "The requested resource was not found.",
+            ),
         };
 
         (
@@ -61,6 +79,72 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+fn worker_registry_response(
+    error: WorkerRegistryError,
+) -> (StatusCode, &'static str, &'static str) {
+    match error {
+        WorkerRegistryError::NotFound => (
+            StatusCode::NOT_FOUND,
+            "worker_not_found",
+            "The requested worker was not found.",
+        ),
+        WorkerRegistryError::RegistrationConflict => (
+            StatusCode::CONFLICT,
+            "worker_registration_conflict",
+            "The worker identity is already held by another live registration.",
+        ),
+        WorkerRegistryError::RegistrationPayloadConflict => (
+            StatusCode::CONFLICT,
+            "worker_registration_payload_conflict",
+            "A process generation cannot change its registration payload.",
+        ),
+        WorkerRegistryError::StaleGeneration => (
+            StatusCode::CONFLICT,
+            "worker_generation_stale",
+            "The worker registration generation is stale or expired.",
+        ),
+        WorkerRegistryError::StaleSequence => (
+            StatusCode::CONFLICT,
+            "heartbeat_sequence_stale",
+            "The heartbeat sequence is stale or conflicts with an earlier request.",
+        ),
+        WorkerRegistryError::InvalidRequest
+        | WorkerRegistryError::InvalidPagination
+        | WorkerRegistryError::InvalidTransition => (
+            StatusCode::BAD_REQUEST,
+            "invalid_worker_request",
+            "The worker request is invalid.",
+        ),
+        WorkerRegistryError::MetadataTooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "worker_metadata_too_large",
+            "Worker metadata exceeds the configured limit.",
+        ),
+        WorkerRegistryError::GenerationExhausted | WorkerRegistryError::CorruptState => {
+            error!(
+                error_code = "worker_registry_state_error",
+                "worker registry state is invalid"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "An internal coordinator error occurred.",
+            )
+        }
+        WorkerRegistryError::Database => {
+            error!(
+                error_code = "worker_registry_unavailable",
+                "worker registry database operation failed"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistence_unavailable",
+                "Persistent storage is unavailable.",
+            )
+        }
     }
 }
 
@@ -97,6 +181,21 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             StatusCode::BAD_REQUEST,
             "too_many_steps",
             "The workflow contains more steps than supported.",
+        ),
+        PersistenceError::WorkerRegistrationLost => (
+            StatusCode::CONFLICT,
+            "worker_generation_stale",
+            "The worker registration is stale or expired.",
+        ),
+        PersistenceError::RemoteResultConflict => (
+            StatusCode::CONFLICT,
+            "worker_result_conflict",
+            "A different result has already been accepted for this attempt.",
+        ),
+        PersistenceError::RemoteExecutionNotAllowed => (
+            StatusCode::CONFLICT,
+            "worker_execution_not_negotiated",
+            "The worker or handler is not permitted to execute this task.",
         ),
         PersistenceError::VersionConflict | PersistenceError::LeaseLost => (
             StatusCode::CONFLICT,

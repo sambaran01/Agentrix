@@ -41,7 +41,7 @@ disposable database. Rust test helpers reject database names outside the
 | `cargo build --locked --workspace` | PASS | Locked Rust workspace build. |
 | `cargo test ... process_kill_ ...` | PASS | 3 actual child-process termination/recovery tests. |
 | `uv run ruff check .` | PASS | Python lint. |
-| `uv run ruff format --check .` | PASS | 123 Python files. |
+| `uv run ruff format --check .` | PASS | 122 Python files. |
 | `uv run mypy packages/python-sdk/src` | PASS | Python SDK typing. |
 | `uv run pytest` | PASS | 318 passed, including the real durable E2E test. |
 | Installed SDK E2E (`tests/test_durable_e2e.py`) | PASS | Python client, real coordinator executable, PostgreSQL, Rust handlers. |

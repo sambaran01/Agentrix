@@ -114,17 +114,19 @@ covered. The `partial_results` fixture fault returns the first floor-half of
 the configured documents (zero documents when the fixture has only one), and
 is recorded as a distinct injected observation from `empty_results`.
 
-## Later M3 Python worker target
-The following cross-language dispatch model is a later M3 target, not part of
-M3.3. M3.3 currently runs registered Rust handlers in the coordinator process;
-the persisted M3.3 lifecycle and lease behavior are specified above.
+## Python durable client and worker control
+M3.5's Python durable client submits JSON workflow definitions with Rust
+handler identifiers and reads state from the Rust HTTP API. It does not execute
+Python callables in Rust. M3.3 currently runs registered Rust handlers in the
+coordinator process; the persisted lifecycle and lease behavior are specified
+above.
 
 ## M3 workflow lifecycle
 States: `CREATED`, `QUEUED`, `RUNNING`, `WAITING`, `RETRYING`, `COMPLETED`, `FAILED`, `CANCELLED`.
 - A Rust stable-toolchain service uses Tokio for bounded orchestration, Axum for HTTP APIs, SQLx for PostgreSQL transactions/migrations, and Serde/serde_json for versioned contracts.
 - Creation transaction records workflow and initial event.
 - Queue/lease claim uses PostgreSQL atomic transaction and fencing token.
-- Rust coordinator dispatches to Python workers over versioned HTTP/JSON; workers report outcome with workflow/step/attempt/fencing identifiers.
+- Rust coordinator executes registered Rust handlers in its bounded in-process worker pool and commits outcomes with workflow/step/attempt/fencing identifiers.
 - Coordinator transaction validates current lease and persists next state plus event.
 - Expired lease may cause re-dispatch; duplicate delivery is expected and must be handled.
 - Terminal states reject further transitions; cancellation of already committed external effects is not guaranteed.
@@ -342,3 +344,100 @@ transaction, retry, cancellation, heartbeat, reconciliation, and stale-fence
 boundaries are exercised by real PostgreSQL integration tests, but not every
 instruction is individually process-killed. See
 `docs/M3_RELEASE_READINESS.md` for the evidence matrix and limits.
+
+## M4.1 worker registration control plane
+
+M4.1 adds an independent Rust worker process and a versioned HTTP/JSON control
+protocol, `worker-protocol/v1`. The worker starts with a logical UUID worker
+ID, creates a fresh per-process instance UUID, authenticates with the configured
+shared bearer token, registers its runtime/capability metadata, and sends
+monotonic heartbeats. It does not claim work, execute handlers, connect to
+PostgreSQL, or alter workflow scheduling. M3.3's in-process execution loop is
+unchanged.
+
+PostgreSQL stores the current registration, SHA-256 authentication fingerprint,
+registration generation, latest heartbeat sequence/request/response, database-
+time lease, sanitized metadata, and lifecycle event sequence. Registration is
+serialized per logical worker identity in a transaction. Exact re-registration
+by the same live process is idempotently acknowledged; same-instance changed
+payload and competing live instances conflict. A stopped or expired registration
+may be replaced only with a higher generation. The generation prevents an old
+instance from heartbeating after replacement.
+
+Heartbeat update, sequence/status validation, lease renewal, cached response,
+and any lifecycle event commit atomically. Exact retry of the latest heartbeat
+returns its saved response as a duplicate but does not extend lease again.
+Older, skipped, conflicting, expired, or stale-generation updates are rejected.
+Database time defines lease expiry. A bounded coordinator scanner marks due
+registrations `EXPIRED` and appends lifecycle evidence; query `available` is
+also computed against DB time so a delayed scan cannot keep an expired worker
+available. The lifecycle (`REGISTERED`, `ACTIVE`, `DRAINING`, `EXPIRED`,
+`STOPPED`) describes registration liveness only; expiry does not prove process
+death and does not modify workflow-step execution leases.
+
+Workers retry transient transport and live-registration conflicts with
+cancellation-aware exponential delay and bounded jitter. Authentication and
+protocol/schema errors are permanent. Ambiguous registration retry uses the
+same instance ID and exact registration body. On graceful shutdown the worker
+sends a bounded final `STOPPED` heartbeat; if the coordinator cannot confirm,
+the worker exits without claiming durable stop and the lease eventually expires.
+Remote worker URLs require HTTPS; coordinator binding remains loopback-only.
+Capabilities are advertised metadata only, not task-dispatch authorization.
+
+## M4.2 remote Rust task execution
+
+M4.2 adds an explicit `remote` workflow-execution mode. M3 `enabled`/`local`
+mode and its in-process handler pool remain unchanged. Remote-mode workflow
+rows are tagged `REMOTE` by additive migration; legacy and default-created
+workflows remain `LOCAL`. The local claimant selects only LOCAL rows and remote
+claim API selects only REMOTE rows. There is no fallback between executors.
+
+The standalone worker opts in with `AGENTRIX_WORKER_EXECUTION_ENABLED=true`.
+Registration must include the negotiated `task_execution_v1` protocol feature
+and its compiled handler IDs. On each claim, the coordinator intersects the
+persisted worker registration with a coordinator-side allowlist of handlers
+registered through the explicit remote-pure registration API. Capability
+advertisement alone never authorizes execution. M4.2 currently permits only
+pure handlers: no remote external-effect intent or reconciliation channel is
+implemented, so effectful handlers are not dispatched.
+
+Claiming reuses the M3 transaction: lock active registration and candidate
+workflow/step, check DB-time registration expiry, capacity, handler match,
+sequential order, retry due time, and workflow cancellation; create an attempt
+with a fresh fencing token and persisted registration generation; and append
+the claim event atomically. A step cannot be claimed by the local pool because
+the persisted mode partitions candidate queries. `NEEDS_ATTENTION` workflows
+remain non-claimable. Claims are one step at a time even when a worker advertises
+more concurrency; independent workflows can execute concurrently within the
+worker's persisted `max_concurrency`.
+
+An assignment contains only workflow/step/attempt identifiers, handler,
+step input, stable operation ID, attempt number, registration generation,
+fence, lease expiry, retry policy, and execution timeout. Start notification,
+step-heartbeat renewal, and result submission each validate the current worker
+registration generation and authentication fingerprint and the active attempt
+fence/lease in PostgreSQL. PostgreSQL time, not worker timestamps, decides
+lease validity. Registration and step leases are separate and both are needed
+for a remote commit.
+
+Successful and known-failure result submissions run through the existing M3
+transactional transition/retry functions. A bounded receipt containing the
+typed outcome fingerprint and original acknowledgment is inserted in the same
+transaction. An exact retry gets the saved acknowledgment marked duplicate,
+without a second transition or event; a conflicting body is rejected. The
+receipt never bypasses active registration and fencing validation. A lost
+response is an ambiguous HTTP acknowledgment, not evidence of an external
+effect. Remote effectful handlers are excluded until an equivalent safe M3.4
+intent/outcome/reconciliation protocol is exposed remotely.
+
+Workers execute only trusted handlers compiled into their binary. The current
+reference binary includes `json.identity` and a test-only delay fixture. Tasks
+are bounded by a worker `JoinSet`, request and handler timeouts, and cooperative
+cancellation. A worker crash leaves a DB-time step lease; expiry creates
+durable abandoned-attempt evidence and allows a later pure attempt with a
+higher fence. This is at-least-once handler invocation, even for pure
+operations; it is not exactly-once execution. During cancellation, no further
+step is claimed, the running step's fence is invalidated, and its worker learns
+lease loss on heartbeat. Coordinator restarts preserve workflow state and
+worker registrations in PostgreSQL; workers retry/re-register using the M4.1
+protocol. No Redis, Python worker execution, or DAG scheduling is introduced.

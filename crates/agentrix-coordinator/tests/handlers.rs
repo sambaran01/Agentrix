@@ -70,6 +70,20 @@ fn legacy_registration_defaults_to_nonrepeatable_safety() {
         registry.retry_safety("math.add"),
         Some(HandlerRetrySafety::NonRepeatable)
     );
+    assert!(registry.remote_pure_identifiers().is_empty());
+}
+
+#[test]
+fn remote_execution_requires_explicit_handler_declaration() {
+    let mut registry = StepHandlerRegistry::new();
+    registry
+        .register_remote_pure_with_safety(
+            "json.identity",
+            HandlerRetrySafety::NonRepeatable,
+            |value: Value| async move { Ok::<_, HandlerError>(value) },
+        )
+        .unwrap();
+    assert_eq!(registry.remote_pure_identifiers(), vec!["json.identity"]);
 }
 
 #[test]

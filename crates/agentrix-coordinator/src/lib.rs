@@ -8,3 +8,5 @@ pub mod health;
 pub mod lifecycle;
 pub mod logging;
 pub mod persistence;
+pub mod worker_auth;
+pub mod worker_registry;

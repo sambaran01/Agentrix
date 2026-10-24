@@ -7,29 +7,39 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{Request, Response, StatusCode},
+    http::{Request, Response, StatusCode, header::WWW_AUTHENTICATE},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Digest;
 use tower_http::trace::TraceLayer;
 use tracing::{Level, Span, field};
 
 use agentrix_core::{
-    RunId, StepId,
+    RunId, StepId, WorkerId,
     retry::{ExternalOperationStatus, RetryPolicy},
+};
+use agentrix_protocol::worker::{
+    StepLeaseHeartbeatRequest, StepLeaseHeartbeatResponse, TaskAssignment, TaskClaimRequest,
+    TaskClaimResponse, TaskResultAcknowledgement, TaskResultOutcome, TaskResultSubmission,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerLifecycleEvent, WorkerProtocolVersion,
+    WorkerRecord, WorkerRegisterRequest, WorkerRegistrationResponse,
 };
 
 use crate::{
     config::{AppConfig, PersistenceMode, WorkflowExecutionMode},
     errors::{self, ApiError},
-    execution::{StepHandlerRegistry, WorkerReadiness},
+    execution::{ExecutionConfig, StepHandlerRegistry, WorkerReadiness},
     health,
     persistence::{
-        ExternalOperationRecord, PersistenceError, StepCreate, StepRecord, WorkflowCreate,
-        WorkflowEvent, WorkflowRecord, WorkflowRepository,
+        ExternalOperationRecord, PersistenceError, RemoteTaskContext, StepCreate, StepRecord,
+        WorkflowCreate, WorkflowEvent, WorkflowRecord, WorkflowRepository,
     },
+    worker_auth::WorkerCredential,
+    worker_registry::{WorkerRegistry, WorkerRegistryError},
 };
 
 #[derive(Clone)]
@@ -41,6 +51,11 @@ pub struct AppState {
     pub(crate) repository: Option<WorkflowRepository>,
     pub(crate) handlers: Option<StepHandlerRegistry>,
     pub(crate) workers: Option<WorkerReadiness>,
+    pub(crate) worker_registry: Option<WorkerRegistry>,
+    pub(crate) worker_auth: Option<WorkerCredential>,
+    pub(crate) worker_page_size: i64,
+    pub(crate) remote_execution_enabled: bool,
+    pub(crate) execution: ExecutionConfig,
 }
 
 pub fn build_router(config: AppConfig) -> Router {
@@ -69,6 +84,24 @@ fn build_router_internal(
     handlers: Option<StepHandlerRegistry>,
     workers: Option<WorkerReadiness>,
 ) -> Router {
+    let worker_registry = if config.worker_control.enabled {
+        repository.as_ref().map(|repository| {
+            WorkerRegistry::new(
+                repository.pool().clone(),
+                config.worker_control.heartbeat_interval,
+                config.worker_control.lease_duration,
+                config.worker_control.max_metadata_bytes,
+                config
+                    .worker_control
+                    .credential
+                    .as_ref()
+                    .expect("worker-control configuration requires authentication")
+                    .fingerprint(),
+            )
+        })
+    } else {
+        None
+    };
     let state = AppState {
         service_name: config.service_name,
         version: env!("CARGO_PKG_VERSION"),
@@ -77,9 +110,14 @@ fn build_router_internal(
         repository,
         handlers,
         workers,
+        worker_registry,
+        worker_auth: config.worker_control.credential.clone(),
+        worker_page_size: 100,
+        remote_execution_enabled: config.execution_mode == WorkflowExecutionMode::Remote,
+        execution: config.execution.clone(),
     };
 
-    Router::new()
+    let mut router = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/version", get(health::version))
@@ -100,7 +138,37 @@ fn build_router_internal(
             "/v1/workflows/{id}/steps/{step_id}/resolve",
             post(resolve_external_operation),
         )
-        .route("/v1/workflows/{id}/events", get(list_events))
+        .route("/v1/workflows/{id}/events", get(list_events));
+
+    if let Some(credential) = state.worker_auth.clone() {
+        let worker_routes = Router::new()
+            .route("/v1/workers/register", post(register_worker))
+            .route("/v1/workers", get(list_workers))
+            .route("/v1/workers/{id}", get(get_worker))
+            .route("/v1/workers/{id}/heartbeat", post(worker_heartbeat))
+            .route("/v1/workers/{id}/tasks/claim", post(claim_remote_task))
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/start",
+                post(start_remote_task),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/heartbeat",
+                post(heartbeat_remote_task),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/result",
+                post(submit_remote_result),
+            )
+            .route("/v1/workers/{id}/events", get(list_worker_events))
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                credential,
+                worker_authentication,
+            ));
+        router = router.merge(worker_routes);
+    }
+
+    router
         .fallback(errors::not_found)
         .method_not_allowed_fallback(errors::method_not_allowed)
         .with_state(state)
@@ -166,6 +234,369 @@ struct PageQuery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkerPageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct WorkerPage<T> {
+    items: Vec<T>,
+    limit: i64,
+    offset: i64,
+}
+
+#[derive(Serialize)]
+struct WorkerErrorEnvelope {
+    error: WorkerErrorDetail,
+}
+
+#[derive(Serialize)]
+struct WorkerErrorDetail {
+    code: &'static str,
+    message: &'static str,
+}
+
+async fn worker_authentication(
+    State(credential): State<WorkerCredential>,
+    request: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    if credential.verify_headers(request.headers()) {
+        next.run(request).await
+    } else {
+        tracing::warn!("worker control-plane authentication rejected");
+        (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, "Bearer")],
+            Json(WorkerErrorEnvelope {
+                error: WorkerErrorDetail {
+                    code: "worker_unauthorized",
+                    message: "Valid worker authentication is required.",
+                },
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn register_worker(
+    State(state): State<AppState>,
+    payload: Result<Json<WorkerRegisterRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<WorkerRegistrationResponse>), ApiError> {
+    let Json(request) = payload.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::WorkerRegistry(WorkerRegistryError::MetadataTooLarge)
+        } else {
+            ApiError::BadRequest
+        }
+    })?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let response = match registry.register(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(reason = %error, "worker registration rejected");
+            return Err(ApiError::WorkerRegistry(error));
+        }
+    };
+    Ok((StatusCode::OK, Json(response)))
+}
+
+async fn worker_heartbeat(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+    payload: Result<Json<WorkerHeartbeatRequest>, JsonRejection>,
+) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let response = match registry.heartbeat(worker_id, request).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(worker_id = %worker_id, reason = %error, "worker heartbeat rejected");
+            return Err(ApiError::WorkerRegistry(error));
+        }
+    };
+    Ok(Json(response))
+}
+
+async fn claim_remote_task(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+    payload: Result<Json<TaskClaimRequest>, JsonRejection>,
+) -> Result<Json<TaskClaimResponse>, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    request.validate().map_err(|_| ApiError::BadRequest)?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let repository = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let handlers = state
+        .handlers
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let claim = repository
+        .claim_next_remote_step(
+            worker_id,
+            request.registration_generation,
+            registry.authentication_fingerprint(),
+            handlers.remote_pure_identifiers(),
+            state.execution.lease_duration,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    match claim {
+        Some(claim) => {
+            let handler_id = claim
+                .handler_id
+                .clone()
+                .ok_or(ApiError::WorkerExecutionDisabled)?;
+            let generation = claim
+                .registration_generation
+                .ok_or(ApiError::WorkerExecutionDisabled)?;
+            Ok(Json(TaskClaimResponse::Assigned {
+                task: Box::new(TaskAssignment {
+                    protocol_version: WorkerProtocolVersion::V1,
+                    worker_id,
+                    registration_generation: generation as u64,
+                    workflow_id: claim.workflow_run_id,
+                    step_id: claim.step_id,
+                    attempt_id: claim.attempt_id,
+                    attempt_number: u64::try_from(claim.attempt_number)
+                        .map_err(|_| ApiError::internal())?,
+                    handler_id,
+                    input: claim.input,
+                    operation_id: claim.operation_key,
+                    fencing_token: claim.fencing_token,
+                    lease_expires_at: claim.lease_expires_at,
+                    execution_deadline_at: chrono::Utc::now() + state.execution.handler_timeout,
+                    execution_timeout_ms: u64::try_from(
+                        state.execution.handler_timeout.as_millis(),
+                    )
+                    .map_err(|_| ApiError::internal())?,
+                    retry_policy: claim.retry_policy,
+                }),
+            }))
+        }
+        None => Ok(Json(TaskClaimResponse::NoWorkAvailable {
+            retry_after_ms: u64::try_from(state.execution.poll_interval.as_millis()).unwrap_or(250),
+        })),
+    }
+}
+
+async fn start_remote_task(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<StepLeaseHeartbeatRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    validate_remote_heartbeat(&request)?;
+    if request.attempt_id != attempt_id {
+        return Err(ApiError::BadRequest);
+    }
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?
+        .mark_remote_handler_invocation_started_by_attempt(
+            worker_id,
+            request.registration_generation,
+            attempt_id,
+            request.fencing_token,
+            registry.authentication_fingerprint(),
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn heartbeat_remote_task(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<StepLeaseHeartbeatRequest>, JsonRejection>,
+) -> Result<Json<StepLeaseHeartbeatResponse>, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    validate_remote_heartbeat(&request)?;
+    if request.attempt_id != attempt_id {
+        return Err(ApiError::BadRequest);
+    }
+    let repository = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let fingerprint = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?
+        .authentication_fingerprint();
+    match repository
+        .renew_remote_lease_by_attempt(
+            worker_id,
+            request.registration_generation,
+            attempt_id,
+            request.fencing_token,
+            fingerprint,
+            state.execution.lease_duration,
+        )
+        .await
+    {
+        Ok(lease_expires_at) => Ok(Json(StepLeaseHeartbeatResponse::Renewed {
+            lease_expires_at,
+        })),
+        Err(PersistenceError::LeaseLost) => Ok(Json(StepLeaseHeartbeatResponse::LeaseLost)),
+        Err(error) => Err(ApiError::Persistence(error)),
+    }
+}
+
+async fn submit_remote_result(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<TaskResultSubmission>, JsonRejection>,
+) -> Result<Json<TaskResultAcknowledgement>, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    request.validate().map_err(|_| ApiError::BadRequest)?;
+    if request.attempt_id != attempt_id {
+        return Err(ApiError::BadRequest);
+    }
+    let bytes = serde_json::to_vec(&request).map_err(|_| ApiError::BadRequest)?;
+    let outcome_fingerprint: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let authentication_fingerprint = registry.authentication_fingerprint();
+    let repository = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let remote_context = RemoteTaskContext {
+        worker_id,
+        registration_generation: request.registration_generation,
+        attempt_id,
+        fencing_token: request.fencing_token,
+        authentication_fingerprint,
+        outcome_fingerprint,
+    };
+    let acknowledgement = match request.outcome {
+        TaskResultOutcome::Succeeded { output } => repository
+            .complete_remote_step(remote_context, output)
+            .await
+            .map_err(ApiError::Persistence)?,
+        TaskResultOutcome::Failed {
+            error_code,
+            category,
+        } => repository
+            .fail_remote_step_with_retry(remote_context, &error_code, category)
+            .await
+            .map_err(ApiError::Persistence)?,
+    };
+    let acknowledgement =
+        serde_json::from_value(acknowledgement).map_err(|_| ApiError::internal())?;
+    Ok(Json(acknowledgement))
+}
+
+fn ensure_remote_execution(state: &AppState) -> Result<(), ApiError> {
+    if state.remote_execution_enabled {
+        Ok(())
+    } else {
+        Err(ApiError::WorkerExecutionDisabled)
+    }
+}
+
+fn validate_remote_heartbeat(request: &StepLeaseHeartbeatRequest) -> Result<(), ApiError> {
+    if request.registration_generation == 0 || request.fencing_token <= 0 {
+        return Err(ApiError::BadRequest);
+    }
+    Ok(())
+}
+
+async fn get_worker(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+) -> Result<Json<WorkerRecord>, ApiError> {
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    Ok(Json(
+        registry
+            .get(worker_id)
+            .await
+            .map_err(ApiError::WorkerRegistry)?,
+    ))
+}
+
+async fn list_workers(
+    State(state): State<AppState>,
+    query: Result<Query<WorkerPageQuery>, QueryRejection>,
+) -> Result<Json<WorkerPage<WorkerRecord>>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50).min(state.worker_page_size);
+    let offset = query.offset.unwrap_or(0);
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let items = registry
+        .list(limit, offset)
+        .await
+        .map_err(ApiError::WorkerRegistry)?;
+    Ok(Json(WorkerPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+async fn list_worker_events(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+    query: Result<Query<WorkerPageQuery>, QueryRejection>,
+) -> Result<Json<WorkerPage<WorkerLifecycleEvent>>, ApiError> {
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50).min(state.worker_page_size);
+    let offset = query.offset.unwrap_or(0);
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let items = registry
+        .events(worker_id, limit, offset)
+        .await
+        .map_err(ApiError::WorkerRegistry)?;
+    Ok(Json(WorkerPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResolveExternalOperationRequest {
     expected_version: i64,
     status: ExternalOperationStatus,
@@ -221,7 +652,7 @@ async fn create_workflow(
         }
     })?;
     let repository = required_repository(&state)?;
-    if state.execution_required {
+    if state.execution_required || state.remote_execution_enabled {
         if request.steps.is_empty() {
             return Err(ApiError::Persistence(
                 PersistenceError::EmptyExecutableWorkflow,
@@ -230,10 +661,17 @@ async fn create_workflow(
         let handlers = state.handlers.as_ref().ok_or(ApiError::Persistence(
             PersistenceError::ExecutionUnavailable,
         ))?;
+        let available_handlers = if state.remote_execution_enabled {
+            handlers.remote_pure_identifiers()
+        } else {
+            handlers.identifiers()
+        };
         if request.steps.iter().any(|step| {
-            step.handler_id
-                .as_deref()
-                .is_none_or(|identifier| !handlers.contains(identifier))
+            step.handler_id.as_deref().is_none_or(|identifier| {
+                !available_handlers
+                    .iter()
+                    .any(|available| available == identifier)
+            })
         }) {
             return Err(ApiError::Persistence(PersistenceError::InvalidHandler));
         }
@@ -249,15 +687,18 @@ async fn create_workflow(
             retry_policy: step.retry_policy,
         })
         .collect();
-    let record = repository
-        .create_workflow(WorkflowCreate {
-            id: RunId::new(),
-            name: request.name,
-            input: request.input,
-            steps,
-        })
-        .await
-        .map_err(ApiError::Persistence)?;
+    let workflow = WorkflowCreate {
+        id: RunId::new(),
+        name: request.name,
+        input: request.input,
+        steps,
+    };
+    let record = if state.remote_execution_enabled {
+        repository.create_remote_workflow(workflow).await
+    } else {
+        repository.create_workflow(workflow).await
+    }
+    .map_err(ApiError::Persistence)?;
     #[cfg(feature = "test-support")]
     if std::env::var("AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT").is_ok_and(|value| value == "1") {
         std::future::pending::<()>().await;

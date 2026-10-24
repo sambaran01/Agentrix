@@ -46,8 +46,11 @@
 **Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency; the Python SDK submits and inspects supported Rust-handler workflows without claiming Python callable execution. Local M3.6 evidence, residual limitations, and release gates are in [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 
-## M4 — Permissions, approvals, security [NOT STARTED]
-**Tasks:** Rust-backed deny-by-default tool policy; per-tool authorization; approval wait/resume/reject/expire; audit events; budgets; explicit isolation threat model and enforcement.
+## M4 — Distributed worker control plane, permissions, approvals, security [IN PROGRESS]
+**Tasks:**
+- [x] M4.1 Authenticated worker registration, capability advertisement, heartbeats, registration leases, expiry, and lifecycle inspection. Local Rust/PostgreSQL tests and real two-worker/coordinator process acceptance pass; hosted CI remains pending. No task claiming or remote execution is implemented.
+- [x] M4.2 Remote Rust task claiming, capability-aware dispatch, independent worker execution, fenced result submission, durable duplicate-result acknowledgements, and crash/restart recovery. Local PostgreSQL and multi-process acceptance passed; hosted CI remains unverified.
+- [ ] M4.3–M4.6: Rust-backed deny-by-default tool policy; per-tool authorization; approval wait/resume/reject/expire; audit events; budgets; explicit isolation threat model and enforcement. NOT STARTED.
 **Exit:** Unauthorized tool effects blocked in tests; approvals survive restart; denial and expiration tested.
 **Risks:** sandbox escape, policy bypass. **Deferred:** broad enterprise IAM.
 

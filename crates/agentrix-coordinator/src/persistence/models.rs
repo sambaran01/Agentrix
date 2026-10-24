@@ -87,6 +87,7 @@ pub struct ClaimedStep {
     pub attempt_id: Uuid,
     pub attempt_number: i64,
     pub worker_id: WorkerId,
+    pub registration_generation: Option<i64>,
     pub fencing_token: i64,
     pub lease_expires_at: DateTime<Utc>,
     pub retry_policy: RetryPolicy,
@@ -295,6 +296,7 @@ pub(super) struct LeaseCheckRow {
     pub lease_owner: Option<Uuid>,
     pub current_attempt_id: Option<Uuid>,
     pub fencing_token: i64,
+    pub worker_registration_generation: Option<i64>,
     pub lease_valid: bool,
 }
 

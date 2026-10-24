@@ -4,7 +4,7 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and eventually durably executing AI agents**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; a Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; later milestones add permissioned tools and approvals, a local observability UI, and distributed workers.
 
-> **Status: M1–M2 and M3.1–M3.6 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, and explicit external-effect reconciliation. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+> **Status: M1–M2, M3.1–M3.6, and M4.1–M4.2 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, explicit external-effect reconciliation, and an authenticated worker control plane. M4.2 adds remote execution only for explicitly registered pure Rust handlers; it does not authorize remote external effects. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -35,7 +35,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
-| M4 | Tool permissions, approvals, audit and isolation | Not started |
+| M4 | Distributed worker control plane, tool permissions, approvals, audit and isolation | M4.1–M4.2 complete locally; M4.3–M4.6 not started |
 | M5 | OpenTelemetry and React dashboard | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
 
@@ -509,6 +509,95 @@ cargo test --workspace
 CI provisions its own disposable PostgreSQL service and runs the same
 integration suite. Unit tests do not require PostgreSQL, but the full workspace
 test command fails visibly if this dedicated database setting is missing.
+
+## Worker control plane (M4.1)
+
+M4.1 adds a separate `agentrix-worker` executable and shared `agentrix-protocol`
+crate for `worker-protocol/v1`. This is a registration/control client only:
+workers authenticate, advertise Rust runtime capabilities, renew a PostgreSQL-
+backed registration lease, and send a final stop status on graceful shutdown.
+It does not claim tasks, run handlers, connect to PostgreSQL, or replace the
+M3.3 in-process workflow executor. Worker registration leases are independent
+of M3 step-execution leases.
+
+For local use, start PostgreSQL and the coordinator in separate PowerShell
+terminals (Linux/macOS commands are equivalent with `export`):
+
+```powershell
+$env:AGENTRIX_PERSISTENCE_MODE = "postgres"
+$env:AGENTRIX_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix"
+$env:AGENTRIX_WORKER_CONTROL_PLANE = "enabled"
+$env:AGENTRIX_WORKER_AUTH_TOKEN = "<at-least-32-random-characters>"
+cargo run -p agentrix-coordinator
+```
+
+In another terminal, run a worker with a unique lowercase UUID. Keep the token
+out of command history and logs; environment variables here are only a local
+development example:
+
+```powershell
+$env:AGENTRIX_WORKER_ID = "11111111-1111-4111-8111-111111111111"
+$env:AGENTRIX_COORDINATOR_URL = "http://127.0.0.1:8080"
+$env:AGENTRIX_WORKER_AUTH_TOKEN = "<same-token-as-coordinator>"
+$env:AGENTRIX_WORKER_HANDLER_IDS = "json.identity"
+cargo run -p agentrix-worker
+```
+
+Set `AGENTRIX_WORKER_ID` to a different UUID for a second process. Inspect
+workers with an authenticated request:
+
+```powershell
+Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:AGENTRIX_WORKER_AUTH_TOKEN" } `
+  http://127.0.0.1:8080/v1/workers
+```
+
+**Linux/macOS:** in the coordinator terminal, export the PostgreSQL URL,
+`AGENTRIX_WORKER_CONTROL_PLANE=enabled`, and the same high-entropy token, then
+run `cargo run -p agentrix-coordinator`. In each worker terminal, export a
+unique `AGENTRIX_WORKER_ID`, `AGENTRIX_COORDINATOR_URL=http://127.0.0.1:8080`,
+and the token, then run `cargo run -p agentrix-worker`. Query the authenticated
+inspection route with `curl -H "Authorization: Bearer $AGENTRIX_WORKER_AUTH_TOKEN" http://127.0.0.1:8080/v1/workers`.
+
+The coordinator defaults to loopback and still rejects remote bind addresses.
+The worker requires HTTPS for non-loopback coordinator URLs; TLS termination
+and certificate operations are deployment responsibilities. Never send the
+shared bearer token over plaintext remote HTTP. Capabilities are descriptive
+only in M4.1 and grant no permissions. See [worker protocol API](docs/API_DESIGN.md#worker-control-plane-m41) and [security boundaries](docs/SECURITY.md).
+
+## Remote Rust execution (M4.2)
+
+Remote execution is opt-in and uses the same PostgreSQL claim, retry, lease,
+and fencing records as the M3 local executor. Set
+`AGENTRIX_EXECUTION_MODE=remote` on the coordinator, enable the authenticated
+worker control plane, then opt a worker into execution with
+`AGENTRIX_WORKER_EXECUTION_ENABLED=true`. The worker advertises
+`task_execution_v1` and its compiled handler identifiers. For example, a
+development worker can advertise `json.identity,test.delay`; the latter is a
+deterministic test-support handler. Workers never connect to PostgreSQL.
+
+Only coordinator-registered, explicitly remote-safe **pure** handlers are
+dispatchable. The initial `json.identity` reference handler is supported;
+`test.delay` is included for acceptance tests. Effectful handlers are rejected
+because M4.2 does not yet provide a remote external-effect intent/evidence
+protocol. A remote worker's capability advertisement is not authorization; the
+coordinator intersects it with its own handler registry. Keep the shared token
+and binaries within a trusted boundary.
+
+Protocol v1 adds the negotiated `task_execution_v1` feature and authenticated
+claim, step-heartbeat, start, and result routes. PostgreSQL atomically claims
+one eligible step, records the worker registration generation on its attempt,
+and allocates a fencing token. Submission checks both lease domains and stores
+an outcome fingerprint receipt in the same transaction as the result. Exact
+retries receive a duplicate acknowledgement without a second state transition;
+conflicting retries are rejected. `AGENTRIX_EXECUTION_MODE=enabled` (the
+default durable mode) retains in-process execution; `remote` prevents local
+workers from taking remote-mode workflows.
+
+For local multi-process acceptance, keep the coordinator loopback-only, use an
+isolated PostgreSQL database, configure the same high-entropy worker token, and
+launch separate worker processes with distinct UUIDs. See
+[remote worker API](docs/API_DESIGN.md#remote-task-execution-m42) and the
+[execution safety limits](docs/SECURITY.md#remote-task-execution-m42).
 
 ## Safety and correctness boundaries
 

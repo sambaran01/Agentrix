@@ -504,3 +504,157 @@ continue through their dedicated transactional routes. Python transport loss
 while creating remains ambiguous and is never converted into a definite
 failure or silently retried. Cross-language and remaining crash-boundary
 evidence is tracked in `docs/M3_RELEASE_READINESS.md`.
+
+## Worker control plane (M4.1)
+
+The optional Rust `agentrix-worker` executable speaks `worker-protocol/v1` to
+the Rust coordinator over HTTP/JSON. These endpoints require one coordinator-
+configured `Authorization: Bearer <token>` credential; credentials are never
+accepted in URLs. The worker has no PostgreSQL credentials or direct database
+connection. The coordinator only exposes these routes when worker control is
+enabled together with PostgreSQL persistence.
+
+| Method | Route | Contract |
+|---|---|---|
+| `POST` | `/v1/workers/register` | Authenticated registration; returns the accepted generation and DB-time lease settings |
+| `POST` | `/v1/workers/{worker_id}/heartbeat` | Authenticated generation- and sequence-checked heartbeat or stop status |
+| `GET` | `/v1/workers?limit=50&offset=0` | Authenticated bounded worker inspection, ordered by registration time and ID |
+| `GET` | `/v1/workers/{worker_id}` | Authenticated record inspection |
+| `GET` | `/v1/workers/{worker_id}/events?limit=50&offset=0` | Authenticated lifecycle event page in event-sequence order |
+
+The registration body includes `protocol_version`, logical UUID `worker_id`,
+per-process UUID `instance_id`, `runtime_version`, `capabilities`, and optional
+JSON `metadata`. Capability fields are runtime (`rust`), unique handler IDs,
+unique supported protocol features, and `max_concurrency` (1–1024). M4.1 treats
+all advertised capabilities as descriptive metadata; they do not authorize
+handlers or cause task dispatch. The response includes accepted protocol and
+IDs, `registration_generation`, heartbeat/lease milliseconds, server time,
+lease expiration, and lifecycle status.
+
+Heartbeats include protocol version, instance ID, generation, positive
+monotonic sequence, status (`ACTIVE`, `DRAINING`, or `STOPPED`), and optional
+bounded `health` JSON. Exact retransmission of the latest sequence and request
+is acknowledged as `duplicate: true` without extending the lease. A conflicting,
+older, skipped, expired, or stale-generation heartbeat is rejected (`409`);
+workers must re-register when the server reports a stale generation. An
+identical registration request from the same still-live instance is
+idempotently acknowledged without extending its lease. Changed payload for
+that instance conflicts; a second live instance for the same logical worker
+conflicts. After expiry or stop, a replacement receives the next generation.
+
+Lifecycle statuses are `REGISTERED`, `ACTIVE`, `DRAINING`, `EXPIRED`, and
+`STOPPED`. `available` is computed from `ACTIVE` plus an unexpired database-time
+lease, so delayed expiration scans do not report a stale lease as available.
+The coordinator expires due registrations in bounded batches and persists
+lifecycle events. Expiry means only that the lease elapsed; it does not prove
+process death and never changes M3 workflow step leases.
+
+UUIDs use lowercase hyphenated JSON strings and timestamps use UTC RFC 3339.
+Page sizes are 1–100, offsets 0–100000. Standard error envelopes use stable
+codes: `worker_unauthorized` (401), `invalid_worker_request` (400),
+`worker_metadata_too_large` (413), `worker_not_found` (404), registration or
+generation/sequence conflicts (409), and `persistence_unavailable` (503).
+Worker requests accept additive JSON object members, but unknown protocol
+versions and unsupported typed capabilities are rejected. Additive response
+fields can be ignored by v1 consumers; a breaking wire change requires a new
+protocol version.
+
+Coordinator configuration: `AGENTRIX_WORKER_CONTROL_PLANE=enabled`,
+`AGENTRIX_WORKER_AUTH_TOKEN` (32–4096 visible ASCII bytes, no whitespace),
+`AGENTRIX_WORKER_HEARTBEAT_SECS` (1–199),
+`AGENTRIX_WORKER_LEASE_SECS` (3–600),
+`AGENTRIX_WORKER_EXPIRATION_SCAN_SECS` (1–60), and
+`AGENTRIX_WORKER_MAX_METADATA_BYTES` (256–16384). Heartbeat must be less than
+one third of the lease. Worker configuration also supports
+`AGENTRIX_WORKER_ID`, `AGENTRIX_COORDINATOR_URL`,
+`AGENTRIX_WORKER_AUTH_TOKEN`, `AGENTRIX_WORKER_HANDLER_IDS`,
+`AGENTRIX_WORKER_MAX_CONCURRENCY`, `AGENTRIX_WORKER_METADATA`,
+`AGENTRIX_WORKER_MAX_METADATA_BYTES`, `AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS`,
+`AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS`, `AGENTRIX_WORKER_RETRY_BASE_MS`, and
+`AGENTRIX_WORKER_RETRY_MAX_MS`. The worker ID is logical identity; every
+process start creates a distinct instance ID; the server issues the
+registration generation; future step attempt IDs are unrelated.
+
+The shared bearer credential is hashed for comparison and only its SHA-256
+fingerprint is stored with registration metadata. The coordinator compares
+fixed-size digests in constant time and does not log credentials. This is a
+single shared local control-plane credential, not user/tenant identity or
+per-worker credential isolation. The coordinator remains loopback-only. A
+worker may use plaintext HTTP only to a loopback URL; non-loopback URLs require
+HTTPS. Deployments remain responsible for TLS configuration and certificate
+validation. No task claim, remote execution, or Python worker protocol is
+provided in M4.1.
+
+## Remote task execution (M4.2)
+
+M4.2 adds authenticated remote execution using the additive `task_execution_v1`
+feature in `worker-protocol/v1`. Registration-only M4.1 workers do not claim
+tasks unless they advertise this feature. The coordinator still accepts
+workflow requests through the existing Python durable API; set
+`AGENTRIX_EXECUTION_MODE=remote` to persist submitted workflows as REMOTE.
+`enabled`/`local` keeps the M3 in-process executor and existing workflows
+default to LOCAL through the additive migration.
+
+| Method | Route | Contract |
+|---|---|---|
+| `POST` | `/v1/workers/{worker_id}/tasks/claim` | Authenticated, generation-checked request; returns one assignment or `no_work_available` |
+| `POST` | `/v1/workers/{worker_id}/tasks/{attempt_id}/start` | Marks handler invocation started under both lease checks |
+| `POST` | `/v1/workers/{worker_id}/tasks/{attempt_id}/heartbeat` | Renews only the current step lease/fence; returns `renewed` or `lease_lost` |
+| `POST` | `/v1/workers/{worker_id}/tasks/{attempt_id}/result` | Submits success or classified handler failure; returns a durable acknowledgment |
+
+Every request uses the existing bearer authentication middleware and includes
+`protocol_version: "worker-protocol/v1"`. The claim request includes the
+registration generation and `max_tasks` (currently bounded to exactly one).
+Capability IDs are read from the persisted registration, not trusted from the
+claim body. Dispatch intersects those registered IDs with the coordinator's
+compiled remote-pure handler registry. No task is returned if the worker is
+inactive, the generation is stale, execution feature negotiation is absent,
+the handler is unsupported, or the worker is at its registered concurrency
+limit.
+
+An assignment contains workflow/step/attempt UUIDs, handler ID, persisted JSON
+input, stable step operation ID, attempt number, registration generation,
+fencing token, PostgreSQL lease expiry, retry policy, and an advisory execution
+deadline plus a remaining timeout budget. The worker uses a monotonic local
+timer for that budget; client clocks do not authorize a commit. Result output
+is bounded to 1 MiB. Inputs and unrelated workflow data are not included.
+
+The coordinator performs candidate locking, sequential predecessor checks,
+retry due-time checks, attempt creation, fence increment, and event append in
+the M3 repository claim transaction. Local claims filter `execution_mode =
+'LOCAL'`; remote claims filter `REMOTE`. Both claimers use row locking and
+PostgreSQL time, preventing local/remote dual ownership. The worker must keep
+both its registration lease and step lease valid. Result transactions validate
+active registration ID/generation/auth fingerprint plus current attempt,
+worker, fence, and unexpired step lease before committing.
+
+Success bodies use `outcome: "succeeded"` plus JSON output. Failure bodies use
+`outcome: "failed"`, a bounded sanitized code, and a typed error category. This
+initial protocol only allows pure handlers, so no remote external-effect
+evidence is accepted. M3 retries remain durable and use the persisted policy.
+Unknown/ambiguous external operations remain blocked by M3's existing
+attention/reconciliation state; M4.2 does not enable effectful remote handlers.
+
+On result acceptance, workflow/step/attempt state, the event, and a receipt
+fingerprint/acknowledgment are committed in one transaction. Repeating the
+exact typed submission with the same active registration generation and fence
+returns the saved acknowledgment with `duplicate: true`; it does not append an
+event. A differing result for the attempt is `409 worker_result_conflict`.
+Retries cannot use the receipt to bypass registration-generation or fencing
+checks. The HTTP acknowledgment means PostgreSQL committed the accepted
+submission; it does not itself assert an external effect.
+
+The worker process opts into task execution with
+`AGENTRIX_WORKER_EXECUTION_ENABLED=true`, which adds `task_execution_v1` to its
+registration. Only handlers compiled into the worker can be configured, and
+the coordinator must independently register the handler as remote-pure.
+Current reference coverage includes `json.identity` and test-support
+`test.delay`. Unknown handler IDs, untrusted Python code, arbitrary executable
+payloads, effectful handlers, DAGs, and remote Python workers are unsupported.
+`NEEDS_ATTENTION` is never claimable. Cancellation stops new claims and
+invalidates active step fences; a worker observes loss on its next lease
+heartbeat and must not submit a stale result.
+
+M4.2 preserves the Python durable client contract and does not add a Python
+worker API. Existing M3 local execution remains the default; remote routing is
+an explicit coordinator deployment mode, not inferred from client capabilities.

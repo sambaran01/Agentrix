@@ -1,0 +1,697 @@
+mod support;
+
+use agentrix_coordinator::{
+    app::build_router_with_execution,
+    config::AppConfig,
+    execution::{WorkerReadiness, reference_handlers},
+    persistence::{StepCreate, WorkflowCreate, WorkflowRepository},
+};
+use agentrix_core::{
+    RunId, StepId, WorkerId,
+    retry::{ExecutionErrorCategory, HandlerRetrySafety, RetryPolicy},
+};
+use agentrix_protocol::worker::{WORKER_PROTOCOL_V1, WorkerInstanceId};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-only-worker-token-with-at-least-32-bytes";
+
+fn configured_router(database: &support::TestDatabase) -> axum::Router {
+    let config = AppConfig::from_pairs([
+        ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+        ("AGENTRIX_DATABASE_URL", database.connection_url().as_str()),
+        ("AGENTRIX_EXECUTION_MODE", "remote"),
+        ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+        ("AGENTRIX_WORKER_AUTH_TOKEN", TOKEN),
+    ])
+    .unwrap();
+    build_router_with_execution(
+        config,
+        Some(WorkflowRepository::new(database.repository.pool().clone())),
+        reference_handlers().unwrap(),
+        WorkerReadiness::default(),
+    )
+}
+
+async fn send_json(router: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, value)
+}
+
+fn authorized_post(path: String, body: Value) -> Request<Body> {
+    Request::post(path)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn submit_identity_workflow(router: &axum::Router) -> String {
+    let (status, workflow) = send_json(
+        router,
+        authorized_post(
+            "/v1/workflows".to_owned(),
+            json!({
+                "name": "remote-identity",
+                "input": {},
+                "steps": [{"name": "identity", "handler_id": "json.identity", "input": {"value": 42}}]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    workflow["id"].as_str().unwrap().to_owned()
+}
+
+async fn register_worker(
+    router: &axum::Router,
+    worker_id: WorkerId,
+    handler_ids: Vec<&str>,
+) -> (WorkerInstanceId, u64) {
+    let instance_id = WorkerInstanceId::new();
+    let (status, registration) = send_json(
+        router,
+        authorized_post(
+            "/v1/workers/register".to_owned(),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "worker_id": worker_id,
+                "instance_id": instance_id,
+                "runtime_version": "test",
+                "capabilities": {
+                    "runtime": "rust",
+                    "handler_ids": handler_ids,
+                    "protocol_features": ["registration_v1", "heartbeats_v1", "task_execution_v1"],
+                    "max_concurrency": 1
+                },
+                "metadata": null
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    (
+        instance_id,
+        registration["registration_generation"].as_u64().unwrap(),
+    )
+}
+
+async fn activate_worker(
+    router: &axum::Router,
+    worker_id: WorkerId,
+    instance_id: WorkerInstanceId,
+    generation: u64,
+) {
+    let (status, body) = send_json(
+        router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/heartbeat"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "instance_id": instance_id,
+                "registration_generation": generation,
+                "sequence": 1,
+                "status": "ACTIVE",
+                "health": null
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn claim_request(generation: u64) -> Value {
+    json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "registration_generation": generation,
+        "max_tasks": 1
+    })
+}
+
+#[tokio::test]
+async fn remote_claim_and_result_are_fenced_and_idempotent() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let workflow_id = submit_identity_workflow(&router).await;
+    let second_workflow_id = submit_identity_workflow(&router).await;
+    assert!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), std::time::Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+
+    let (status, claim_response) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let task = &claim_response["task"];
+    assert_eq!(claim_response["status"], "assigned");
+    assert_eq!(task["handler_id"], "json.identity");
+    assert_eq!(task["registration_generation"], generation);
+    let attempt_id = task["attempt_id"].as_str().unwrap();
+    let fencing_token = task["fencing_token"].as_i64().unwrap();
+
+    let (at_capacity_status, at_capacity) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(at_capacity_status, StatusCode::OK);
+    assert_eq!(at_capacity["status"], "no_work_available");
+
+    let start = Request::post(format!("/v1/workers/{worker_id}/tasks/{attempt_id}/start"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": generation,
+                "attempt_id": attempt_id,
+                "fencing_token": fencing_token
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(start).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let result = json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "registration_generation": generation,
+        "attempt_id": attempt_id,
+        "fencing_token": fencing_token,
+        "outcome": {"outcome": "succeeded", "output": {"value": 42}}
+    });
+    let result_path = format!("/v1/workers/{worker_id}/tasks/{attempt_id}/result");
+    let (first_status, first_ack) = send_json(
+        &router,
+        authorized_post(result_path.clone(), result.clone()),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK);
+    assert_eq!(first_ack["accepted"], true);
+    assert_eq!(first_ack["duplicate"], false);
+
+    let (duplicate_status, duplicate_ack) =
+        send_json(&router, authorized_post(result_path.clone(), result)).await;
+    assert_eq!(duplicate_status, StatusCode::OK);
+    assert_eq!(duplicate_ack["duplicate"], true);
+
+    let mut conflicting = json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "registration_generation": generation,
+        "attempt_id": attempt_id,
+        "fencing_token": fencing_token,
+        "outcome": {"outcome": "succeeded", "output": {"value": 43}}
+    });
+    let (conflict_status, conflict) =
+        send_json(&router, authorized_post(result_path, conflicting.take())).await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "worker_result_conflict");
+
+    let (workflow_status, record) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(workflow_status, StatusCode::OK);
+    assert_eq!(record["status"], "COMPLETED");
+    let (events_status, events) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/events"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(events_status, StatusCode::OK);
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event_type"] == "step.completed")
+            .count(),
+        1
+    );
+
+    let (second_claim_status, second_claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(second_claim_status, StatusCode::OK);
+    assert_eq!(second_claim["status"], "assigned");
+    assert_eq!(second_claim["task"]["workflow_id"], second_workflow_id);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_requires_advertised_server_safe_capability() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    submit_identity_workflow(&router).await;
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["test.unsupported"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+    let (status, response) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["status"], "no_work_available");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn remote_workers_do_not_claim_local_workflows() {
+    let database = support::TestDatabase::migrated().await;
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: RunId::new(),
+            name: "local-only".to_owned(),
+            input: json!({}),
+            steps: vec![StepCreate {
+                id: StepId::new(),
+                name: "identity".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"value": 1})),
+                retry_policy: Default::default(),
+            }],
+        })
+        .await
+        .unwrap();
+    let router = configured_router(&database);
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+    let (status, response) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["status"], "no_work_available");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_remote_claims_cannot_own_the_same_step() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let workflow_id = submit_identity_workflow(&router).await;
+    let worker_a = WorkerId::new();
+    let worker_b = WorkerId::new();
+    let (instance_a, generation_a) =
+        register_worker(&router, worker_a, vec!["json.identity"]).await;
+    let (instance_b, generation_b) =
+        register_worker(&router, worker_b, vec!["json.identity"]).await;
+    activate_worker(&router, worker_a, instance_a, generation_a).await;
+    activate_worker(&router, worker_b, instance_b, generation_b).await;
+
+    let (first, second) = tokio::join!(
+        send_json(
+            &router,
+            authorized_post(
+                format!("/v1/workers/{worker_a}/tasks/claim"),
+                claim_request(generation_a),
+            ),
+        ),
+        send_json(
+            &router,
+            authorized_post(
+                format!("/v1/workers/{worker_b}/tasks/claim"),
+                claim_request(generation_b),
+            ),
+        ),
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    let assigned = [&first.1, &second.1]
+        .into_iter()
+        .filter(|response| response["status"] == "assigned")
+        .collect::<Vec<_>>();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(
+        [first.1["status"].as_str(), second.1["status"].as_str()]
+            .into_iter()
+            .filter(|status| *status == Some("no_work_available"))
+            .count(),
+        1
+    );
+    let (attempt_status, attempts) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/workflows/{workflow_id}/steps/{}/attempts?limit=10",
+            assigned[0]["task"]["step_id"].as_str().unwrap()
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(attempt_status, StatusCode::OK);
+    assert_eq!(attempts.as_array().unwrap().len(), 1);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_reclaimed_step_rejects_the_previous_remote_fencing_token() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let workflow_id = submit_identity_workflow(&router).await;
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+    let (first_status, first_claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK);
+    let first_task = &first_claim["task"];
+    let step_id = first_task["step_id"].as_str().unwrap();
+    let first_attempt = first_task["attempt_id"].as_str().unwrap();
+    let first_fence = first_task["fencing_token"].as_i64().unwrap();
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(uuid::Uuid::parse_str(step_id).unwrap())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let (second_status, second_claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(second_status, StatusCode::OK);
+    let second_task = &second_claim["task"];
+    assert_ne!(second_task["attempt_id"], first_attempt);
+    assert!(second_task["fencing_token"].as_i64().unwrap() > first_fence);
+
+    let (stale_status, stale_error) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/{first_attempt}/result"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": generation,
+                "attempt_id": first_attempt,
+                "fencing_token": first_fence,
+                "outcome": {"outcome": "succeeded", "output": {"stale": true}}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+    assert_eq!(stale_error["error"]["code"], "version_conflict");
+
+    let (commit_status, _) = send_json(
+        &router,
+        authorized_post(
+            format!(
+                "/v1/workers/{worker_id}/tasks/{}/result",
+                second_task["attempt_id"].as_str().unwrap()
+            ),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": generation,
+                "attempt_id": second_task["attempt_id"],
+                "fencing_token": second_task["fencing_token"],
+                "outcome": {"outcome": "succeeded", "output": {"value": 42}}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(commit_status, StatusCode::OK);
+    let (workflow_status, workflow) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(workflow_status, StatusCode::OK);
+    assert_eq!(workflow["status"], "COMPLETED");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_old_registration_generation_cannot_submit_a_claimed_result() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    submit_identity_workflow(&router).await;
+    let worker_id = WorkerId::new();
+    let (old_instance, old_generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, old_instance, old_generation).await;
+    let (claim_status, claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(old_generation),
+        ),
+    )
+    .await;
+    assert_eq!(claim_status, StatusCode::OK);
+    let task = &claim["task"];
+    let attempt_id = task["attempt_id"].as_str().unwrap();
+    let fencing_token = task["fencing_token"].as_i64().unwrap();
+
+    let (stopped_status, _) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/heartbeat"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "instance_id": old_instance,
+                "registration_generation": old_generation,
+                "sequence": 2,
+                "status": "STOPPED",
+                "health": null
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(stopped_status, StatusCode::OK);
+    let (new_instance, new_generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    assert_ne!(new_instance, old_instance);
+    assert_eq!(new_generation, old_generation + 1);
+
+    let (result_status, error) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/{attempt_id}/result"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": old_generation,
+                "attempt_id": attempt_id,
+                "fencing_token": fencing_token,
+                "outcome": {"outcome": "succeeded", "output": {"value": 42}}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(result_status, StatusCode::CONFLICT);
+    assert_eq!(error["error"]["code"], "worker_generation_stale");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn remote_retry_submission_is_durable_and_duplicate_ack_is_idempotent() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let workflow_id = RunId::new();
+    let step_id = StepId::new();
+    database
+        .repository
+        .create_remote_workflow(WorkflowCreate {
+            id: workflow_id,
+            name: "remote-retry".to_owned(),
+            input: json!({}),
+            steps: vec![StepCreate {
+                id: step_id,
+                name: "retryable".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"value": 42})),
+                retry_policy: RetryPolicy {
+                    max_attempts: 2,
+                    initial_delay_ms: 50,
+                    max_delay_ms: 50,
+                    backoff_multiplier_milli: 1_000,
+                    jitter_percent: 0,
+                    retryable_error_categories: vec![ExecutionErrorCategory::Unavailable],
+                    handler_safety: HandlerRetrySafety::Pure,
+                },
+            }],
+        })
+        .await
+        .unwrap();
+
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+    let (claim_status, claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(claim_status, StatusCode::OK);
+    let task = &claim["task"];
+    let attempt_id = task["attempt_id"].as_str().unwrap();
+    let fencing_token = task["fencing_token"].as_i64().unwrap();
+    let request = json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "registration_generation": generation,
+        "attempt_id": attempt_id,
+        "fencing_token": fencing_token,
+        "outcome": {"outcome": "failed", "error_code": "upstream_unavailable", "category": "UNAVAILABLE"}
+    });
+    let result_path = format!("/v1/workers/{worker_id}/tasks/{attempt_id}/result");
+    let (failure_status, first_ack) = send_json(
+        &router,
+        authorized_post(result_path.clone(), request.clone()),
+    )
+    .await;
+    assert_eq!(failure_status, StatusCode::OK);
+    assert_eq!(first_ack["retry_decision"], "SCHEDULED");
+    let (duplicate_status, duplicate_ack) =
+        send_json(&router, authorized_post(result_path, request)).await;
+    assert_eq!(duplicate_status, StatusCode::OK);
+    assert_eq!(duplicate_ack["duplicate"], true);
+
+    let second_claim = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (status, response) = send_json(
+                &router,
+                authorized_post(
+                    format!("/v1/workers/{worker_id}/tasks/claim"),
+                    claim_request(generation),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            if response["status"] == "assigned" {
+                break response;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the durable retry becomes eligible");
+    let second_task = &second_claim["task"];
+    assert_eq!(second_task["attempt_number"], 2);
+    assert_eq!(second_task["operation_id"], task["operation_id"]);
+    assert!(second_task["fencing_token"].as_i64().unwrap() > fencing_token);
+    let second_attempt = second_task["attempt_id"].as_str().unwrap();
+    let (success_status, success_ack) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/{second_attempt}/result"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": generation,
+                "attempt_id": second_attempt,
+                "fencing_token": second_task["fencing_token"],
+                "outcome": {"outcome": "succeeded", "output": {"value": 42}}
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(success_status, StatusCode::OK);
+    assert_eq!(success_ack["accepted"], true);
+
+    let (attempt_status, attempts) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/workflows/{workflow_id}/steps/{step_id}/attempts?limit=10"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(attempt_status, StatusCode::OK);
+    assert_eq!(attempts.as_array().unwrap().len(), 2);
+    let (event_status, events) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/events?limit=100"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(event_status, StatusCode::OK);
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event_type"] == "step.retry_scheduled")
+            .count(),
+        1
+    );
+    let (workflow_status, workflow) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(workflow_status, StatusCode::OK);
+    assert_eq!(workflow["status"], "COMPLETED");
+    database.cleanup().await;
+}

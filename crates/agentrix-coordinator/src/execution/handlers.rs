@@ -29,6 +29,7 @@ type ErasedReconciler = dyn Fn(ExecutionContext) -> ReconcileFuture + Send + Syn
 struct RegisteredHandler {
     handler: Arc<ErasedHandler>,
     safety: HandlerRetrySafety,
+    remote_execution_safe: bool,
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -197,7 +198,31 @@ impl StepHandlerRegistry {
         Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_inner(identifier, safety, move |value, _context| {
+        self.register_inner(identifier, safety, false, move |value, _context| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let input = serde_json::from_value::<I>(value)
+                    .map_err(|_| HandlerError::new("invalid_input"))?;
+                let output = handler(input).await?;
+                serde_json::to_value(output).map_err(|_| HandlerError::new("invalid_output"))
+            })
+        })
+    }
+
+    pub fn register_remote_pure_with_safety<I, O, F, Fut>(
+        &mut self,
+        identifier: &str,
+        safety: HandlerRetrySafety,
+        handler: F,
+    ) -> Result<(), HandlerRegistryError>
+    where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_inner(identifier, safety, true, move |value, _context| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let input = serde_json::from_value::<I>(value)
@@ -221,7 +246,7 @@ impl StepHandlerRegistry {
         Fut: Future<Output = Result<O, HandlerError>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_inner(identifier, safety, move |value, context| {
+        self.register_inner(identifier, safety, false, move |value, context| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let input = serde_json::from_value::<I>(value)
@@ -264,6 +289,7 @@ impl StepHandlerRegistry {
         &mut self,
         identifier: &str,
         safety: HandlerRetrySafety,
+        remote_execution_safe: bool,
         erased: F,
     ) -> Result<(), HandlerRegistryError>
     where
@@ -286,6 +312,7 @@ impl StepHandlerRegistry {
             RegisteredHandler {
                 handler: erased,
                 safety,
+                remote_execution_safe,
             },
         );
         Ok(())
@@ -305,6 +332,22 @@ impl StepHandlerRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .cloned()
+            .collect();
+        identifiers.sort();
+        identifiers
+    }
+
+    pub fn remote_pure_identifiers(&self) -> Vec<String> {
+        let mut identifiers: Vec<_> = self
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(identifier, registered)| {
+                registered
+                    .remote_execution_safe
+                    .then_some(identifier.clone())
+            })
             .collect();
         identifiers.sort();
         identifiers
@@ -367,7 +410,11 @@ impl StepHandlerRegistry {
 
 pub fn reference_handlers() -> Result<StepHandlerRegistry, HandlerRegistryError> {
     let mut handlers = StepHandlerRegistry::new();
-    handlers.register("json.identity", |input: Value| async move { Ok(input) })?;
+    handlers.register_remote_pure_with_safety(
+        "json.identity",
+        HandlerRetrySafety::NonRepeatable,
+        |input: Value| async move { Ok(input) },
+    )?;
     #[cfg(feature = "test-support")]
     register_test_support_handlers(&mut handlers)?;
     Ok(handlers)
@@ -387,7 +434,7 @@ fn register_test_support_handlers(
         duration_ms: u64,
     }
 
-    handlers.register_with_safety(
+    handlers.register_remote_pure_with_safety(
         "test.delay",
         HandlerRetrySafety::Pure,
         |input: DelayInput| async move {
@@ -447,4 +494,18 @@ fn valid_identifier(identifier: &str) -> bool {
         && bytes
             .iter()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(byte))
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod test_support_tests {
+    use super::reference_handlers;
+
+    #[test]
+    fn reference_registry_includes_only_expected_test_support_handlers() {
+        let handlers = reference_handlers().unwrap();
+        assert!(handlers.contains("json.identity"));
+        assert!(handlers.contains("test.delay"));
+        assert!(handlers.contains("test.confirmed_then_wait"));
+        assert!(handlers.contains("test.ambiguous"));
+    }
 }

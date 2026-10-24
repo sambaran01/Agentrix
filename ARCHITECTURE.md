@@ -73,8 +73,8 @@ not network isolation.
 
 ## M3 control and execution planes
 - **Control plane (Rust):** stable Rust with Tokio for bounded asynchronous orchestration and scheduling; Axum for backend APIs; Tower/tower-http middleware; SQLx for PostgreSQL access and migrations; Serde/serde_json for versioned wire and stored formats. It owns workflow lifecycle/transitions, task dispatch, worker leases and fencing, retry/backoff, checkpoint persistence, crash recovery/resumption, cancellation/timeouts, durable action records and idempotency coordination, permissions/approval enforcement as M4 arrives, event persistence, and operational APIs.
-- **Execution plane (Python):** Python SDK/agent adapters own AI-agent execution, tools, and model integrations. A versioned Python worker protocol is a later M3 phase; M3.3 currently runs only registered in-process Rust step handlers. Workers do not own scheduling truth.
-- **Service boundary:** coordinator and workers communicate over a versioned HTTP/JSON protocol. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
+- **Execution plane:** Python owns AI-agent execution and integrations. Durable workflows execute only registered Rust handlers: in-process in M3 and, optionally, in separate `agentrix-worker` processes from M4.2. M4.2 permits only coordinator-allowlisted pure handlers; it does not run Python callables.
+- **Service boundary:** coordinator and workers communicate over versioned HTTP/JSON (`worker-protocol/v1`, with additive `task_execution_v1` negotiation). Workers do not connect directly to PostgreSQL. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
 - **Persistence plane (PostgreSQL):** authoritative workflows, step states, leases, action records, event ordering, checkpoints, and audit. Rust uses transactional SQLx operations; recovery derives from committed database state.
 - **Coordination plane (Redis Streams, M6):** wake-up/delivery hints for distributed workers, never authoritative state. Every delivery must be reconciled against PostgreSQL state and fencing.
 - **Observability plane (M5):** Rust and Python emit OpenTelemetry signals; React/TypeScript dashboard reads actual run/workflow data through Rust query APIs. Telemetry and UI are not workflow truth.
@@ -91,10 +91,43 @@ schedules, stable per-step operation identities, external-operation outcomes,
 query-only reconciliation, and version-checked manual resolution. M3.5 adds an
 optional async Python client over the existing versioned HTTP/JSON
 boundary and a read-only persisted-results route. Rust/PostgreSQL remains
-authoritative; Python callables are not sent to or executed by Rust. Python
-worker dispatch, checkpoints, DAG scheduling, and distributed coordination
-remain future work. The Python local-run, recording, replay, and regression
-paths remain separate.
+authoritative; Python callables are not sent to or executed by Rust. M4.1
+introduces authenticated registration, capability metadata, heartbeat leases,
+and expiry for independent Rust worker processes. M4.2 adds opt-in remote
+claiming and execution of coordinator-approved pure Rust handlers, using the
+same PostgreSQL attempts, fencing, and retry state as local execution. Remote
+external-effect handlers remain disabled until their safety protocol is
+available. DAG scheduling remains future work. The Python local-run,
+recording, replay, and regression paths remain separate.
+
+```mermaid
+flowchart LR
+    SDK[Python SDK] -->|workflow v1 HTTP/JSON| C[Rust Coordinator / Axum]
+    C -->|SQLx transactions| PG[(PostgreSQL authoritative state)]
+    W1[Rust Worker A: register, claim, heartbeat, execute, submit] <-->|authenticated worker-protocol/v1 + task_execution_v1| C
+    W2[Rust Worker B: register, claim, heartbeat, execute, submit] <-->|authenticated worker-protocol/v1 + task_execution_v1| C
+    C -->|M3.3 in-process execution| H[Registered Rust handlers]
+    W1 -->|compiled pure handlers only| H
+    W2 -->|compiled pure handlers only| H
+```
+
+M4.1 worker-registration leases and lifecycle events are stored in PostgreSQL
+and are separate from M3 step-attempt leases and fencing tokens. The
+coordinator expiration scanner uses database time and persists expiry; an
+expired registration means only that its heartbeat lease elapsed, not proof
+that the worker process died. Worker capabilities are metadata only and do not
+authorize or dispatch task execution.
+
+In M4.2, a remote claim locks the active worker registration and an eligible
+REMOTE workflow/step in one PostgreSQL transaction. It requires an unexpired
+registration lease, negotiated execution feature, advertised handler ID, and
+coordinator-side remote-pure allowlist membership. An attempt stores the
+registration generation and execution fencing token. Every start, step
+heartbeat, and result operation checks both identities and both leases. Local
+and remote claim queries partition on persisted workflow execution mode, so
+they cannot claim the same workflow. A result receipt and state/event commit
+are atomic; exact repeat submissions return the original acknowledgment, while
+conflicting repeats fail.
 
 ```mermaid
 stateDiagram-v2

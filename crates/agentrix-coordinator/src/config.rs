@@ -2,6 +2,7 @@ use std::{env, net::SocketAddr, str::FromStr, time::Duration};
 
 use crate::execution::ExecutionConfig;
 use crate::persistence::{DatabaseConfig, MigrationMode};
+use crate::worker_auth::WorkerCredential;
 use sqlx::postgres::PgConnectOptions;
 use thiserror::Error;
 
@@ -113,6 +114,30 @@ pub enum PersistenceMode {
 pub enum WorkflowExecutionMode {
     Disabled,
     Enabled,
+    Remote,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerControlConfig {
+    pub enabled: bool,
+    pub credential: Option<WorkerCredential>,
+    pub heartbeat_interval: Duration,
+    pub lease_duration: Duration,
+    pub expiration_scan_interval: Duration,
+    pub max_metadata_bytes: usize,
+}
+
+impl Default for WorkerControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            credential: None,
+            heartbeat_interval: Duration::from_secs(5),
+            lease_duration: Duration::from_secs(30),
+            expiration_scan_interval: Duration::from_secs(2),
+            max_metadata_bytes: 4_096,
+        }
+    }
 }
 
 impl FromStr for WorkflowExecutionMode {
@@ -121,10 +146,11 @@ impl FromStr for WorkflowExecutionMode {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "disabled" => Ok(Self::Disabled),
-            "enabled" => Ok(Self::Enabled),
+            "enabled" | "local" => Ok(Self::Enabled),
+            "remote" => Ok(Self::Remote),
             _ => Err(ConfigError::invalid(
                 "AGENTRIX_EXECUTION_MODE",
-                "disabled or enabled",
+                "disabled, enabled (local), or remote",
             )),
         }
     }
@@ -187,6 +213,7 @@ pub struct AppConfig {
     pub database: Option<DatabaseConfig>,
     pub execution_mode: WorkflowExecutionMode,
     pub execution: ExecutionConfig,
+    pub worker_control: WorkerControlConfig,
 }
 
 impl Default for AppConfig {
@@ -204,6 +231,7 @@ impl Default for AppConfig {
             database: None,
             execution_mode: WorkflowExecutionMode::Disabled,
             execution: ExecutionConfig::default(),
+            worker_control: WorkerControlConfig::default(),
         }
     }
 }
@@ -234,6 +262,12 @@ impl AppConfig {
         let mut workflow_lease_seconds = 30;
         let mut workflow_heartbeat_seconds = 5;
         let mut step_handler_timeout_seconds = 300;
+        let mut worker_control_enabled = false;
+        let mut worker_auth_token = None;
+        let mut worker_heartbeat_seconds = 5;
+        let mut worker_lease_seconds = 30;
+        let mut worker_expiration_scan_seconds = 2;
+        let mut worker_max_metadata_bytes = 4_096;
 
         for (key, value) in pairs {
             match key.as_str() {
@@ -329,6 +363,43 @@ impl AppConfig {
                         3_600,
                     )?;
                 }
+                "AGENTRIX_WORKER_CONTROL_PLANE" => {
+                    worker_control_enabled = match value.as_str() {
+                        "enabled" => true,
+                        "disabled" => false,
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                "AGENTRIX_WORKER_CONTROL_PLANE",
+                                "enabled or disabled",
+                            ));
+                        }
+                    };
+                }
+                "AGENTRIX_WORKER_AUTH_TOKEN" => worker_auth_token = Some(value),
+                "AGENTRIX_WORKER_HEARTBEAT_SECS" => {
+                    worker_heartbeat_seconds =
+                        parse_bounded_integer(&value, "AGENTRIX_WORKER_HEARTBEAT_SECS", 1, 199)?;
+                }
+                "AGENTRIX_WORKER_LEASE_SECS" => {
+                    worker_lease_seconds =
+                        parse_bounded_integer(&value, "AGENTRIX_WORKER_LEASE_SECS", 3, 600)?;
+                }
+                "AGENTRIX_WORKER_EXPIRATION_SCAN_SECS" => {
+                    worker_expiration_scan_seconds = parse_bounded_integer(
+                        &value,
+                        "AGENTRIX_WORKER_EXPIRATION_SCAN_SECS",
+                        1,
+                        60,
+                    )?;
+                }
+                "AGENTRIX_WORKER_MAX_METADATA_BYTES" => {
+                    worker_max_metadata_bytes = parse_bounded_integer(
+                        &value,
+                        "AGENTRIX_WORKER_MAX_METADATA_BYTES",
+                        256,
+                        16_384,
+                    )?;
+                }
                 _ => {}
             }
         }
@@ -340,6 +411,44 @@ impl AppConfig {
             heartbeat_interval: Duration::from_secs(workflow_heartbeat_seconds),
             handler_timeout: Duration::from_secs(step_handler_timeout_seconds),
             shutdown_timeout: config.shutdown_timeout,
+        };
+
+        let credential = match (worker_control_enabled, worker_auth_token) {
+            (false, None) => None,
+            (false, Some(_)) => {
+                return Err(ConfigError::invalid(
+                    "AGENTRIX_WORKER_AUTH_TOKEN",
+                    "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
+                ));
+            }
+            (true, None) => {
+                return Err(ConfigError::invalid(
+                    "AGENTRIX_WORKER_AUTH_TOKEN",
+                    "a high-entropy token of at least 32 bytes",
+                ));
+            }
+            (true, Some(token)) => {
+                if token.len() < 32
+                    || token.len() > 4_096
+                    || !token.is_ascii()
+                    || token.chars().any(char::is_whitespace)
+                    || token.chars().any(char::is_control)
+                {
+                    return Err(ConfigError::invalid(
+                        "AGENTRIX_WORKER_AUTH_TOKEN",
+                        "a visible ASCII token of 32 through 4096 bytes without whitespace",
+                    ));
+                }
+                Some(WorkerCredential::from_token(&token))
+            }
+        };
+        config.worker_control = WorkerControlConfig {
+            enabled: worker_control_enabled,
+            credential,
+            heartbeat_interval: Duration::from_secs(worker_heartbeat_seconds),
+            lease_duration: Duration::from_secs(worker_lease_seconds),
+            expiration_scan_interval: Duration::from_secs(worker_expiration_scan_seconds),
+            max_metadata_bytes: worker_max_metadata_bytes as usize,
         };
 
         match (
@@ -385,7 +494,7 @@ impl AppConfig {
         if !self.http_bind_address.ip().is_loopback() {
             return Err(ConfigError::invalid(
                 "AGENTRIX_HTTP_ADDR",
-                "a loopback IP address and port; remote binding is unavailable before authentication is implemented",
+                "a loopback IP address and port; coordinator APIs remain loopback-only",
             ));
         }
 
@@ -460,12 +569,67 @@ impl AppConfig {
             }
         }
 
-        if self.execution_mode == WorkflowExecutionMode::Enabled
+        if self.execution_mode != WorkflowExecutionMode::Disabled
             && self.persistence_mode != PersistenceMode::Postgres
         {
             return Err(ConfigError::invalid(
                 "AGENTRIX_EXECUTION_MODE",
                 "disabled unless AGENTRIX_PERSISTENCE_MODE=postgres",
+            ));
+        }
+        if self.execution_mode == WorkflowExecutionMode::Remote && !self.worker_control.enabled {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_EXECUTION_MODE",
+                "remote requires AGENTRIX_WORKER_CONTROL_PLANE=enabled",
+            ));
+        }
+        if self.worker_control.enabled {
+            if self.persistence_mode != PersistenceMode::Postgres {
+                return Err(ConfigError::invalid(
+                    "AGENTRIX_WORKER_CONTROL_PLANE",
+                    "enabled only when AGENTRIX_PERSISTENCE_MODE=postgres",
+                ));
+            }
+            if self.worker_control.credential.is_none() {
+                return Err(ConfigError::invalid(
+                    "AGENTRIX_WORKER_AUTH_TOKEN",
+                    "a high-entropy token of at least 32 bytes",
+                ));
+            }
+        } else if self.worker_control.credential.is_some() {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_WORKER_AUTH_TOKEN",
+                "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
+            ));
+        }
+        if !(1..=199).contains(&self.worker_control.heartbeat_interval.as_secs())
+            || self.worker_control.heartbeat_interval.subsec_nanos() != 0
+            || !(3..=600).contains(&self.worker_control.lease_duration.as_secs())
+            || self.worker_control.lease_duration.subsec_nanos() != 0
+            || self
+                .worker_control
+                .heartbeat_interval
+                .as_secs()
+                .saturating_mul(3)
+                >= self.worker_control.lease_duration.as_secs()
+        {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_WORKER_HEARTBEAT_SECS",
+                "a bounded interval less than one third of AGENTRIX_WORKER_LEASE_SECS",
+            ));
+        }
+        if !(1..=60).contains(&self.worker_control.expiration_scan_interval.as_secs())
+            || self.worker_control.expiration_scan_interval.subsec_nanos() != 0
+        {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_WORKER_EXPIRATION_SCAN_SECS",
+                "an integer from 1 through 60",
+            ));
+        }
+        if !(256..=16_384).contains(&self.worker_control.max_metadata_bytes) {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_WORKER_MAX_METADATA_BYTES",
+                "an integer from 256 through 16384",
             ));
         }
         if !(1..=64).contains(&self.execution.concurrency)

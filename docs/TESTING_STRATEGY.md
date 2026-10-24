@@ -201,3 +201,58 @@ Use deterministic reference agents and simulators, fixed seeds, bounded waits, a
 
 ## Acceptance reporting
 Each task completion states test names, commands, observed results, unrun checks, environment, and remaining risks. Failing tests are not “known acceptable” without explicit approval.
+
+## M4.1 worker control-plane checks
+Unit and PostgreSQL integration tests cover protocol/version validation,
+capability bounds, credential parsing and digest comparison, registration
+replacement/idempotency, concurrent initial registration, monotonic heartbeat
+sequences, duplicate request replay, stale generations, database-time expiry,
+heartbeat/expiry serialization, lifecycle event ordering, bounded metadata,
+and preservation of existing workflow rows. Worker route tests require
+authentication and verify sanitized error responses.
+
+The real process acceptance test is intentionally ignored by ordinary `cargo
+test` because it starts the Rust coordinator and two worker OS processes
+against an isolated database. It uses OS process termination (not merely a
+returned error) to kill one worker and restart the coordinator, then verifies
+lease expiry, generation replacement, stale-generation rejection, and worker
+reconnection. Run it explicitly after building workspace binaries:
+
+```powershell
+$env:AGENTRIX_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+cargo build --locked --workspace
+cargo test --locked -p agentrix-coordinator --test worker_process_acceptance -- --ignored --test-threads=1
+```
+
+CI runs ignored process acceptance tests in its PostgreSQL service job.
+
+## M4.2 remote execution checks
+
+Remote repository integration tests use a fresh PostgreSQL schema and cover
+REMOTE/LOCAL claim isolation, server-side capability filtering, per-worker
+concurrency, generation/fence validation, result receipt idempotency, and
+conflicting duplicate results. The ignored `independent_workers_execute_a_sequential_workflow`
+acceptance test starts one coordinator and two independent worker OS processes
+against PostgreSQL. It verifies sequential step completion, that separate
+workers handle concurrent workflows, OS-process kill and lease-based recovery
+with a new fence/attempt, coordinator restart while workers remain alive, and
+cancellation preventing stale completion. It requires the `test-support`
+feature for the coordinator's pure `test.delay` fixture.
+
+```powershell
+$env:AGENTRIX_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+cargo build --locked --workspace
+cargo test --locked -p agentrix-coordinator --features test-support --test worker_process_acceptance -- --ignored --test-threads=1
+```
+
+`tests/test_durable_e2e.py::test_python_client_submits_to_independent_remote_workers`
+starts a real coordinator and two worker processes, then uses the installed
+Python durable client to submit and inspect a three-step remote workflow. It is
+skipped unless `AGENTRIX_DURABLE_TEST_DATABASE_URL` explicitly names a loopback
+disposable database containing `test` or `e2e`. CI runs it against its
+disposable PostgreSQL service. It supplements the Rust process acceptance; it
+does not mock the HTTP service or PostgreSQL path.
+
+These checks demonstrate local crash/recovery behavior for pure handlers, not
+exactly-once invocation, external-effect recovery, secure remote deployment, or
+production-scale throughput. Hosted CI still requires an actual completed run.

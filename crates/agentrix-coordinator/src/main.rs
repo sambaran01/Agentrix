@@ -7,9 +7,10 @@ use agentrix_coordinator::{
     lifecycle::{ShutdownOutcome, serve_with_shutdown},
     logging::initialize_tracing,
     persistence::{MigrationMode, WorkflowRepository, create_pool},
+    worker_registry::{WorkerRegistry, run_expiration_scanner},
 };
 use anyhow::Context;
-use tokio::{net::TcpListener, signal};
+use tokio::{net::TcpListener, signal, sync::watch, time::timeout};
 use tracing::{error, info, warn};
 
 #[tokio::main]
@@ -54,18 +55,47 @@ async fn main() -> anyhow::Result<()> {
     let mut worker_pool = None;
     let mut handler_registry = None;
     let mut worker_readiness = None;
-    if config.execution_mode == WorkflowExecutionMode::Enabled {
+    if config.execution_mode != WorkflowExecutionMode::Disabled {
         let handlers = reference_handlers().context("register built-in Rust step handlers")?;
         let repository = repository
             .clone()
             .context("execution mode requires PostgreSQL persistence")?;
-        let mut execution_config = config.execution.clone();
-        execution_config.shutdown_timeout = config.shutdown_timeout;
-        let pool = WorkerPool::start(repository, handlers.clone(), execution_config)
-            .context("start bounded PostgreSQL workflow workers")?;
-        worker_readiness = Some(pool.readiness());
+        if config.execution_mode == WorkflowExecutionMode::Enabled {
+            let mut execution_config = config.execution.clone();
+            execution_config.shutdown_timeout = config.shutdown_timeout;
+            let pool = WorkerPool::start(repository, handlers.clone(), execution_config)
+                .context("start bounded PostgreSQL workflow workers")?;
+            worker_readiness = Some(pool.readiness());
+            worker_pool = Some(pool);
+        } else {
+            worker_readiness = Some(Default::default());
+        }
         handler_registry = Some(handlers);
-        worker_pool = Some(pool);
+    }
+
+    let (worker_control_shutdown, worker_control_receiver) = watch::channel(false);
+    let mut expiration_scanner = None;
+    if config.worker_control.enabled {
+        let repository = repository
+            .as_ref()
+            .context("worker control plane requires PostgreSQL persistence")?;
+        let registry = WorkerRegistry::new(
+            repository.pool().clone(),
+            config.worker_control.heartbeat_interval,
+            config.worker_control.lease_duration,
+            config.worker_control.max_metadata_bytes,
+            config
+                .worker_control
+                .credential
+                .as_ref()
+                .expect("validated worker-control configuration requires authentication")
+                .fingerprint(),
+        );
+        expiration_scanner = Some(tokio::spawn(run_expiration_scanner(
+            registry,
+            config.worker_control.expiration_scan_interval,
+            worker_control_receiver,
+        )));
     }
 
     info!(
@@ -78,8 +108,10 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_timeout = config.shutdown_timeout;
     let service_name = config.service_name.clone();
     let worker_shutdown = worker_pool.as_ref().map(WorkerPool::shutdown_sender);
+    let worker_control_shutdown_signal = worker_control_shutdown.clone();
     let shutdown_signal = async move {
         shutdown_signal().await;
+        worker_control_shutdown_signal.send_replace(true);
         if let Some(sender) = worker_shutdown {
             sender.send_replace(true);
         }
@@ -91,6 +123,13 @@ async fn main() -> anyhow::Result<()> {
         _ => build_router_with_repository(config, repository),
     };
     let result = serve_with_shutdown(listener, app, shutdown_signal, shutdown_timeout).await;
+
+    worker_control_shutdown.send_replace(true);
+    if let Some(scanner) = expiration_scanner {
+        if timeout(shutdown_timeout, scanner).await.is_err() {
+            warn!("worker expiration scanner exceeded shutdown deadline");
+        }
+    }
 
     if let Some(pool) = worker_pool {
         if !pool.shutdown().await {

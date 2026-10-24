@@ -9,4 +9,5 @@ pub use models::{
     WorkflowCreate, WorkflowEvent, WorkflowRecord,
 };
 pub use pool::{DatabaseConfig, MigrationMode, create_pool};
-pub use repository::WorkflowRepository;
+pub(crate) use repository::redact_sensitive_json;
+pub use repository::{RemoteTaskContext, WorkflowRepository};

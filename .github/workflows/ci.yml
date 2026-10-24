@@ -212,6 +212,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build Rust workspace
         run: cargo build --locked --workspace
+      - name: Run real multi-process worker control-plane acceptance
+        run: cargo test --locked -p agentrix-coordinator --features test-support --test worker_process_acceptance -- --ignored --test-threads=1
       - name: Install Python for cross-language acceptance
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:

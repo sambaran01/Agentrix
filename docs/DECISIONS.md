@@ -714,3 +714,116 @@ See `docs/M3_RELEASE_READINESS.md` for exact commands, versions, results,
 performance observations, scanner findings, and residual limitations. Hosted
 GitHub Actions has not been confirmed. The readiness report is not a production
 certification.
+
+## ADR-027 — M4.1 Authenticated Worker Registration Control Plane (2026-10-24)
+
+### Context
+M3.3 executes Rust handlers in the coordinator process. M4 needs a safe staged
+path toward distributed workers, but task claiming/execution is outside M4.1.
+The first step must establish process identity, capability advertisement,
+heartbeat liveness, and durable lifecycle evidence without changing M3
+workflow-step leases or its in-process executor.
+
+### Decision
+Add shared `agentrix-protocol` Rust wire types for `worker-protocol/v1`, plus a
+separate `agentrix-worker` executable. A worker sends authenticated HTTP/JSON
+registration and heartbeats to Axum; it has no PostgreSQL connection and does
+not execute tasks. The control plane is opt-in and requires PostgreSQL. One
+coordinator-configured bearer token authenticates all worker routes. The
+coordinator hashes it with SHA-256 for constant-time fixed-size comparison and
+stores only its fingerprint, never the raw token. Configuration enforces a
+32–4096-byte visible-ASCII token without whitespace; operators must supply
+high-entropy secrets.
+
+Logical worker UUID, per-process instance UUID, server-issued registration
+generation, credential fingerprint, and future step attempt ID remain distinct.
+Identical registration retries from one live instance are idempotent; a changed
+payload or competing live process conflicts. Heartbeats are transactionally
+sequence-checked, renew leases using PostgreSQL time, and append lifecycle
+events on state changes. Replaying the same latest heartbeat request returns a
+cached duplicate acknowledgment without renewing twice. A bounded scanner
+persists expiry; an `available` query also checks the DB-time lease. Generations
+reject stale processes after replacement. Registration leases are independent
+of M3 step leases/fencing.
+
+The initial lifecycle is `REGISTERED`, `ACTIVE`, `DRAINING`, `EXPIRED`, and
+`STOPPED`. Advertised runtime, handler identifiers, protocol features, and
+concurrency are bounded descriptive metadata only. No M4.1 API claims work or
+causes remote execution. Coordinator binding remains loopback-only; a worker
+requires HTTPS for non-loopback URLs. Remote deployment/TLS termination is not
+implemented.
+
+### Consequences and tradeoffs
+The wire contract is shared in a crate rather than duplicated between client
+and service. PostgreSQL remains authoritative across coordinator restart;
+workers can reconnect with a new process instance and generation after lease
+expiry/stop. A shared token is intentionally simple for local development but
+does not provide per-worker identity, rotation without coordination, tenancy,
+or authorization over capabilities. Expiry indicates a missed lease, not
+certain process death. There is no task execution, remote binding, TLS server,
+Redis, or exactly-once claim in this milestone.
+
+### Verification and milestone impact
+M4.1 adds protocol/auth/config unit tests, real PostgreSQL registry and HTTP
+tests, plus an explicit two-worker OS-process acceptance test covering worker
+kill, expiration, generation replacement, stale heartbeat rejection, and
+coordinator restart/reconnection. The test requires the disposable
+`agentrix_test` database and is run explicitly/through CI. Hosted CI remains
+unverified until an actual workflow completes. M4.2–M4.6 remain not started.
+
+## ADR-028 — M4.2 Remote Rust Execution over the Worker Control Plane (2026-10-24)
+
+### Context
+M3 executes Rust handlers inside the coordinator. M4.1 supplies authenticated
+worker identity, capability metadata, registration generations, and
+database-time liveness leases, but deliberately does not dispatch workflow
+steps. M4.2 needs a remote execution path without duplicating the M3 workflow
+state machine or moving authority out of PostgreSQL. The existing M3.4
+external-effect protocol is transactional but has no authenticated remote
+intent/evidence API.
+
+### Decision
+Extend shared `worker-protocol/v1` with the negotiated additive
+`task_execution_v1` feature and typed claim/start/step-heartbeat/result
+messages. Persist an explicit `LOCAL` or `REMOTE` execution mode on workflows.
+M3 local claims select LOCAL workflows; M4.2 remote claims select REMOTE
+workflows. Both use the same repository claim transaction, workflow sequence
+checks, retry schedule, attempt history, database time, lease, and fencing
+semantics. The remote claim transaction additionally locks the active worker
+registration, verifies its generation and credential fingerprint, and
+intersects persisted handler IDs with an explicitly remote-pure coordinator
+registry. It creates the attempt with the registration generation attached.
+
+Each start, renewal, and result checks both registration and step-lease
+identity. A successful/failed result transition, event, attempt update, and
+bounded result fingerprint receipt commit atomically. Exact duplicate result
+submissions return the stored acknowledgment; changed submissions conflict.
+This protects state from response-loss retries but does not deduplicate handler
+invocation. M4.2 dispatches only pure handlers; effectful handler registration
+remains local-only until external-operation intent, evidence, and reconciliation
+can be exposed safely through fenced transactions.
+
+### Consequences and tradeoffs
+PostgreSQL remains the sole authority and workers need no direct database
+credential. Existing local workflows and Python durable client behavior remain
+unchanged. Remote workflow selection is explicit at coordinator configuration,
+and old rows default to LOCAL. Single-step claims simplify assignment and
+worker limits; sequential per-workflow semantics remain unchanged. The worker
+and coordinator share compiled trusted code, and capability strings only
+describe a worker—the coordinator registry remains the dispatch allowlist.
+
+Remote execution is at-least-once after lease expiry. A stale result cannot
+commit, but a handler may have run before the worker crashed. Pure-only
+dispatch avoids supported business effects in this milestone; it is not a
+sandbox or proof that a handler is pure. A single shared token means every
+credential holder is trusted. No Redis, Python worker execution, effectful
+remote dispatch, or DAG scheduling is added.
+
+### Verification and milestone impact
+M4.2 verifies PostgreSQL claim/result transactions, local/remote mode
+exclusivity, handler capability filtering, duplicate-result receipts, worker
+crash/lease recovery, stale fencing, coordinator restart, cancellation, and a
+Python durable client against a real coordinator and two OS worker processes.
+Run ignored process acceptance with `--features test-support` and Python
+durable E2E against an isolated loopback PostgreSQL database. Hosted CI remains
+unverified until a completed hosted run. M4.3–M4.6 remain not started.

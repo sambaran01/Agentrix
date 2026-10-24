@@ -1,0 +1,17 @@
+[package]
+name = "agentrix-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentrix-core = { path = "../agentrix-core" }
+agentrix-protocol = { path = "../agentrix-protocol" }
+anyhow.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

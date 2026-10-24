@@ -242,3 +242,70 @@ outputs, or operator evidence. Field-name redaction is not comprehensive
 secret detection. A public release remains blocked on an approved license,
 security contact/private reporting path, and an owner-approved retention and
 privacy policy.
+
+## M4.1 worker control plane
+Worker registration, heartbeat, and worker-inspection endpoints require a
+single coordinator-configured Bearer credential. Missing, malformed, duplicate,
+or incorrect Authorization headers are rejected; the token is never accepted
+in a URL. The coordinator retains only a fixed-size SHA-256 fingerprint for
+registration metadata and compares fixed-size token digests using a
+constant-time equality primitive. The configured token must be visible ASCII,
+32–4096 bytes, and high entropy;
+hashing is not a password-hardening scheme. The credential is shared by all
+workers and is not per-worker identity, user identity, or multi-tenant
+authorization. Rotate it by coordinating workers and coordinator configuration.
+
+The worker control plane is opt-in and requires PostgreSQL. The coordinator
+continues to bind to loopback only; existing workflow APIs remain unauthenticated
+and must not be exposed by a broad reverse proxy. Worker processes connect only
+to the coordinator, never PostgreSQL. Worker configuration rejects non-loopback
+plaintext HTTP and requires HTTPS for non-loopback URLs, but M4.1 does not
+configure TLS termination or support remote coordinator binding. A deployment
+that later places the control API behind a TLS proxy must restrict forwarded
+routes to authenticated worker endpoints and separately protect any other API.
+
+Worker capabilities and metadata are untrusted descriptive input, bounded by
+count, identifier, byte-size, and nesting limits. Sensitive metadata fields are
+redacted before persistence using the existing field-name policy; this does not
+detect secrets under innocuous field names. No capability grants privilege or
+causes execution. Registration-generation checks reject stale processes, while
+database-time heartbeat leases determine availability; expiry is not proof of
+process death and does not affect M3 step leases. Worker error envelopes and
+logs omit credentials and payloads. The control plane adds neither task
+execution nor process isolation; workers are trusted binaries and this protocol
+is not a sandbox.
+
+## M4.2 remote task execution
+
+Remote claim, start, step-heartbeat, and result routes remain behind the same
+constant-time shared-token authentication middleware. The coordinator binds to
+loopback by default; this remains an unauthenticated local workflow API apart
+from worker routes, not a multi-tenant service. Do not expose the listener
+remotely without a separately reviewed TLS, network, and authentication
+deployment design. Worker processes do not receive database credentials.
+
+Both the worker registration generation/lease and step attempt fence/lease are
+checked on claim and submission. PostgreSQL is authoritative; client-supplied
+capabilities are not accepted by the claim API, and the coordinator intersects
+persisted registration IDs with its own explicit remote-pure handler allowlist.
+Every holder of the shared credential is nevertheless trusted to present any
+capabilities, and the protocol does not provide per-worker identity or
+authorization. A compromised worker can invoke any pure handler that the
+coordinator has allowed and the worker advertises.
+
+M4.2 intentionally rejects effectful remote handlers. It does not remotely
+persist external-operation intent or reconcile provider outcomes. The worker's
+successful HTTP result receipt establishes only that the coordinator committed
+the workflow result; it is not proof of an external effect. Duplicate HTTP
+submission is safe for workflow transitions, but handler invocation is
+at-least-once after a worker crash/lease expiry. Pure-only dispatch is a
+coordinator-side policy declaration and does not sandbox faulty or malicious
+Rust code. Workers run trusted binaries and may have all OS privileges of their
+process account.
+
+Request/result JSON and metadata have explicit size limits. Inputs and outputs
+are user-controlled workflow data and can contain sensitive values; there is
+no general PII detection or artifact encryption. Logs avoid credentials and
+payloads but operators remain responsible for database access control,
+retention, and host security. Capability IDs must not be treated as an approval
+or permission system; M4.3+ authorization work remains pending.

@@ -51,6 +51,62 @@ def test_python_rust_postgres_durable_acceptance(tmp_path: Path) -> None:
         server.stop()
 
 
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_python_client_submits_to_independent_remote_workers(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+
+    token = "remote-worker-python-acceptance-token-with-32-bytes"
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "remote-coordinator.log"
+    )
+    worker_binary = _worker_binary()
+    workers: list[subprocess.Popen[bytes]] = []
+    try:
+        server.start(
+            migration_mode="apply", execution_mode="remote", worker_token=token
+        )
+        for _ in range(2):
+            workers.append(
+                subprocess.Popen(
+                    [str(worker_binary)],
+                    env={
+                        **os.environ,
+                        "AGENTRIX_WORKER_ID": str(uuid4()),
+                        "AGENTRIX_COORDINATOR_URL": server.base_url,
+                        "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                        "AGENTRIX_WORKER_HANDLER_IDS": "json.identity,test.delay",
+                        "AGENTRIX_WORKER_EXECUTION_ENABLED": "true",
+                        "AGENTRIX_WORKER_MAX_CONCURRENCY": "1",
+                        "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                        "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+                        "RUST_LOG": "error",
+                    },
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+        _wait_for_remote_workers(server.base_url, token, workers)
+        asyncio.run(_exercise_remote_python_client(server))
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.terminate()
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        server.stop()
+
+
 async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.errors import CoordinatorApiError
@@ -280,6 +336,85 @@ def _coordinator_binary() -> Path:
     return binary.resolve()
 
 
+def _worker_binary() -> Path:
+    name = "agentrix-worker.exe" if os.name == "nt" else "agentrix-worker"
+    binary = Path("target") / "debug" / name
+    if not binary.is_file():
+        raise AssertionError(
+            "build the worker with `cargo build --locked --workspace` first"
+        )
+    return binary.resolve()
+
+
+def _wait_for_remote_workers(
+    base_url: str,
+    token: str,
+    workers: list[subprocess.Popen[bytes]],
+) -> None:
+    import httpx
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if any(worker.poll() is not None for worker in workers):
+            raise AssertionError("a remote worker exited before registration")
+        response = httpx.get(
+            f"{base_url}/v1/workers?limit=20&offset=0",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=1,
+            trust_env=False,
+        )
+        if response.status_code == 200:
+            active_workers = [
+                worker
+                for worker in response.json()["items"]
+                if worker["status"] == "ACTIVE" and worker["available"]
+            ]
+            if len(active_workers) >= len(workers):
+                return
+        time.sleep(0.05)
+    raise AssertionError("remote workers failed to register and become active")
+
+
+async def _exercise_remote_python_client(server: _CoordinatorProcess) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import DurableStepInput, WorkflowStatus
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="python-to-remote-rust-three-step",
+            input={"origin": "python-sdk"},
+            steps=[
+                DurableStepInput(
+                    name=name,
+                    handler_id="json.identity",
+                    input={"step": name, "value": index},
+                )
+                for index, name in enumerate(("prepare", "process", "finish"), start=1)
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=20, poll_interval=0.05
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        steps = await client.list_steps(workflow.id, limit=10)
+        results = await client.list_results(workflow.id, limit=10)
+        events = await client.list_events(workflow.id, limit=100)
+        assert [step.ordinal for step in steps] == [0, 1, 2]
+        assert [result.output for result in results] == [
+            {"step": "prepare", "value": 1},
+            {"step": "process", "value": 2},
+            {"step": "finish", "value": 3},
+        ]
+        assert [
+            event.step_id for event in events if event.event_type == "step.completed"
+        ] == [step.id for step in steps]
+        for step in steps:
+            attempts = await client.list_attempts(workflow.id, step.id)
+            assert len(attempts) == 1
+            assert attempts[0].status.value == "SUCCEEDED"
+            assert attempts[0].worker_id is not None
+
+
 def _run_durable_cli(base_url: str, *arguments: str) -> str:
     name = "agentrix.exe" if os.name == "nt" else "agentrix"
     executable = Path(sys.executable).with_name(name)
@@ -313,7 +448,13 @@ class _CoordinatorProcess:
         self.completed_workflow_id: UUID | None = None
         self._log_handle: object
 
-    def start(self, *, migration_mode: str) -> None:
+    def start(
+        self,
+        *,
+        migration_mode: str,
+        execution_mode: str = "enabled",
+        worker_token: str | None = None,
+    ) -> None:
         import httpx
 
         environment = os.environ.copy()
@@ -321,7 +462,7 @@ class _CoordinatorProcess:
             {
                 "AGENTRIX_DATABASE_URL": self.database_url,
                 "AGENTRIX_PERSISTENCE_MODE": "postgres",
-                "AGENTRIX_EXECUTION_MODE": "enabled",
+                "AGENTRIX_EXECUTION_MODE": execution_mode,
                 "AGENTRIX_HTTP_ADDR": f"127.0.0.1:{self.port}",
                 "AGENTRIX_ENVIRONMENT": "test",
                 "AGENTRIX_DATABASE_MIGRATION_MODE": migration_mode,
@@ -335,6 +476,16 @@ class _CoordinatorProcess:
                 "AGENTRIX_LOG_FORMAT": "json",
             }
         )
+        if worker_token is not None:
+            environment.update(
+                {
+                    "AGENTRIX_WORKER_CONTROL_PLANE": "enabled",
+                    "AGENTRIX_WORKER_AUTH_TOKEN": worker_token,
+                    "AGENTRIX_WORKER_HEARTBEAT_SECS": "1",
+                    "AGENTRIX_WORKER_LEASE_SECS": "4",
+                    "AGENTRIX_WORKER_EXPIRATION_SCAN_SECS": "1",
+                }
+            )
         log_file = self.log_path.open("wb")
         self.process = subprocess.Popen(
             [str(self.binary)],

@@ -12,7 +12,10 @@ use agentrix_core::{
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction, query_as, query_scalar};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+use agentrix_protocol::worker::{WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature};
 
 use super::{
     PersistenceError,
@@ -28,6 +31,36 @@ const MAX_STEPS: usize = 256;
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_OFFSET: i64 = 1_000_000;
 const MAX_LEASE_MILLIS: i64 = 600_000;
+
+#[derive(Clone)]
+struct RemoteClaimContext {
+    registration_generation: i64,
+    authentication_fingerprint: [u8; 32],
+    server_safe_handler_ids: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RemoteSubmissionContext {
+    authentication_fingerprint: [u8; 32],
+    outcome_fingerprint: [u8; 32],
+}
+
+pub struct RemoteTaskContext {
+    pub worker_id: WorkerId,
+    pub registration_generation: u64,
+    pub attempt_id: Uuid,
+    pub fencing_token: i64,
+    pub authentication_fingerprint: [u8; 32],
+    pub outcome_fingerprint: [u8; 32],
+}
+
+struct StepFailure<'a> {
+    attempt_status: AttemptStatus,
+    error_code: &'a str,
+    category: ExecutionErrorCategory,
+    outcome: AttemptOutcomeCategory,
+    retry_safe: bool,
+}
 
 #[derive(Clone)]
 pub struct WorkflowRepository {
@@ -91,6 +124,21 @@ impl WorkflowRepository {
         &self,
         request: WorkflowCreate,
     ) -> Result<WorkflowRecord, PersistenceError> {
+        self.create_workflow_with_mode(request, "LOCAL").await
+    }
+
+    pub async fn create_remote_workflow(
+        &self,
+        request: WorkflowCreate,
+    ) -> Result<WorkflowRecord, PersistenceError> {
+        self.create_workflow_with_mode(request, "REMOTE").await
+    }
+
+    async fn create_workflow_with_mode(
+        &self,
+        request: WorkflowCreate,
+        execution_mode: &str,
+    ) -> Result<WorkflowRecord, PersistenceError> {
         validate_name(&request.name)?;
         let mut payload_bytes = validate_json_size(&request.input)?;
         if request.steps.len() > MAX_STEPS {
@@ -127,11 +175,12 @@ impl WorkflowRepository {
 
         let mut transaction = self.pool.begin().await?;
         let created = query_as::<_, WorkflowRow>(
-            "INSERT INTO workflow_runs (id, name, status, input) VALUES ($1, $2, 'PENDING', $3) RETURNING id, name, status, input, output, error_code, created_at, updated_at, completed_at, version",
+            "INSERT INTO workflow_runs (id, name, status, input, execution_mode) VALUES ($1, $2, 'PENDING', $3, $4) RETURNING id, name, status, input, output, error_code, created_at, updated_at, completed_at, version",
         )
         .bind(request.id.as_uuid())
         .bind(&request.name)
         .bind(&request.input)
+        .bind(execution_mode)
         .fetch_one(&mut *transaction)
         .await?;
 
@@ -407,13 +456,94 @@ impl WorkflowRepository {
         worker_id: WorkerId,
         lease_duration: Duration,
     ) -> Result<Option<ClaimedStep>, PersistenceError> {
+        self.claim_next_step_inner(worker_id, lease_duration, None)
+            .await
+    }
+
+    pub async fn claim_next_remote_step(
+        &self,
+        worker_id: WorkerId,
+        registration_generation: u64,
+        authentication_fingerprint: [u8; 32],
+        server_safe_handler_ids: Vec<String>,
+        lease_duration: Duration,
+    ) -> Result<Option<ClaimedStep>, PersistenceError> {
+        let registration_generation = i64::try_from(registration_generation)
+            .map_err(|_| PersistenceError::WorkerRegistrationLost)?;
+        self.claim_next_step_inner(
+            worker_id,
+            lease_duration,
+            Some(RemoteClaimContext {
+                registration_generation,
+                authentication_fingerprint,
+                server_safe_handler_ids,
+            }),
+        )
+        .await
+    }
+
+    async fn claim_next_step_inner(
+        &self,
+        worker_id: WorkerId,
+        lease_duration: Duration,
+        remote: Option<RemoteClaimContext>,
+    ) -> Result<Option<ClaimedStep>, PersistenceError> {
         let lease_millis = validate_lease_duration(lease_duration)?;
         let mut transaction = self.pool.begin().await?;
-        let workflow = sqlx::query(
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED",
-        )
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let remote_capabilities = if let Some(remote) = &remote {
+            Some(
+                lock_remote_registration(
+                    &mut transaction,
+                    worker_id,
+                    remote.registration_generation,
+                    &remote.authentication_fingerprint,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        if let (Some(remote), Some(capabilities)) = (&remote, &remote_capabilities) {
+            let active_assignments: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM workflow_step_attempts a JOIN workflow_steps s ON s.id = a.step_id WHERE a.worker_id = $1 AND a.worker_registration_generation = $2 AND a.status = 'RUNNING' AND s.status = 'RUNNING' AND s.lease_expires_at > clock_timestamp()",
+            )
+            .bind(worker_id.as_uuid())
+            .bind(remote.registration_generation)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if active_assignments >= i64::from(capabilities.max_concurrency) {
+                transaction.commit().await?;
+                return Ok(None);
+            }
+        }
+        let eligible_handler_ids = remote_capabilities.as_ref().map(|capabilities| {
+            capabilities
+                .handler_ids
+                .iter()
+                .filter(|identifier| {
+                    remote
+                        .as_ref()
+                        .is_some_and(|remote| remote.server_safe_handler_ids.contains(identifier))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if eligible_handler_ids.as_ref().is_some_and(Vec::is_empty) {
+            transaction.commit().await?;
+            return Ok(None);
+        }
+        let workflow_sql = if eligible_handler_ids.is_some() {
+            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'REMOTE' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+        } else {
+            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'LOCAL' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+        };
+        let workflow_query = sqlx::query(workflow_sql);
+        let workflow_query = if let Some(handler_ids) = &eligible_handler_ids {
+            workflow_query.bind(handler_ids)
+        } else {
+            workflow_query
+        };
+        let workflow = workflow_query.fetch_optional(&mut *transaction).await?;
         let Some(workflow) = workflow else {
             transaction.commit().await?;
             return Ok(None);
@@ -421,12 +551,19 @@ impl WorkflowRepository {
         let workflow_id: Uuid = workflow.try_get("id")?;
         let workflow_status: String = workflow.try_get("status")?;
 
-        let candidate = sqlx::query_as::<_, ClaimCandidateRow>(
-            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s",
-        )
-        .bind(workflow_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
+        let candidate_sql = if eligible_handler_ids.is_some() {
+            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($2) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
+        } else {
+            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
+        };
+        let candidate_query =
+            sqlx::query_as::<_, ClaimCandidateRow>(candidate_sql).bind(workflow_id);
+        let candidate_query = if let Some(handler_ids) = &eligible_handler_ids {
+            candidate_query.bind(handler_ids)
+        } else {
+            candidate_query
+        };
+        let candidate = candidate_query.fetch_optional(&mut *transaction).await?;
         let Some(candidate) = candidate else {
             transaction.commit().await?;
             return Ok(None);
@@ -444,6 +581,11 @@ impl WorkflowRepository {
             previous_step_status
                 .transition_to(StepStatus::Running)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
+        }
+        let mut retry_policy: RetryPolicy = serde_json::from_value(candidate.retry_policy.clone())
+            .map_err(|_| PersistenceError::CorruptState)?;
+        if remote.is_some() {
+            retry_policy.handler_safety = agentrix_core::retry::HandlerRetrySafety::Pure;
         }
 
         let previous_workflow_status: WorkflowStatus = workflow_status
@@ -547,9 +689,7 @@ impl WorkflowRepository {
                 return Ok(None);
             }
             if handler_started
-                && serde_json::from_value::<RetryPolicy>(candidate.retry_policy.clone())
-                    .map_err(|_| PersistenceError::CorruptState)?
-                    .handler_safety
+                && retry_policy.handler_safety
                     == agentrix_core::retry::HandlerRetrySafety::NonRepeatable
                 && !operation.as_ref().is_some_and(|(status, _)| {
                     status == ExternalOperationStatus::ConfirmedNotApplied.as_str()
@@ -601,9 +741,7 @@ impl WorkflowRepository {
             }
             if handler_started
                 && matches!(
-                    serde_json::from_value::<RetryPolicy>(candidate.retry_policy.clone())
-                        .map_err(|_| PersistenceError::CorruptState)?
-                        .handler_safety,
+                    retry_policy.handler_safety,
                     agentrix_core::retry::HandlerRetrySafety::Reconciliable
                         | agentrix_core::retry::HandlerRetrySafety::ProviderIdempotent
                 )
@@ -664,8 +802,6 @@ impl WorkflowRepository {
         .bind(candidate.id)
         .fetch_one(&mut *transaction)
         .await?;
-        let retry_policy: RetryPolicy = serde_json::from_value(candidate.retry_policy.clone())
-            .map_err(|_| PersistenceError::CorruptState)?;
         if attempt_number > i64::from(retry_policy.max_attempts) {
             let operation_status: Option<String> =
                 query_scalar("SELECT status FROM workflow_external_operations WHERE step_id = $1")
@@ -772,7 +908,7 @@ impl WorkflowRepository {
             .ok_or(PersistenceError::Database)?;
         let attempt_id = Uuid::new_v4();
         let attempt = query_as::<_, AttemptRow>(
-            "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'RUNNING', clock_timestamp(), clock_timestamp(), clock_timestamp() + ($7 * INTERVAL '1 millisecond')) RETURNING id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, next_eligible_at, lease_lost_at, handler_started_at",
+            "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, worker_registration_generation) VALUES ($1, $2, $3, $4, $5, $6, 'RUNNING', clock_timestamp(), clock_timestamp(), clock_timestamp() + ($7 * INTERVAL '1 millisecond'), $8) RETURNING id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, next_eligible_at, lease_lost_at, handler_started_at",
         )
         .bind(attempt_id)
         .bind(workflow_id)
@@ -781,6 +917,7 @@ impl WorkflowRepository {
         .bind(worker_id.as_uuid())
         .bind(fencing_token)
         .bind(lease_millis)
+        .bind(remote.as_ref().map(|value| value.registration_generation))
         .fetch_one(&mut *transaction)
         .await?;
 
@@ -831,6 +968,7 @@ impl WorkflowRepository {
             attempt_id,
             attempt_number,
             worker_id,
+            registration_generation: remote.map(|value| value.registration_generation),
             fencing_token,
             lease_expires_at: attempt.lease_expires_at,
             retry_policy,
@@ -845,8 +983,67 @@ impl WorkflowRepository {
         claim: &ClaimedStep,
         lease_duration: Duration,
     ) -> Result<DateTime<Utc>, PersistenceError> {
+        self.renew_lease_inner(claim, lease_duration, None).await
+    }
+
+    pub async fn renew_remote_lease(
+        &self,
+        claim: &ClaimedStep,
+        lease_duration: Duration,
+        authentication_fingerprint: [u8; 32],
+    ) -> Result<DateTime<Utc>, PersistenceError> {
+        self.renew_lease_inner(claim, lease_duration, Some(authentication_fingerprint))
+            .await
+    }
+
+    pub async fn renew_remote_lease_by_attempt(
+        &self,
+        worker_id: WorkerId,
+        registration_generation: u64,
+        attempt_id: Uuid,
+        fencing_token: i64,
+        authentication_fingerprint: [u8; 32],
+        lease_duration: Duration,
+    ) -> Result<DateTime<Utc>, PersistenceError> {
+        let generation = i64::try_from(registration_generation)
+            .map_err(|_| PersistenceError::WorkerRegistrationLost)?;
+        let mut transaction = self.pool.begin().await?;
+        lock_remote_registration(
+            &mut transaction,
+            worker_id,
+            generation,
+            &authentication_fingerprint,
+        )
+        .await?;
+        let mut claim = load_remote_claim(
+            &mut transaction,
+            worker_id,
+            generation,
+            attempt_id,
+            fencing_token,
+        )
+        .await?;
+        claim.retry_policy.handler_safety = agentrix_core::retry::HandlerRetrySafety::Pure;
+        transaction.commit().await?;
+        self.renew_remote_lease(&claim, lease_duration, authentication_fingerprint)
+            .await
+    }
+
+    async fn renew_lease_inner(
+        &self,
+        claim: &ClaimedStep,
+        lease_duration: Duration,
+        remote_fingerprint: Option<[u8; 32]>,
+    ) -> Result<DateTime<Utc>, PersistenceError> {
         let lease_millis = validate_lease_duration(lease_duration)?;
         let mut transaction = self.pool.begin().await?;
+        if let Some(fingerprint) = remote_fingerprint {
+            let generation = claim
+                .registration_generation
+                .ok_or(PersistenceError::WorkerRegistrationLost)?;
+            lock_remote_registration(&mut transaction, claim.worker_id, generation, &fingerprint)
+                .await?;
+        }
         lock_valid_claim(&mut transaction, claim).await?;
         let row = sqlx::query(
             "UPDATE workflow_steps SET lease_expires_at = clock_timestamp() + ($2 * INTERVAL '1 millisecond'), heartbeat_at = clock_timestamp(), updated_at = clock_timestamp() WHERE id = $1 RETURNING lease_expires_at, heartbeat_at",
@@ -878,7 +1075,64 @@ impl WorkflowRepository {
         &self,
         claim: &ClaimedStep,
     ) -> Result<(), PersistenceError> {
+        self.mark_handler_invocation_started_inner(claim, None)
+            .await
+    }
+
+    pub async fn mark_remote_handler_invocation_started(
+        &self,
+        claim: &ClaimedStep,
+        authentication_fingerprint: [u8; 32],
+    ) -> Result<(), PersistenceError> {
+        self.mark_handler_invocation_started_inner(claim, Some(authentication_fingerprint))
+            .await
+    }
+
+    pub async fn mark_remote_handler_invocation_started_by_attempt(
+        &self,
+        worker_id: WorkerId,
+        registration_generation: u64,
+        attempt_id: Uuid,
+        fencing_token: i64,
+        authentication_fingerprint: [u8; 32],
+    ) -> Result<(), PersistenceError> {
+        let generation = i64::try_from(registration_generation)
+            .map_err(|_| PersistenceError::WorkerRegistrationLost)?;
         let mut transaction = self.pool.begin().await?;
+        lock_remote_registration(
+            &mut transaction,
+            worker_id,
+            generation,
+            &authentication_fingerprint,
+        )
+        .await?;
+        let mut claim = load_remote_claim(
+            &mut transaction,
+            worker_id,
+            generation,
+            attempt_id,
+            fencing_token,
+        )
+        .await?;
+        claim.retry_policy.handler_safety = agentrix_core::retry::HandlerRetrySafety::Pure;
+        transaction.commit().await?;
+        self.mark_remote_handler_invocation_started(&claim, authentication_fingerprint)
+            .await
+    }
+
+    async fn mark_handler_invocation_started_inner(
+        &self,
+        claim: &ClaimedStep,
+        remote_fingerprint: Option<[u8; 32]>,
+    ) -> Result<(), PersistenceError> {
+        let mut transaction = self.pool.begin().await?;
+        if let Some(fingerprint) = remote_fingerprint {
+            let generation = claim
+                .registration_generation
+                .ok_or(PersistenceError::WorkerRegistrationLost)?;
+            lock_remote_registration(&mut transaction, claim.worker_id, generation, &fingerprint)
+                .await?;
+        }
         lock_valid_claim(&mut transaction, claim).await?;
         let started = sqlx::query("UPDATE workflow_step_attempts SET handler_started_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING' AND handler_started_at IS NULL")
             .bind(claim.attempt_id)
@@ -911,93 +1165,60 @@ impl WorkflowRepository {
     ) -> Result<StepRecord, PersistenceError> {
         validate_json_size(&output)?;
         let mut transaction = self.pool.begin().await?;
-        lock_valid_claim(&mut transaction, claim).await?;
-        let operation = sqlx::query(
-            "SELECT status FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
-        )
-        .bind(claim.step_id.as_uuid())
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if operation.as_ref().is_some_and(|row| {
-            row.get::<String, _>("status") != ExternalOperationStatus::ConfirmedApplied.as_str()
-        }) {
-            return Err(PersistenceError::ExternalOperationConflict);
-        }
-        StepStatus::Running
-            .transition_to(StepStatus::Completed)
-            .map_err(|_| PersistenceError::InvalidTransition)?;
-        AttemptStatus::Running
-            .transition_to(AttemptStatus::Succeeded)
-            .map_err(|_| PersistenceError::InvalidTransition)?;
-        let completed_attempt = sqlx::query(
-            "UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = CASE WHEN EXISTS (SELECT 1 FROM workflow_external_operations WHERE step_id = $4 AND status = 'CONFIRMED_APPLIED') THEN 'CONFIRMED_APPLIED' ELSE outcome_category END, completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2 AND fencing_token = $3",
-        )
-        .bind(claim.attempt_id)
-        .bind(claim.worker_id.as_uuid())
-        .bind(claim.fencing_token)
-        .bind(claim.step_id.as_uuid())
-        .execute(&mut *transaction)
-        .await?;
-        if completed_attempt.rows_affected() != 1 {
-            return Err(PersistenceError::LeaseLost);
-        }
-        let updated = query_as::<_, StepRow>(
-            "UPDATE workflow_steps SET status = 'COMPLETED', output = $3, error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key",
-        )
-        .bind(claim.step_id.as_uuid())
-        .bind(claim.workflow_run_id.as_uuid())
-        .bind(output)
-        .fetch_one(&mut *transaction)
-        .await?;
-        let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
-        insert_execution_event(
-            &mut transaction,
-            ExecutionEvent {
-                run_id: claim.workflow_run_id.as_uuid(),
-                step_id: Some(claim.step_id.as_uuid()),
-                sequence,
-                event_type: if operation.is_some() {
-                    "step.completed_from_external_evidence"
-                } else {
-                    "step.completed"
-                },
-                previous_status: Some("RUNNING"),
-                new_status: Some("COMPLETED"),
-                metadata: claim_event_metadata(claim),
-            },
-        )
-        .await?;
-
-        let remaining_steps: i64 = query_scalar(
-            "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status <> 'COMPLETED'",
-        )
-        .bind(claim.workflow_run_id.as_uuid())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if remaining_steps == 0 {
-            WorkflowStatus::Running
-                .transition_to(WorkflowStatus::Completed)
-                .map_err(|_| PersistenceError::InvalidTransition)?;
-            sqlx::query(
-                "UPDATE workflow_runs SET status = 'COMPLETED', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING'",
-            )
-            .bind(claim.workflow_run_id.as_uuid())
-            .execute(&mut *transaction)
-            .await?;
-            let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
-            insert_event(
-                &mut transaction,
-                claim.workflow_run_id.as_uuid(),
-                None,
-                sequence,
-                "workflow.completed",
-                Some("RUNNING"),
-                Some("COMPLETED"),
-            )
-            .await?;
-        }
+        let updated = complete_step_in_transaction(&mut transaction, claim, output).await?;
         transaction.commit().await?;
         updated.try_into()
+    }
+
+    pub async fn complete_remote_step(
+        &self,
+        remote: RemoteTaskContext,
+        output: Value,
+    ) -> Result<Value, PersistenceError> {
+        validate_json_size(&output)?;
+        let generation = i64::try_from(remote.registration_generation)
+            .map_err(|_| PersistenceError::WorkerRegistrationLost)?;
+        let mut transaction = self.pool.begin().await?;
+        lock_remote_registration(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            &remote.authentication_fingerprint,
+        )
+        .await?;
+        if let Some(acknowledgement) = existing_remote_result(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            remote.attempt_id,
+            remote.fencing_token,
+            &remote.outcome_fingerprint,
+        )
+        .await?
+        {
+            transaction.commit().await?;
+            return Ok(acknowledgement);
+        }
+        let claim = load_remote_claim(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            remote.attempt_id,
+            remote.fencing_token,
+        )
+        .await?;
+        let updated = complete_step_in_transaction(&mut transaction, &claim, output).await?;
+        let acknowledgement = remote_acknowledgement(remote.attempt_id, None);
+        insert_remote_result(
+            &mut transaction,
+            &claim,
+            &remote.outcome_fingerprint,
+            &acknowledgement,
+        )
+        .await?;
+        transaction.commit().await?;
+        let _ = updated;
+        Ok(acknowledgement)
     }
 
     pub async fn fail_step(
@@ -1091,9 +1312,94 @@ impl WorkflowRepository {
         attempt_status: AttemptStatus,
         error_code: &str,
         category: ExecutionErrorCategory,
-        mut outcome: AttemptOutcomeCategory,
-        mut retry_safe: bool,
+        outcome: AttemptOutcomeCategory,
+        retry_safe: bool,
     ) -> Result<RetryDecision, PersistenceError> {
+        self.fail_step_with_retry_inner(
+            claim,
+            StepFailure {
+                attempt_status,
+                error_code,
+                category,
+                outcome,
+                retry_safe,
+            },
+            None,
+        )
+        .await
+        .map(|(decision, _)| decision)
+    }
+
+    pub async fn fail_remote_step_with_retry(
+        &self,
+        remote: RemoteTaskContext,
+        error_code: &str,
+        category: ExecutionErrorCategory,
+    ) -> Result<Value, PersistenceError> {
+        let generation = i64::try_from(remote.registration_generation)
+            .map_err(|_| PersistenceError::WorkerRegistrationLost)?;
+        let mut transaction = self.pool.begin().await?;
+        lock_remote_registration(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            &remote.authentication_fingerprint,
+        )
+        .await?;
+        if let Some(acknowledgement) = existing_remote_result(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            remote.attempt_id,
+            remote.fencing_token,
+            &remote.outcome_fingerprint,
+        )
+        .await?
+        {
+            transaction.commit().await?;
+            return Ok(acknowledgement);
+        }
+        let claim = load_remote_claim(
+            &mut transaction,
+            remote.worker_id,
+            generation,
+            remote.attempt_id,
+            remote.fencing_token,
+        )
+        .await?;
+        transaction.commit().await?;
+        let (_, acknowledgement) = self
+            .fail_step_with_retry_inner(
+                &claim,
+                StepFailure {
+                    attempt_status: AttemptStatus::Failed,
+                    error_code,
+                    category,
+                    outcome: AttemptOutcomeCategory::KnownNoEffect,
+                    retry_safe: true,
+                },
+                Some(RemoteSubmissionContext {
+                    authentication_fingerprint: remote.authentication_fingerprint,
+                    outcome_fingerprint: remote.outcome_fingerprint,
+                }),
+            )
+            .await?;
+        acknowledgement.ok_or(PersistenceError::CorruptState)
+    }
+
+    async fn fail_step_with_retry_inner(
+        &self,
+        claim: &ClaimedStep,
+        failure: StepFailure<'_>,
+        remote_submission: Option<RemoteSubmissionContext>,
+    ) -> Result<(RetryDecision, Option<Value>), PersistenceError> {
+        let StepFailure {
+            attempt_status,
+            error_code,
+            category,
+            mut outcome,
+            mut retry_safe,
+        } = failure;
         if !matches!(
             attempt_status,
             AttemptStatus::Failed | AttemptStatus::TimedOut
@@ -1110,6 +1416,11 @@ impl WorkflowRepository {
             .fetch_optional(&self.pool)
             .await?;
         let has_external_operation = operation.is_some();
+        if remote_submission.is_some()
+            && (has_external_operation || outcome != AttemptOutcomeCategory::KnownNoEffect)
+        {
+            return Err(PersistenceError::RemoteExecutionNotAllowed);
+        }
         if let Some(operation) = operation {
             match operation
                 .status
@@ -1119,7 +1430,7 @@ impl WorkflowRepository {
                 ExternalOperationStatus::ConfirmedApplied => {
                     let result = operation.result.ok_or(PersistenceError::CorruptState)?;
                     self.complete_step(claim, result).await?;
-                    return Ok(RetryDecision::CompletedFromEvidence);
+                    return Ok((RetryDecision::CompletedFromEvidence, None));
                 }
                 ExternalOperationStatus::ConfirmedNotApplied => {
                     outcome = AttemptOutcomeCategory::ConfirmedNotApplied;
@@ -1155,7 +1466,7 @@ impl WorkflowRepository {
                 if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
                     transaction.rollback().await?;
                     self.complete_step(claim, result).await?;
-                    return Ok(RetryDecision::CompletedFromEvidence);
+                    return Ok((RetryDecision::CompletedFromEvidence, None));
                 }
                 StepStatus::Running
                     .transition_to(StepStatus::RetryWait)
@@ -1188,14 +1499,14 @@ impl WorkflowRepository {
                     next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
                 insert_execution_event(&mut transaction, ExecutionEvent { run_id: claim.workflow_run_id.as_uuid(), step_id: Some(claim.step_id.as_uuid()), sequence, event_type: "step.retry_scheduled", previous_status: Some("RUNNING"), new_status: Some("RETRY_WAIT"), metadata: json!({"attempt_id": claim.attempt_id, "attempt_number": claim.attempt_number, "error_category": category.as_str(), "outcome": "AMBIGUOUS", "next_eligible_at": due_at, "provider_idempotency_required": true}) }).await?;
                 transaction.commit().await?;
-                return Ok(RetryDecision::Scheduled);
+                return Ok((RetryDecision::Scheduled, None));
             }
             let mut transaction = self.pool.begin().await?;
             lock_valid_claim(&mut transaction, claim).await?;
             if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
                 transaction.rollback().await?;
                 self.complete_step(claim, result).await?;
-                return Ok(RetryDecision::CompletedFromEvidence);
+                return Ok((RetryDecision::CompletedFromEvidence, None));
             }
             StepStatus::Running
                 .transition_to(StepStatus::NeedsAttention)
@@ -1254,7 +1565,7 @@ impl WorkflowRepository {
             )
             .await?;
             transaction.commit().await?;
-            return Ok(RetryDecision::BlockedAmbiguous);
+            return Ok((RetryDecision::BlockedAmbiguous, None));
         }
 
         let can_schedule = retry_safe
@@ -1268,11 +1579,37 @@ impl WorkflowRepository {
                 .delay_after_attempt(attempt_number, claim.step_id)
                 .ok_or(PersistenceError::InvalidRetryPolicy)?;
             let mut transaction = self.pool.begin().await?;
+            if let Some(remote) = &remote_submission {
+                let generation = claim
+                    .registration_generation
+                    .ok_or(PersistenceError::WorkerRegistrationLost)?;
+                lock_remote_registration(
+                    &mut transaction,
+                    claim.worker_id,
+                    generation,
+                    &remote.authentication_fingerprint,
+                )
+                .await?;
+                if let Some(acknowledgement) = existing_remote_result(
+                    &mut transaction,
+                    claim.worker_id,
+                    generation,
+                    claim.attempt_id,
+                    claim.fencing_token,
+                    &remote.outcome_fingerprint,
+                )
+                .await?
+                {
+                    let decision = retry_decision_from_ack(&acknowledgement)?;
+                    transaction.commit().await?;
+                    return Ok((decision, Some(acknowledgement)));
+                }
+            }
             lock_valid_claim(&mut transaction, claim).await?;
             if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
                 transaction.rollback().await?;
                 self.complete_step(claim, result).await?;
-                return Ok(RetryDecision::CompletedFromEvidence);
+                return Ok((RetryDecision::CompletedFromEvidence, None));
             }
             StepStatus::Running
                 .transition_to(StepStatus::RetryWait)
@@ -1298,8 +1635,22 @@ impl WorkflowRepository {
             }
             let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
             insert_execution_event(&mut transaction, ExecutionEvent { run_id: claim.workflow_run_id.as_uuid(), step_id: Some(claim.step_id.as_uuid()), sequence, event_type: "step.retry_scheduled", previous_status: Some("RUNNING"), new_status: Some("RETRY_WAIT"), metadata: json!({"attempt_id": claim.attempt_id, "attempt_number": claim.attempt_number, "error_category": category.as_str(), "next_eligible_at": next_eligible_at}) }).await?;
+            let acknowledgement =
+                remote_acknowledgement(claim.attempt_id, Some(RetryDecision::Scheduled.as_str()));
+            if let Some(remote) = &remote_submission {
+                insert_remote_result(
+                    &mut transaction,
+                    claim,
+                    &remote.outcome_fingerprint,
+                    &acknowledgement,
+                )
+                .await?;
+            }
             transaction.commit().await?;
-            return Ok(RetryDecision::Scheduled);
+            return Ok((
+                RetryDecision::Scheduled,
+                remote_submission.map(|_| acknowledgement),
+            ));
         }
 
         let decision = if retry_safe
@@ -1311,11 +1662,37 @@ impl WorkflowRepository {
             RetryDecision::NotRetryable
         };
         let mut transaction = self.pool.begin().await?;
+        if let Some(remote) = &remote_submission {
+            let generation = claim
+                .registration_generation
+                .ok_or(PersistenceError::WorkerRegistrationLost)?;
+            lock_remote_registration(
+                &mut transaction,
+                claim.worker_id,
+                generation,
+                &remote.authentication_fingerprint,
+            )
+            .await?;
+            if let Some(acknowledgement) = existing_remote_result(
+                &mut transaction,
+                claim.worker_id,
+                generation,
+                claim.attempt_id,
+                claim.fencing_token,
+                &remote.outcome_fingerprint,
+            )
+            .await?
+            {
+                let decision = retry_decision_from_ack(&acknowledgement)?;
+                transaction.commit().await?;
+                return Ok((decision, Some(acknowledgement)));
+            }
+        }
         lock_valid_claim(&mut transaction, claim).await?;
         if let Some(result) = confirmed_operation_result(&mut transaction, claim).await? {
             transaction.rollback().await?;
             self.complete_step(claim, result).await?;
-            return Ok(RetryDecision::CompletedFromEvidence);
+            return Ok((RetryDecision::CompletedFromEvidence, None));
         }
         StepStatus::Running
             .transition_to(StepStatus::Failed)
@@ -1363,8 +1740,18 @@ impl WorkflowRepository {
             Some("FAILED"),
         )
         .await?;
+        let acknowledgement = remote_acknowledgement(claim.attempt_id, Some(decision.as_str()));
+        if let Some(remote) = &remote_submission {
+            insert_remote_result(
+                &mut transaction,
+                claim,
+                &remote.outcome_fingerprint,
+                &acknowledgement,
+            )
+            .await?;
+        }
         transaction.commit().await?;
-        Ok(decision)
+        Ok((decision, remote_submission.map(|_| acknowledgement)))
     }
 
     pub async fn declare_external_operation(
@@ -1835,7 +2222,7 @@ async fn lock_valid_claim(
         return Err(PersistenceError::LeaseLost);
     }
     let row = sqlx::query_as::<_, LeaseCheckRow>(
-        "SELECT status, lease_owner, current_attempt_id, fencing_token, COALESCE(lease_expires_at > clock_timestamp(), FALSE) AS lease_valid FROM workflow_steps WHERE id = $1 AND workflow_run_id = $2 FOR UPDATE",
+        "SELECT s.status, s.lease_owner, s.current_attempt_id, s.fencing_token, a.worker_registration_generation, COALESCE(s.lease_expires_at > clock_timestamp(), FALSE) AS lease_valid FROM workflow_steps s JOIN workflow_step_attempts a ON a.id = s.current_attempt_id WHERE s.id = $1 AND s.workflow_run_id = $2 FOR UPDATE OF s, a",
     )
     .bind(claim.step_id.as_uuid())
     .bind(claim.workflow_run_id.as_uuid())
@@ -1846,11 +2233,265 @@ async fn lock_valid_claim(
         || row.lease_owner != Some(claim.worker_id.as_uuid())
         || row.current_attempt_id != Some(claim.attempt_id)
         || row.fencing_token != claim.fencing_token
+        || row.worker_registration_generation != claim.registration_generation
         || !row.lease_valid
     {
         return Err(PersistenceError::LeaseLost);
     }
     Ok(())
+}
+
+async fn complete_step_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &ClaimedStep,
+    output: Value,
+) -> Result<StepRow, PersistenceError> {
+    lock_valid_claim(transaction, claim).await?;
+    let operation = sqlx::query(
+        "SELECT status FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
+    )
+    .bind(claim.step_id.as_uuid())
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if operation.as_ref().is_some_and(|row| {
+        row.get::<String, _>("status") != ExternalOperationStatus::ConfirmedApplied.as_str()
+    }) {
+        return Err(PersistenceError::ExternalOperationConflict);
+    }
+    StepStatus::Running
+        .transition_to(StepStatus::Completed)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    AttemptStatus::Running
+        .transition_to(AttemptStatus::Succeeded)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    let completed_attempt = sqlx::query(
+        "UPDATE workflow_step_attempts SET status = 'SUCCEEDED', outcome_category = CASE WHEN EXISTS (SELECT 1 FROM workflow_external_operations WHERE step_id = $4 AND status = 'CONFIRMED_APPLIED') THEN 'CONFIRMED_APPLIED' ELSE outcome_category END, completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING' AND worker_id = $2 AND fencing_token = $3",
+    )
+    .bind(claim.attempt_id)
+    .bind(claim.worker_id.as_uuid())
+    .bind(claim.fencing_token)
+    .bind(claim.step_id.as_uuid())
+    .execute(&mut **transaction)
+    .await?;
+    if completed_attempt.rows_affected() != 1 {
+        return Err(PersistenceError::LeaseLost);
+    }
+    let updated = query_as::<_, StepRow>(
+        "UPDATE workflow_steps SET status = 'COMPLETED', output = $3, error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 RETURNING id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key",
+    )
+    .bind(claim.step_id.as_uuid())
+    .bind(claim.workflow_run_id.as_uuid())
+    .bind(output)
+    .fetch_one(&mut **transaction)
+    .await?;
+    let sequence = next_sequence(transaction, claim.workflow_run_id.as_uuid()).await?;
+    insert_execution_event(
+        transaction,
+        ExecutionEvent {
+            run_id: claim.workflow_run_id.as_uuid(),
+            step_id: Some(claim.step_id.as_uuid()),
+            sequence,
+            event_type: if operation.is_some() {
+                "step.completed_from_external_evidence"
+            } else {
+                "step.completed"
+            },
+            previous_status: Some("RUNNING"),
+            new_status: Some("COMPLETED"),
+            metadata: claim_event_metadata(claim),
+        },
+    )
+    .await?;
+
+    let remaining_steps: i64 = query_scalar(
+        "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status <> 'COMPLETED'",
+    )
+    .bind(claim.workflow_run_id.as_uuid())
+    .fetch_one(&mut **transaction)
+    .await?;
+    if remaining_steps == 0 {
+        WorkflowStatus::Running
+            .transition_to(WorkflowStatus::Completed)
+            .map_err(|_| PersistenceError::InvalidTransition)?;
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'COMPLETED', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = NULL WHERE id = $1 AND status = 'RUNNING'",
+        )
+        .bind(claim.workflow_run_id.as_uuid())
+        .execute(&mut **transaction)
+        .await?;
+        let sequence = next_sequence(transaction, claim.workflow_run_id.as_uuid()).await?;
+        insert_event(
+            transaction,
+            claim.workflow_run_id.as_uuid(),
+            None,
+            sequence,
+            "workflow.completed",
+            Some("RUNNING"),
+            Some("COMPLETED"),
+        )
+        .await?;
+    }
+    Ok(updated)
+}
+
+async fn load_remote_claim(
+    transaction: &mut Transaction<'_, Postgres>,
+    worker_id: WorkerId,
+    generation: i64,
+    attempt_id: Uuid,
+    fencing_token: i64,
+) -> Result<ClaimedStep, PersistenceError> {
+    let row = sqlx::query(
+        "SELECT s.workflow_run_id, s.id AS step_id, s.ordinal, s.name, s.handler_id, s.input, a.attempt_number, a.worker_id, a.fencing_token, a.lease_expires_at, a.worker_registration_generation, s.retry_policy, s.operation_key FROM workflow_step_attempts a JOIN workflow_steps s ON s.id = a.step_id AND s.workflow_run_id = a.workflow_run_id JOIN workflow_runs w ON w.id = s.workflow_run_id WHERE a.id = $1 AND a.worker_id = $2 AND a.fencing_token = $3 AND a.worker_registration_generation = $4 AND a.status = 'RUNNING' AND s.status = 'RUNNING' AND s.current_attempt_id = a.id AND s.lease_expires_at > clock_timestamp() AND w.status = 'RUNNING'",
+    )
+    .bind(attempt_id)
+    .bind(worker_id.as_uuid())
+    .bind(fencing_token)
+    .bind(generation)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(PersistenceError::LeaseLost)?;
+    let retry_policy: Value = row.try_get("retry_policy")?;
+    Ok(ClaimedStep {
+        workflow_run_id: RunId::from_uuid(row.try_get("workflow_run_id")?),
+        step_id: StepId::from_uuid(row.try_get("step_id")?),
+        ordinal: row.try_get("ordinal")?,
+        name: row.try_get("name")?,
+        handler_id: row.try_get("handler_id")?,
+        input: row.try_get("input")?,
+        attempt_id,
+        attempt_number: row.try_get("attempt_number")?,
+        worker_id,
+        registration_generation: Some(generation),
+        fencing_token,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        retry_policy: serde_json::from_value(retry_policy)
+            .map_err(|_| PersistenceError::CorruptState)?,
+        operation_key: row.try_get("operation_key")?,
+        reclaimed: false,
+        reconciliation_required: false,
+    })
+}
+
+async fn existing_remote_result(
+    transaction: &mut Transaction<'_, Postgres>,
+    worker_id: WorkerId,
+    generation: i64,
+    attempt_id: Uuid,
+    fencing_token: i64,
+    outcome_fingerprint: &[u8; 32],
+) -> Result<Option<Value>, PersistenceError> {
+    let row = sqlx::query(
+        "SELECT worker_id, registration_generation, fencing_token, outcome_fingerprint, acknowledgement FROM worker_task_result_receipts WHERE attempt_id = $1 FOR UPDATE",
+    )
+    .bind(attempt_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stored_worker: Uuid = row.try_get("worker_id")?;
+    let stored_generation: i64 = row.try_get("registration_generation")?;
+    let stored_fence: i64 = row.try_get("fencing_token")?;
+    let stored_fingerprint: Vec<u8> = row.try_get("outcome_fingerprint")?;
+    let stored_fingerprint: [u8; 32] = stored_fingerprint
+        .try_into()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    if stored_worker != worker_id.as_uuid()
+        || stored_generation != generation
+        || stored_fence != fencing_token
+        || stored_fingerprint.ct_eq(outcome_fingerprint).unwrap_u8() != 1
+    {
+        return Err(PersistenceError::RemoteResultConflict);
+    }
+    let mut acknowledgement: Value = row.try_get("acknowledgement")?;
+    if let Some(object) = acknowledgement.as_object_mut() {
+        object.insert("duplicate".to_owned(), Value::Bool(true));
+    }
+    Ok(Some(acknowledgement))
+}
+
+async fn insert_remote_result(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &ClaimedStep,
+    outcome_fingerprint: &[u8; 32],
+    acknowledgement: &Value,
+) -> Result<(), PersistenceError> {
+    let generation = claim
+        .registration_generation
+        .ok_or(PersistenceError::WorkerRegistrationLost)?;
+    sqlx::query(
+        "INSERT INTO worker_task_result_receipts (attempt_id, worker_id, registration_generation, fencing_token, outcome_fingerprint, acknowledgement) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(claim.attempt_id)
+    .bind(claim.worker_id.as_uuid())
+    .bind(generation)
+    .bind(claim.fencing_token)
+    .bind(outcome_fingerprint.as_slice())
+    .bind(acknowledgement)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+fn remote_acknowledgement(attempt_id: Uuid, retry_decision: Option<&str>) -> Value {
+    json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "attempt_id": attempt_id,
+        "accepted": true,
+        "duplicate": false,
+        "retry_decision": retry_decision,
+    })
+}
+
+fn retry_decision_from_ack(value: &Value) -> Result<RetryDecision, PersistenceError> {
+    value
+        .get("retry_decision")
+        .and_then(Value::as_str)
+        .ok_or(PersistenceError::CorruptState)?
+        .parse()
+        .map_err(|_| PersistenceError::CorruptState)
+}
+
+async fn lock_remote_registration(
+    transaction: &mut Transaction<'_, Postgres>,
+    worker_id: WorkerId,
+    generation: i64,
+    expected_fingerprint: &[u8; 32],
+) -> Result<WorkerCapabilities, PersistenceError> {
+    let row = sqlx::query(
+        "SELECT authentication_fingerprint, protocol_version, capabilities, registration_generation, lifecycle_status, lease_expires_at > clock_timestamp() AS lease_valid FROM worker_registrations WHERE worker_id = $1 FOR UPDATE",
+    )
+    .bind(worker_id.as_uuid())
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(PersistenceError::WorkerRegistrationLost)?;
+    let stored_generation: i64 = row.try_get("registration_generation")?;
+    let status: String = row.try_get("lifecycle_status")?;
+    let lease_valid: bool = row.try_get("lease_valid")?;
+    let stored_fingerprint: Vec<u8> = row.try_get("authentication_fingerprint")?;
+    let stored_fingerprint: [u8; 32] = stored_fingerprint
+        .try_into()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    let protocol_version: String = row.try_get("protocol_version")?;
+    if stored_generation != generation
+        || status != "ACTIVE"
+        || !lease_valid
+        || protocol_version != WORKER_PROTOCOL_V1
+        || stored_fingerprint.ct_eq(expected_fingerprint).unwrap_u8() != 1
+    {
+        return Err(PersistenceError::WorkerRegistrationLost);
+    }
+    let capabilities: Value = row.try_get("capabilities")?;
+    let capabilities: WorkerCapabilities =
+        serde_json::from_value(capabilities).map_err(|_| PersistenceError::CorruptState)?;
+    if !capabilities
+        .protocol_features
+        .contains(&WorkerFeature::TaskExecutionV1)
+    {
+        return Err(PersistenceError::RemoteExecutionNotAllowed);
+    }
+    Ok(capabilities)
 }
 
 async fn confirmed_operation_result(
@@ -1965,7 +2606,7 @@ fn validate_json_size(value: &Value) -> Result<usize, PersistenceError> {
     Ok(size)
 }
 
-fn redact_sensitive_json(value: Value) -> Value {
+pub(crate) fn redact_sensitive_json(value: Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
             object
