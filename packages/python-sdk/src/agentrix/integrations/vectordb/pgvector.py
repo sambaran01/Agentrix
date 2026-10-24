@@ -113,7 +113,7 @@ class PgVectorRetriever(ManagedVectorRetriever):
                 register_vector(connection)
                 rows = connection.execute(
                     sql,
-                    (Vector(vector), filter_json, Vector(vector), top_k),
+                    (Vector(list(vector)), filter_json, Vector(list(vector)), top_k),
                 ).fetchall()
         except VectorStoreConfigurationError:
             raise

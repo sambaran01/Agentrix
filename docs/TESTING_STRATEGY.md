@@ -289,18 +289,32 @@ and must fail rather than substitute mocks when that service is expected.
 
 The distributed RAG acceptance test starts the independent Python worker
 against the Rust coordinator and PostgreSQL, then verifies a persisted
-LangGraph output. Run it with:
+LangGraph output across healthy, empty, irrelevant, stale, contradictory,
+timeout, and unsupported-citation retrieval cases. The Python durable E2E file
+also exercises independent worker crash/recovery, coordinator restart,
+cancellation, and mixed Rust/Python execution. Run it with:
 
     $env:AGENTRIX_DURABLE_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
-    uv run pytest -q tests/test_durable_e2e.py -k langgraph_rag
+    uv run pytest -q tests/test_durable_e2e.py -ra
 
 It is skipped without the explicit disposable DSN; unit tests do not substitute
-for that acceptance path. Current local audit has no running Docker daemon or
-explicit pgvector test database, so those real database checks remain
-unverified. Hosted workflow results must be checked separately.
+for that acceptance path. The pgvector adapter test uses
+`AGENTRIX_PGVECTOR_TEST_DSN` and requires a real disposable database with the
+`vector` extension; it creates and removes only its uniquely named test table.
+The Chroma/Qdrant and pgvector local adapter checks can be run with:
+
+    uv run pytest -q tests/test_vectordb_integrations.py -ra
+
+The 2026-10-24 local run used an ephemeral pgvector PostgreSQL container and
+passed this real integration test. See [M4 RAG acceptance](M4_RAG_ACCEPTANCE.md)
+for exact versions, commands, process evidence, and test counts. Hosted workflow
+results must be checked separately.
 
 The locked dependency audit reports unpatched advisories for the optional
 Chroma dependency. CI excludes only those four advisory IDs with
 `--ignore-until-fixed`; this exception remains until upstream publishes fixes.
-The audit must be re-run against the lockfile before release, and the exception
-must be removed when the advisories are resolved.
+This exception does not make the audit clean or approve the release risk. The
+2026-10-24 audit returned exit code 1 for `chromadb==1.5.9`; release remains
+blocked until patched versions are available or a human explicitly accepts a
+scoped risk. Re-run the audit against the lockfile before release and remove
+the exception when the advisories are resolved.

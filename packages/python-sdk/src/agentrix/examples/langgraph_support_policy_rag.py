@@ -23,6 +23,12 @@ from agentrix.managed import (
 from agentrix.managed.providers import ModelProviderRegistry
 from agentrix.managed.retrieval import RetrieverRegistry
 from agentrix.rag.datasets import policy_fixture_retriever
+from agentrix.rag.faults import (
+    RetrievalFaultBehavior,
+)
+from agentrix.rag.faults import (
+    retrieval_fault as build_retrieval_fault,
+)
 from agentrix.scenarios.models import Fault, JsonObject
 from agentrix.simulation.tools import ToolRegistry
 
@@ -268,6 +274,60 @@ def create_policy_rag_worker_registry(
         ),
         safety="pure",
     )
+    return registry
+
+
+def create_policy_rag_acceptance_worker_registry() -> WorkerRegistry:
+    """Register fixed, trusted RAG fault cases for distributed acceptance tests."""
+    from agentrix.worker import WorkerRegistry
+    from agentrix.worker.integrations import make_langgraph_worker_handler
+
+    def retrieval_fault(behavior: RetrievalFaultBehavior) -> tuple[Fault, ...]:
+        return (build_retrieval_fault("support-policy-corpus", 1, behavior),)
+
+    handlers = (
+        ("python.langgraph.support-policy-rag", ()),
+        (
+            "python.langgraph.support-policy-rag.empty",
+            retrieval_fault(RetrievalFaultBehavior.EMPTY),
+        ),
+        (
+            "python.langgraph.support-policy-rag.irrelevant",
+            retrieval_fault(RetrievalFaultBehavior.IRRELEVANT_INJECTION),
+        ),
+        (
+            "python.langgraph.support-policy-rag.stale",
+            retrieval_fault(RetrievalFaultBehavior.STALE_DOCUMENTS),
+        ),
+        (
+            "python.langgraph.support-policy-rag.contradictory",
+            retrieval_fault(RetrievalFaultBehavior.CONTRADICTORY_INJECTION),
+        ),
+        (
+            "python.langgraph.support-policy-rag.timeout",
+            retrieval_fault(RetrievalFaultBehavior.TIMEOUT),
+        ),
+        ("python.langgraph.support-policy-rag.unsupported-citation", ()),
+    )
+    graph = build_support_policy_graph()
+    registry = WorkerRegistry()
+    for handler_id, faults in handlers:
+        tools = ToolRegistry()
+        retrievers = RetrieverRegistry()
+        retrievers.register("support-policy-corpus", policy_fixture_retriever())
+        providers = ModelProviderRegistry()
+        providers.register("rag-fixture-model", _fake_policy_model())
+        registry.register(
+            handler_id,
+            make_langgraph_worker_handler(
+                graph,
+                tools,
+                retrievers=retrievers,
+                model_providers=providers,
+                faults=faults,
+            ),
+            safety="pure",
+        )
     return registry
 
 

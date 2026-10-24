@@ -827,7 +827,8 @@ Python durable client against a real coordinator and two OS worker processes.
 Run ignored process acceptance with `--features test-support` and Python
 durable E2E against an isolated loopback PostgreSQL database. Hosted CI remains
 unverified until a completed hosted run. M4.3 has since completed locally;
-M4.4–M4.6 remain not started.
+M4.4 is now technically accepted locally, with release security blocked by the
+unresolved Chroma advisories; M4.5–M4.6 remain not started.
 
 ## ADR-029 — M4.3 Python Workers Reuse the Fenced Worker Protocol (2026-10-24)
 
@@ -885,7 +886,8 @@ tests, seven Python/PostgreSQL independent-process E2E tests, and two Rust
 worker-process acceptance tests. The coordinator-side allowlist and Python
 runtime feature reject unapproved registrations without changing M4.2 Rust
 worker dispatch. Hosted CI remains unverified until a workflow completes.
-M4.4–M4.6 remain not started.
+M4.4 is now technically accepted locally, with release security blocked by the
+unresolved Chroma advisories; M4.5–M4.6 remain not started.
 ## ADR-030 — M4.4 Managed RAG Reliability Scope (2026-10-24)
 
 ### Context
@@ -915,37 +917,54 @@ recording/replay.
 ### Consequences and limits
 Optional vector clients stay out of the core dependency set. Local Chroma and
 Qdrant tests need no external service. pgvector verification requires a real,
-isolated PostgreSQL instance with the extension. No server was available for
-that real local check, so M4.4 must not be marked complete on local evidence
-alone. The previous M4.4 policy/approval backlog is deferred and must be
-rescheduled explicitly rather than implied complete.
+isolated PostgreSQL instance with the extension. The 2026-10-24 acceptance run
+used an ephemeral pgvector container and passed the real database test; the
+full distributed worker and regression evidence is recorded in
+`docs/M4_RAG_ACCEPTANCE.md`. The previous M4.4 policy/approval backlog is
+deferred and must be rescheduled explicitly rather than implied complete.
 
 ### Milestone impact
-M4.4 is implemented locally but remains verification-incomplete until real
-pgvector and distributed worker acceptance pass. M4.5 observability and M4.6
-release hardening remain not started; hosted CI is not claimed.
+M4.4 technical acceptance is complete locally based on the recorded evidence.
+Release remains security-blocked by unresolved Chroma advisories without human
+risk acceptance. M4.5 observability and M4.6 release hardening remain not
+started; hosted CI is not claimed.
 
-## ADR-031 — Temporary Chroma Advisory Exceptions (2026-10-24)
+## ADR-031 — Chroma Advisory Release Blocker and CI Exception (2026-10-24)
 
-The locked optional `chromadb` dependency is reported by the local Python
-dependency audit with four advisory IDs and no fixed versions. Two describe
-critical code-injection conditions in the Python server involving untrusted
-remote-code model loading; two describe high-severity authorization-scope
-problems. The default Agentrix adapter uses an ephemeral local client, but this
-does not prove every Chroma deployment path safe.
+The locked optional `chromadb==1.5.9` dependency is reported by `uv audit
+--locked` with eight records for four distinct advisory IDs, each reporting no
+fixed version. OSV records the affected ranges through 1.5.9; PyPI's release
+history and the upstream tracking issue show 1.5.9 as the latest release
+checked on 2026-10-24. The advisories are:
+
+- `PYSEC-2026-311` / `CVE-2026-45829`, Critical 9.3: pre-authentication
+  code injection through collection creation with an untrusted model
+  repository and `trust_remote_code=true`.
+- `PYSEC-2026-3813` / `CVE-2026-45830`, High 8.8: authenticated cross-tenant
+  collection access.
+- `PYSEC-2026-3814` / `CVE-2026-45833`, Critical 9.4: code injection through
+  collection update with `trust_remote_code=true` and update permission.
+- `PYSEC-2026-3815` / `CVE-2026-45831`, High 8.8: SimpleRBAC does not scope
+  permissions to tenant/database/collection.
+
+The default adapter uses Chroma's ephemeral local client and does not launch a
+Chroma server or set `trust_remote_code`; that reduces exposure for the tested
+local path but is not a remediation. The adapter also permits caller-owned
+clients, and no exploitability test was performed. Optional packaging tests
+that pass do not establish security.
 
 ### Decision
 
 Keep Chroma optional and retain the adapter required by M4.4. CI uses
-`--ignore-until-fixed` for exactly the four affected advisory IDs so unrelated
-dependency findings still fail the gate and upstream fixes restore normal
-scanning automatically. Document the residual risk, advise against exposing
-the Chroma Python server or enabling `trust_remote_code` for untrusted model
-repositories, and remove the exceptions when fixed releases exist.
+`--ignore-until-fixed` for exactly these four IDs so unrelated dependency
+findings still fail the gate. This exception does not mean the audit is clean
+and does not approve the risk. Do not expose a Chroma Python server or enable
+`trust_remote_code` for untrusted model repositories. Remove the exceptions
+when fixed releases exist.
 
 ### Consequences
 
-The dependency audit is not clean and M4.4 is not release-complete. Consumers
-must consciously opt into the Chroma extra and evaluate their deployment mode.
-No exploitability test was performed; local ephemeral usage is not claimed as
-a general remediation.
+The dependency audit exits 1 and release is blocked until a patched release is
+available or a human explicitly accepts a scoped risk. Consumers must
+consciously opt into the Chroma extra and evaluate their deployment mode.
+Assessment sources checked 2026-10-24: [OSV PYSEC-2026-311](https://osv.dev/vulnerability/PYSEC-2026-311), [OSV PYSEC-2026-3813](https://osv.dev/vulnerability/PYSEC-2026-3813), [OSV PYSEC-2026-3814](https://osv.dev/vulnerability/PYSEC-2026-3814), [OSV PYSEC-2026-3815](https://osv.dev/vulnerability/PYSEC-2026-3815), [PyPI release history](https://pypi.org/project/chromadb/), and [upstream remediation tracking](https://github.com/chroma-core/chroma/issues/7909).

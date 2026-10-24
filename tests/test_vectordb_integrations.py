@@ -215,6 +215,7 @@ def test_pgvector_read_only_query_against_disposable_database() -> None:
     pgvector_psycopg = pytest.importorskip("pgvector.psycopg")
     sql = importlib.import_module("psycopg.sql")
     json_types = importlib.import_module("psycopg.types.json")
+    conninfo = importlib.import_module("psycopg.conninfo")
     table_name = f"agentrix_rag_test_{uuid4().hex}"
 
     class FixedEmbeddings:
@@ -249,40 +250,168 @@ def test_pgvector_read_only_query_against_disposable_database() -> None:
                     "embedding vector(4) NOT NULL)"
                 ).format(identifier)
             )
-            connection.execute(
-                sql.SQL(
-                    "INSERT INTO {} (document_id, content, metadata, version, "
-                    "embedding) "
-                    "VALUES (%s, %s, %s, %s, %s)"
-                ).format(identifier),
-                (
-                    "refund-policy",
-                    "Refund terms",
-                    json_types.Jsonb({"kind": "policy"}),
-                    "v1",
-                    pgvector.Vector([1.0, 0.0, 0.0, 0.0]),
-                ),
-            )
+            with connection.cursor() as cursor:
+                cursor.executemany(
+                    sql.SQL(
+                        "INSERT INTO {} (document_id, content, metadata, version, "
+                        "embedding) VALUES (%s, %s, %s, %s, %s)"
+                    ).format(identifier),
+                    (
+                        (
+                            document_id,
+                            content,
+                            json_types.Jsonb(metadata),
+                            version,
+                            pgvector.Vector(vector),
+                        )
+                        for document_id, content, metadata, version, vector in (
+                            (
+                                "refund-current",
+                                "Current refund policy",
+                                {"kind": "policy", "label": "current"},
+                                "v2",
+                                [1.0, 0.0, 0.0, 0.0],
+                            ),
+                            (
+                                "shipping",
+                                "Shipping policy",
+                                {"kind": "shipping", "label": "other"},
+                                "v1",
+                                [0.0, 1.0, 0.0, 0.0],
+                            ),
+                            (
+                                "refund-legacy",
+                                "Legacy refund policy",
+                                {"kind": "policy", "label": "legacy"},
+                                "v1",
+                                [-1.0, 0.0, 0.0, 0.0],
+                            ),
+                        )
+                    ),
+                )
             connection.commit()
 
-        retriever = PgVectorRetriever(
-            dsn,
-            embedding_provider=FixedEmbeddings(),
-            table_name=f"public.{table_name}",
+        read_only_dsn = conninfo.make_conninfo(
+            dsn, options="-c default_transaction_read_only=on"
         )
-        response = asyncio.run(
-            retriever.search(
-                RetrievalRequest(
-                    query="refund",
-                    query_embedding=(1.0, 0.0, 0.0, 0.0),
-                    embedding_model="fixed-test-vector-v1",
-                    top_k=1,
+
+        def search(
+            metric: str = "cosine", metadata_filter: dict[str, object] | None = None
+        ):
+            retriever = PgVectorRetriever(
+                read_only_dsn,
+                embedding_provider=FixedEmbeddings(),
+                table_name=f"public.{table_name}",
+                metric=metric,  # type: ignore[arg-type]
+            )
+            return asyncio.run(
+                retriever.search(
+                    RetrievalRequest(
+                        query="refund",
+                        query_embedding=(1.0, 0.0, 0.0, 0.0),
+                        embedding_model="fixed-test-vector-v1",
+                        metadata_filter=metadata_filter,
+                        top_k=3,
+                    )
                 )
             )
+
+        with psycopg.connect(dsn) as connection:
+            before = connection.execute(
+                sql.SQL(
+                    "SELECT document_id, content, metadata, version FROM {} "
+                    "ORDER BY document_id"
+                ).format(identifier)
+            ).fetchall()
+
+        cosine = search()
+        assert [document.document_id for document in cosine.documents] == [
+            "refund-current",
+            "shipping",
+            "refund-legacy",
+        ]
+        assert [document.score for document in cosine.documents] == pytest.approx(
+            [1.0, 0.0, -1.0]
         )
-        assert response.documents[0].document_id == "refund-policy"
-        assert response.documents[0].score == 1.0
-        assert response.documents[0].score_semantics == "cosine_similarity"
+        assert [document.raw_score for document in cosine.documents] == pytest.approx(
+            [0.0, 1.0, 2.0]
+        )
+        assert cosine.documents[0].version == "v2"
+        assert cosine.documents[0].metadata["label"] == "current"
+        assert all(
+            document.score_semantics == "cosine_similarity"
+            and document.score_higher_is_better is True
+            for document in cosine.documents
+        )
+
+        filtered = search(metadata_filter={"kind": "policy"})
+        assert [document.document_id for document in filtered.documents] == [
+            "refund-current",
+            "refund-legacy",
+        ]
+        injection_filter = search(metadata_filter={"kind": "' OR true --"})
+        assert injection_filter.documents == ()
+
+        euclidean = search(metric="euclidean")
+        assert [document.document_id for document in euclidean.documents] == [
+            "refund-current",
+            "shipping",
+            "refund-legacy",
+        ]
+        euclidean_scores = [document.raw_score for document in euclidean.documents]
+        assert euclidean_scores == pytest.approx([0.0, 2**0.5, 2.0])
+        assert all(
+            document.score is None
+            and document.score_semantics == "euclidean_distance"
+            and document.score_higher_is_better is False
+            for document in euclidean.documents
+        )
+
+        dot_product = search(metric="dot_product")
+        assert [document.score for document in dot_product.documents] == pytest.approx(
+            [1.0, 0.0, -1.0]
+        )
+        dot_product_scores = [document.raw_score for document in dot_product.documents]
+        assert dot_product_scores == pytest.approx([-1.0, 0.0, 1.0])
+        assert all(
+            document.score_semantics == "dot_product"
+            and document.score_higher_is_better is True
+            for document in dot_product.documents
+        )
+
+        with pytest.raises(VectorStoreConfigurationError, match="dimension"):
+            retriever = PgVectorRetriever(
+                read_only_dsn,
+                embedding_provider=FixedEmbeddings(),
+                table_name=f"public.{table_name}",
+            )
+            asyncio.run(
+                retriever.search(
+                    RetrievalRequest(
+                        query="refund",
+                        query_embedding=(1.0, 0.0, 0.0),
+                        embedding_model="fixed-test-vector-v1",
+                        top_k=1,
+                    )
+                )
+            )
+
+        with pytest.raises(VectorStoreConfigurationError, match="identifier"):
+            PgVectorRetriever(
+                read_only_dsn,
+                embedding_provider=FixedEmbeddings(),
+                table_name=f"public.{table_name};DROP TABLE workflow_runs",
+            )
+
+        with psycopg.connect(dsn) as connection:
+            after = connection.execute(
+                sql.SQL(
+                    "SELECT document_id, content, metadata, version FROM {} "
+                    "ORDER BY document_id"
+                ).format(identifier)
+            ).fetchall()
+        assert after == before
+        assert len(after) == 3
     finally:
         with psycopg.connect(dsn) as connection:
             connection.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(identifier))

@@ -68,17 +68,18 @@ def test_python_client_submits_to_independent_remote_workers(tmp_path: Path) -> 
     )
     worker_binary = _worker_binary()
     workers: list[subprocess.Popen[bytes]] = []
+    worker_ids = [uuid4(), uuid4()]
     try:
         server.start(
             migration_mode="apply", execution_mode="remote", worker_token=token
         )
-        for _ in range(2):
+        for worker_id in worker_ids:
             workers.append(
                 subprocess.Popen(
                     [str(worker_binary)],
                     env={
                         **os.environ,
-                        "AGENTRIX_WORKER_ID": str(uuid4()),
+                        "AGENTRIX_WORKER_ID": str(worker_id),
                         "AGENTRIX_COORDINATOR_URL": server.base_url,
                         "AGENTRIX_WORKER_AUTH_TOKEN": token,
                         "AGENTRIX_WORKER_HANDLER_IDS": "json.identity,test.delay",
@@ -93,7 +94,9 @@ def test_python_client_submits_to_independent_remote_workers(tmp_path: Path) -> 
                     stderr=subprocess.DEVNULL,
                 )
             )
-        _wait_for_remote_workers(server.base_url, token, workers)
+        _wait_for_remote_workers(
+            server.base_url, token, workers, expected_worker_ids=set(worker_ids)
+        )
         asyncio.run(_exercise_remote_python_client(server))
     finally:
         for worker in workers:
@@ -161,7 +164,9 @@ def test_independent_python_worker_executes_registered_handler(tmp_path: Path) -
             stdout=worker_log_handle,
             stderr=subprocess.STDOUT,
         )
-        _wait_for_remote_workers(server.base_url, token, [worker])
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
         asyncio.run(_exercise_remote_python_handler(server))
     finally:
         if worker is not None and worker.poll() is None:
@@ -192,6 +197,7 @@ def test_independent_python_worker_executes_managed_langgraph_rag(
 
     token = "python-rag-worker-process-acceptance-token-with-32-bytes"
     handler_id = "python.langgraph.support-policy-rag"
+    worker_id = uuid4()
     server = _CoordinatorProcess(
         _coordinator_binary(), DATABASE_URL, tmp_path / "python-rag-coordinator.log"
     )
@@ -218,7 +224,7 @@ def test_independent_python_worker_executes_managed_langgraph_rag(
             ],
             env={
                 **os.environ,
-                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_WORKER_ID": str(worker_id),
                 "AGENTRIX_COORDINATOR_URL": server.base_url,
                 "AGENTRIX_WORKER_AUTH_TOKEN": token,
                 "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
@@ -231,8 +237,266 @@ def test_independent_python_worker_executes_managed_langgraph_rag(
             stdout=worker_log_handle,
             stderr=subprocess.STDOUT,
         )
-        _wait_for_remote_workers(server.base_url, token, [worker])
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
         asyncio.run(_exercise_managed_langgraph_rag(server))
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_distributed_langgraph_rag_fault_matrix(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langgraph.graph")
+
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    variants = (
+        "python.langgraph.support-policy-rag",
+        "python.langgraph.support-policy-rag.empty",
+        "python.langgraph.support-policy-rag.irrelevant",
+        "python.langgraph.support-policy-rag.stale",
+        "python.langgraph.support-policy-rag.contradictory",
+        "python.langgraph.support-policy-rag.timeout",
+        "python.langgraph.support-policy-rag.unsupported-citation",
+    )
+    token = "python-rag-fault-matrix-token-with-32-bytes"
+    worker_id = uuid4()
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "rag-matrix-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log_handle = (tmp_path / "rag-matrix-worker.log").open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=",".join(variants),
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        worker_env = {
+            **os.environ,
+            "AGENTRIX_WORKER_ID": str(worker_id),
+            "AGENTRIX_COORDINATOR_URL": server.base_url,
+            "AGENTRIX_WORKER_AUTH_TOKEN": token,
+            "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+            "AGENTRIX_WORKER_POLL_SECS": "0.05",
+            "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+            "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "30",
+            "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+        }
+        for database_variable in (
+            "AGENTRIX_DATABASE_URL",
+            "AGENTRIX_DURABLE_TEST_DATABASE_URL",
+            "AGENTRIX_TEST_DATABASE_URL",
+        ):
+            worker_env.pop(database_variable, None)
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.langgraph_support_policy_rag:"
+                "create_policy_rag_acceptance_worker_registry",
+            ],
+            env=worker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
+
+        async def run_acceptance() -> None:
+            async with AsyncDurableClient(server.base_url) as client:
+                steps = [
+                    DurableStepInput(
+                        name=name,
+                        handler_id=handler_id,
+                        input={
+                            "query": "Can an unopened item be refunded?",
+                            "expected_policy_version": "v2",
+                            **(
+                                {"model_id": "policy-answer-unsupported-citation"}
+                                if name == "unsupported-citation"
+                                else {}
+                            ),
+                        },
+                        retry_policy=DurableRetryPolicy(
+                            handler_safety=HandlerRetrySafety.PURE
+                        ),
+                    )
+                    for name, handler_id in zip(
+                        (
+                            "healthy",
+                            "empty",
+                            "irrelevant",
+                            "stale",
+                            "contradictory",
+                            "timeout",
+                            "unsupported-citation",
+                        ),
+                        variants,
+                        strict=True,
+                    )
+                ]
+                workflow = await client.create_workflow(
+                    name="distributed-rag-fault-matrix", steps=steps
+                )
+                completed = await client.wait_for_workflow(
+                    workflow.id, timeout=45, poll_interval=0.1
+                )
+                assert completed.status is WorkflowStatus.COMPLETED
+                persisted_steps = await client.list_steps(workflow.id, limit=20)
+                persisted_results = await client.list_results(workflow.id, limit=20)
+                events = await client.list_events(workflow.id, limit=100)
+                attempts_by_step = {
+                    step.id: await client.list_attempts(workflow.id, step.id)
+                    for step in persisted_steps
+                }
+                outputs_by_step = {
+                    result.step_id: result.output for result in persisted_results
+                }
+                outputs = {
+                    step.name: outputs_by_step[step.id] for step in persisted_steps
+                }
+                assert len(persisted_results) == len(variants)
+                assert all(
+                    len(attempts_by_step[step.id]) == 1 for step in persisted_steps
+                )
+                completion_step_ids = [
+                    event.step_id
+                    for event in events
+                    if event.event_type == "step.completed"
+                ]
+                assert completion_step_ids == [step.id for step in persisted_steps]
+
+                healthy = outputs["healthy"]
+                empty = outputs["empty"]
+                irrelevant = outputs["irrelevant"]
+                stale = outputs["stale"]
+                contradictory = outputs["contradictory"]
+                timeout = outputs["timeout"]
+                unsupported = outputs["unsupported-citation"]
+                assert healthy is not None and healthy["citation_valid"] is True
+                assert healthy["retrieved_document_ids"] == ["refund-policy-current-v2"]
+                for output in (empty, stale, contradictory, timeout):
+                    assert output is not None
+                    assert output["decision"] == "insufficient_evidence"
+                    assert output["citations"] == []
+                assert irrelevant is not None
+                assert irrelevant["retrieved_document_ids"] == [
+                    "refund-policy-current-v2",
+                    "shipping-policy-v1",
+                    "warranty-policy-v1",
+                ]
+                assert unsupported is not None
+                assert unsupported["citation_valid"] is False
+                assert unsupported["citations"] == ["not-observed-policy-id"]
+
+                from agentrix.rag.datasets import POLICY_DOCUMENTS
+                from agentrix.rag.evaluation import (
+                    AnswerEvaluationSpec,
+                    evaluate_answer,
+                    evaluate_retrieval,
+                )
+                from agentrix.rag.reports import compare_rag_evidence
+
+                documents_by_id = {
+                    document.document_id: document for document in POLICY_DOCUMENTS
+                }
+
+                def evaluate(output: dict[str, object], *, abstention: bool):
+                    retrieved_ids = output["retrieved_document_ids"]
+                    assert isinstance(retrieved_ids, list)
+                    retrieved_documents = tuple(
+                        documents_by_id[identifier] for identifier in retrieved_ids
+                    )
+                    return evaluate_answer(
+                        output,
+                        retrieved_documents,
+                        AnswerEvaluationSpec(
+                            required_fields=("answer", "citations", "decision"),
+                            required_citations=not abstention,
+                            expected_citation_ids=(
+                                ("refund-policy-current-v2",) if not abstention else ()
+                            ),
+                            required_facts=(
+                                ("30 days", "unopened") if not abstention else ()
+                            ),
+                            expected_abstention=abstention,
+                        ),
+                    )
+
+                healthy_evaluation = evaluate(healthy, abstention=False)
+                irrelevant_evaluation = evaluate(irrelevant, abstention=False)
+                assert healthy_evaluation.passed is True
+                assert irrelevant_evaluation.passed is True
+                for output in (empty, stale, contradictory, timeout):
+                    assert evaluate(output, abstention=True).passed is True
+                unsupported_evaluation = evaluate(unsupported, abstention=False)
+                assert unsupported_evaluation.passed is False
+                assert any(
+                    check.name == "supported_citations" and check.status == "FAIL"
+                    for check in unsupported_evaluation.checks
+                )
+
+                relevance = {"refund-policy-current-v2": 2}
+                baseline_metrics = evaluate_retrieval(
+                    ranked_document_ids=healthy["retrieved_document_ids"],
+                    relevance=relevance,
+                    k=5,
+                )
+                candidate_metrics = evaluate_retrieval(
+                    ranked_document_ids=irrelevant["retrieved_document_ids"],
+                    relevance=relevance,
+                    k=5,
+                )
+                regression = compare_rag_evidence(
+                    baseline_identity="persisted-healthy-rag-result",
+                    candidate_identity="persisted-irrelevant-rag-result",
+                    baseline_metrics=baseline_metrics,
+                    candidate_metrics=candidate_metrics,
+                    baseline_answer=healthy_evaluation,
+                    candidate_answer=irrelevant_evaluation,
+                )
+                assert regression.status == "REGRESSION"
+                ranking = next(
+                    comparison
+                    for comparison in regression.comparisons
+                    if comparison.category == "retrieval_ranking"
+                )
+                assert ranking.status == "DIFFERENT"
+
+        asyncio.run(run_acceptance())
     finally:
         if worker is not None and worker.poll() is None:
             worker.terminate()
@@ -260,6 +524,7 @@ def test_python_langgraph_cancellation_blocks_stale_completion(tmp_path: Path) -
 
     token = "python-langgraph-cancel-acceptance-token-with-32-bytes"
     allowlist = "python.agent.langgraph_cancel,python.agent.echo"
+    worker_id = uuid4()
     server = _CoordinatorProcess(
         _coordinator_binary(), DATABASE_URL, tmp_path / "python-cancel-coordinator.log"
     )
@@ -285,7 +550,7 @@ def test_python_langgraph_cancellation_blocks_stale_completion(tmp_path: Path) -
             ],
             env={
                 **os.environ,
-                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_WORKER_ID": str(worker_id),
                 "AGENTRIX_COORDINATOR_URL": server.base_url,
                 "AGENTRIX_WORKER_AUTH_TOKEN": token,
                 "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
@@ -298,7 +563,9 @@ def test_python_langgraph_cancellation_blocks_stale_completion(tmp_path: Path) -
             stdout=worker_log_handle,
             stderr=subprocess.STDOUT,
         )
-        _wait_for_remote_workers(server.base_url, token, [worker])
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
         workflow_id, first_step_id, next_step_id = asyncio.run(
             _submit_cancellable_graph_workflow(server)
         )
@@ -373,16 +640,28 @@ def test_python_worker_crash_recovery_and_coordinator_restart(tmp_path: Path) ->
             worker_token=token,
             python_handler_allowlist=handler_id,
         )
-        first_worker = start_worker(uuid4(), first_log)
-        _wait_for_remote_workers(server.base_url, token, [first_worker])
+        first_worker_id = uuid4()
+        first_worker = start_worker(first_worker_id, first_log)
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [first_worker],
+            expected_worker_ids={first_worker_id},
+        )
         workflow_id, step_id = asyncio.run(
             _submit_crash_recovery_workflow(server, handler_id)
         )
         first_worker.kill()
         first_worker.wait(timeout=5)
 
-        second_worker = start_worker(uuid4(), second_log)
-        _wait_for_remote_workers(server.base_url, token, [second_worker])
+        second_worker_id = uuid4()
+        second_worker = start_worker(second_worker_id, second_log)
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [second_worker],
+            expected_worker_ids={second_worker_id},
+        )
         asyncio.run(_verify_crash_recovery(server, workflow_id, step_id))
 
         server.stop()
@@ -392,7 +671,12 @@ def test_python_worker_crash_recovery_and_coordinator_restart(tmp_path: Path) ->
             worker_token=token,
             python_handler_allowlist=handler_id,
         )
-        _wait_for_remote_workers(server.base_url, token, [second_worker])
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [second_worker],
+            expected_worker_ids={second_worker_id},
+        )
         asyncio.run(_verify_python_worker_after_coordinator_restart(server, handler_id))
     finally:
         for worker in (first_worker, second_worker):
@@ -428,6 +712,9 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
     python_worker: subprocess.Popen[bytes] | None = None
     rust_worker: subprocess.Popen[bytes] | None = None
     worker_log_handle = (tmp_path / "mixed-python-worker.log").open("wb")
+    rust_worker_log_handle = (tmp_path / "mixed-rust-worker.log").open("wb")
+    rust_worker_id = uuid4()
+    python_worker_id = uuid4()
     try:
         server.start(
             migration_mode="apply",
@@ -439,7 +726,7 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
             [str(_worker_binary())],
             env={
                 **os.environ,
-                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_WORKER_ID": str(rust_worker_id),
                 "AGENTRIX_COORDINATOR_URL": server.base_url,
                 "AGENTRIX_WORKER_AUTH_TOKEN": token,
                 "AGENTRIX_WORKER_HANDLER_IDS": "json.identity",
@@ -449,8 +736,8 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
                 "RUST_LOG": "error",
             },
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=rust_worker_log_handle,
+            stderr=subprocess.STDOUT,
         )
         executable = Path(sys.executable).with_name(
             "agentrix.exe" if os.name == "nt" else "agentrix"
@@ -465,7 +752,7 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
             ],
             env={
                 **os.environ,
-                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_WORKER_ID": str(python_worker_id),
                 "AGENTRIX_COORDINATOR_URL": server.base_url,
                 "AGENTRIX_WORKER_AUTH_TOKEN": token,
                 "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
@@ -478,7 +765,16 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
             stdout=worker_log_handle,
             stderr=subprocess.STDOUT,
         )
-        _wait_for_remote_workers(server.base_url, token, [rust_worker, python_worker])
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [rust_worker, python_worker],
+            expected_worker_ids={rust_worker_id, python_worker_id},
+            log_paths=[
+                tmp_path / "mixed-rust-worker.log",
+                tmp_path / "mixed-python-worker.log",
+            ],
+        )
         asyncio.run(_exercise_mixed_langgraph_workflow(server))
     finally:
         for worker in (python_worker, rust_worker):
@@ -491,6 +787,7 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
                     worker.kill()
                     worker.wait(timeout=5)
         worker_log_handle.close()
+        rust_worker_log_handle.close()
         server.stop()
 
 
@@ -508,6 +805,7 @@ def test_independent_langchain_runnable_worker(tmp_path: Path) -> None:
 
     token = "langchain-worker-process-acceptance-token-with-32-bytes"
     handler_id = "python.agent.langchain_echo"
+    worker_id = uuid4()
     server = _CoordinatorProcess(
         _coordinator_binary(), DATABASE_URL, tmp_path / "langchain-coordinator.log"
     )
@@ -533,7 +831,7 @@ def test_independent_langchain_runnable_worker(tmp_path: Path) -> None:
             ],
             env={
                 **os.environ,
-                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_WORKER_ID": str(worker_id),
                 "AGENTRIX_COORDINATOR_URL": server.base_url,
                 "AGENTRIX_WORKER_AUTH_TOKEN": token,
                 "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
@@ -546,7 +844,9 @@ def test_independent_langchain_runnable_worker(tmp_path: Path) -> None:
             stdout=worker_log_handle,
             stderr=subprocess.STDOUT,
         )
-        _wait_for_remote_workers(server.base_url, token, [worker])
+        _wait_for_remote_workers(
+            server.base_url, token, [worker], expected_worker_ids={worker_id}
+        )
         asyncio.run(_exercise_langchain_workflow(server, handler_id))
     finally:
         if worker is not None and worker.poll() is None:
@@ -886,29 +1186,67 @@ def _wait_for_remote_workers(
     base_url: str,
     token: str,
     workers: list[subprocess.Popen[bytes]],
+    *,
+    expected_worker_ids: set[UUID],
+    log_paths: list[Path] | None = None,
 ) -> None:
     import httpx
 
+    if not expected_worker_ids or len(expected_worker_ids) != len(workers):
+        raise AssertionError("expected worker IDs must match the launched processes")
+    expected_ids = {str(worker_id) for worker_id in expected_worker_ids}
     deadline = time.monotonic() + 20
+    last_worker_summary = "not received"
     while time.monotonic() < deadline:
         if any(worker.poll() is not None for worker in workers):
-            raise AssertionError("a remote worker exited before registration")
-        response = httpx.get(
-            f"{base_url}/v1/workers?limit=20&offset=0",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=1,
-            trust_env=False,
-        )
-        if response.status_code == 200:
-            active_workers = [
-                worker
-                for worker in response.json()["items"]
-                if worker["status"] == "ACTIVE" and worker["available"]
+            exited = [
+                {"pid": worker.pid, "returncode": worker.returncode}
+                for worker in workers
+                if worker.poll() is not None
             ]
-            if len(active_workers) >= len(workers):
+            logs = [
+                path.read_text(encoding="utf-8", errors="replace")
+                for path in log_paths or []
+            ]
+            raise AssertionError(
+                f"remote worker process exited before registration: {exited}; "
+                f"worker logs: {logs}"
+            )
+        active_ids: set[str] = set()
+        offset = 0
+        while True:
+            response = httpx.get(
+                f"{base_url}/v1/workers?limit=20&offset={offset}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=1,
+                trust_env=False,
+            )
+            if response.status_code != 200:
+                last_worker_summary = f"HTTP {response.status_code} at offset {offset}"
+                break
+            items = response.json()["items"]
+            active_ids.update(
+                item["worker_id"]
+                for item in items
+                if item["status"] == "ACTIVE"
+                and item["available"]
+                and item["worker_id"] in expected_ids
+            )
+            last_worker_summary = (
+                f"{len(active_ids)}/{len(expected_ids)} expected workers active "
+                "and available across "
+                f"{offset // 20 + 1} pages"
+            )
+            if expected_ids.issubset(active_ids):
                 return
+            if len(items) < 20:
+                break
+            offset += len(items)
         time.sleep(0.05)
-    raise AssertionError("remote workers failed to register and become active")
+    raise AssertionError(
+        "remote workers failed to register and become active; "
+        f"last coordinator summary: {last_worker_summary}"
+    )
 
 
 async def _exercise_remote_python_client(server: _CoordinatorProcess) -> None:

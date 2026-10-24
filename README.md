@@ -730,6 +730,10 @@ untrusted remote-code model loading. The local adapter uses an ephemeral client
 by default, but that does not establish that every Chroma deployment mode is
 safe. CI temporarily ignores only those four advisory IDs until upstream fixes
 are available; see `docs/SECURITY.md` before enabling this extra.
+Local M4.4.1 acceptance evidence and the current release/security status are
+tracked in [`docs/M4_RAG_ACCEPTANCE.md`](docs/M4_RAG_ACCEPTANCE.md).
+Local technical acceptance passes, but release remains security-blocked until
+the advisories are fixed or a human explicitly accepts the documented risk.
 
 For RAG regression reports, call compare_rag_evidence with explicit
 baseline/candidate metrics, answer checks, and fault-recovery evidence, then

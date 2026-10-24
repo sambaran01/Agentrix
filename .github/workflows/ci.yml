@@ -40,10 +40,13 @@ jobs:
       - run: uv run agentrix --help
       - name: Install optional integration dependencies
         run: uv sync --locked --all-packages --all-extras
+      - name: Run Chroma, Qdrant, and real pgvector adapter acceptance
+        run: uv run pytest -q tests/test_vectordb_integrations.py -ra
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy packages/python-sdk/src
       - name: Audit locked dependencies (known unpatched Chroma advisories only)
+        # This is a scoped exception, not a clean audit; see docs/M4_RAG_ACCEPTANCE.md.
         run: >-
           uv audit --locked
           --ignore-until-fixed PYSEC-2026-311
@@ -255,3 +258,7 @@ jobs:
         env:
           AGENTRIX_DURABLE_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
         run: uv run pytest -q tests/test_durable_e2e.py -ra
+      - name: Re-run distributed Python-worker RAG fault matrix explicitly
+        env:
+          AGENTRIX_DURABLE_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
+        run: uv run pytest -q tests/test_durable_e2e.py::test_distributed_langgraph_rag_fault_matrix -ra
