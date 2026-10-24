@@ -41,6 +41,11 @@ langgraph = [
 openai = [
     { name = "openai" },
 ]
+otel = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc" },
+    { name = "opentelemetry-sdk" },
+]
 pgvector = [
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary"] },
@@ -68,6 +73,9 @@ requires-dist = [
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.6,<2" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2,<2" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0,<4" },
+    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
     { name = "pgvector", marker = "extra == 'pgvector'", specifier = ">=0.5,<1" },
     { name = "pgvector", marker = "extra == 'rag'", specifier = ">=0.5,<1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'pgvector'", specifier = ">=3.3,<4" },
@@ -78,7 +86,7 @@ requires-dist = [
     { name = "qdrant-client", marker = "extra == 'rag'", specifier = ">=1.19,<2" },
     { name = "typer", specifier = ">=0.12,<1" },
 ]
-provides-extras = ["durable", "worker", "langchain", "langgraph", "openai", "chroma", "qdrant", "pgvector", "rag"]
+provides-extras = ["durable", "worker", "otel", "langchain", "langgraph", "openai", "chroma", "qdrant", "pgvector", "rag"]
 
 [[package]]
 name = "agentrix-workspace"

@@ -4,14 +4,17 @@ import asyncio
 import copy
 import inspect
 import json
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Any, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from agentrix.diagnostics import DiagnosticSink
 from agentrix.managed.providers import ModelProviderRegistry
 from agentrix.managed.retrieval import RetrieverRegistry
 from agentrix.managed.session import ManagedServicesSession
@@ -178,6 +181,7 @@ class SimulationSession:
         retrievers: RetrieverRegistry | None = None,
         fault_schedule: FaultSchedule | None = None,
         recording: InteractionCapture | None = None,
+        diagnostic_sink: DiagnosticSink | None = None,
     ) -> None:
         self.run_id = run_id
         self._tools = tools
@@ -188,6 +192,7 @@ class SimulationSession:
         self._faults = fault_schedule or FaultSchedule(faults)
         self._max_tool_calls = max_tool_calls
         self._recording = recording
+        self._diagnostic_sink = diagnostic_sink
         self._tool_call_count = 0
         self._loop = asyncio.get_running_loop()
         self._owner_thread_id = threading.get_ident()
@@ -204,6 +209,7 @@ class SimulationSession:
             max_model_calls=max_model_calls,
             max_retrieval_calls=max_retrieval_calls,
             recording=recording,
+            diagnostic_sink=diagnostic_sink,
         )
         self.models = services.models
         self.retrievers = services.retrievers
@@ -232,6 +238,7 @@ class SimulationSession:
             )
         self._ensure_open()
         self._validate_name(name)
+        started_ns = perf_counter_ns()
         invocation_id = self._start_invocation(name, idempotency_key, arguments)
         task = asyncio.current_task()
         if task is None:
@@ -265,12 +272,29 @@ class SimulationSession:
                     "Tool invocation was cancelled.", code=ToolErrorCode.CANCELLED
                 ),
             )
+            self._emit_diagnostic(
+                name,
+                success=False,
+                started_ns=started_ns,
+                error_category="cancelled",
+                cancelled=True,
+            )
             raise
         except Exception as error:
             self._finish_capture(invocation_id, error=error)
+            self._emit_diagnostic(
+                name,
+                success=False,
+                started_ns=started_ns,
+                error_category=_tool_error_category(error),
+                fault_injected=isinstance(
+                    error, (ToolTimeoutError, SimulatedServiceError)
+                ),
+            )
             raise
         else:
             self._finish_capture(invocation_id, response=response)
+            self._emit_diagnostic(name, success=True, started_ns=started_ns)
             return response
         finally:
             self._active_calls.pop(task, None)
@@ -290,6 +314,7 @@ class SimulationSession:
             )
         self._ensure_open()
         self._validate_name(name)
+        started_ns = perf_counter_ns()
         invocation_id = self._start_invocation(name, idempotency_key, arguments)
         if self._lock.locked():
             error = ToolExecutionError(
@@ -305,9 +330,44 @@ class SimulationSession:
             )
         except Exception as error:
             self._finish_capture(invocation_id, error=error)
+            self._emit_diagnostic(
+                name,
+                success=False,
+                started_ns=started_ns,
+                error_category=_tool_error_category(error),
+                fault_injected=isinstance(
+                    error, (ToolTimeoutError, SimulatedServiceError)
+                ),
+            )
             raise
         self._finish_capture(invocation_id, response=response)
+        self._emit_diagnostic(name, success=True, started_ns=started_ns)
         return response
+
+    def _emit_diagnostic(
+        self,
+        name: str,
+        *,
+        success: bool,
+        started_ns: int,
+        error_category: str | None = None,
+        fault_injected: bool = False,
+        cancelled: bool = False,
+    ) -> None:
+        if self._diagnostic_sink is None:
+            return
+        try:
+            self._diagnostic_sink.record(
+                "tool",
+                name,
+                success=success,
+                duration_ms=max(0, (perf_counter_ns() - started_ns) // 1_000_000),
+                error_category=error_category,
+                fault_injected=fault_injected,
+                cancelled=cancelled,
+            )
+        except Exception:
+            return
 
     def snapshot_state(self) -> JsonObject:
         return self._state.snapshot()
@@ -836,3 +896,11 @@ class SimulationSession:
             exception_type=error.exception_type or type(error).__name__,
             metadata=metadata,
         )
+
+
+def _tool_error_category(error: Exception) -> str:
+    code = getattr(error, "code", None)
+    candidate = getattr(code, "value", code)
+    if isinstance(candidate, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", candidate):
+        return candidate
+    return "tool_error"

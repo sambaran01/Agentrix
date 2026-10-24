@@ -364,7 +364,7 @@ impl WorkerRegistry {
     }
 
     pub async fn get(&self, worker_id: WorkerId) -> Result<WorkerRecord, WorkerRegistryError> {
-        let row = sqlx::query("SELECT *, lifecycle_status = 'ACTIVE' AND lease_expires_at > clock_timestamp() AS available FROM worker_registrations WHERE worker_id = $1")
+        let row = sqlx::query("SELECT workers.*, lifecycle_status = 'ACTIVE' AND lease_expires_at > clock_timestamp() AS available, (SELECT count(*) FROM workflow_steps AS steps WHERE steps.lease_owner = workers.worker_id AND steps.status = 'RUNNING' AND steps.lease_expires_at > clock_timestamp()) AS active_attempt_count FROM worker_registrations AS workers WHERE worker_id = $1")
             .bind(worker_id.as_uuid())
             .fetch_optional(&self.pool)
             .await?
@@ -381,7 +381,7 @@ impl WorkerRegistry {
             return Err(WorkerRegistryError::InvalidPagination);
         }
         let rows = sqlx::query(
-            "SELECT *, lifecycle_status = 'ACTIVE' AND lease_expires_at > clock_timestamp() AS available FROM worker_registrations ORDER BY registered_at, worker_id LIMIT $1 OFFSET $2",
+            "SELECT workers.*, lifecycle_status = 'ACTIVE' AND lease_expires_at > clock_timestamp() AS available, (SELECT count(*) FROM workflow_steps AS steps WHERE steps.lease_owner = workers.worker_id AND steps.status = 'RUNNING' AND steps.lease_expires_at > clock_timestamp()) AS active_attempt_count FROM worker_registrations AS workers ORDER BY registered_at, worker_id LIMIT $1 OFFSET $2",
         )
         .bind(limit)
         .bind(offset)
@@ -656,6 +656,10 @@ fn map_worker_record(row: &PgRow) -> Result<WorkerRecord, WorkerRegistryError> {
             .try_into()
             .map_err(|_| WorkerRegistryError::CorruptState)?,
         heartbeat_sequence: heartbeat_sequence
+            .try_into()
+            .map_err(|_| WorkerRegistryError::CorruptState)?,
+        active_attempt_count: row
+            .try_get::<i64, _>("active_attempt_count")?
             .try_into()
             .map_err(|_| WorkerRegistryError::CorruptState)?,
         status: parse_status(row.try_get::<String, _>("lifecycle_status")?.as_str())?,

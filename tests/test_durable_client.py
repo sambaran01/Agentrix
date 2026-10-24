@@ -151,6 +151,100 @@ def test_client_offset_limit_matches_coordinator() -> None:
     assert len(requests) == 1
 
 
+def test_observability_inspection_uses_strict_typed_responses() -> None:
+    requests: list[httpx.Request] = []
+    trace_id = UUID(WORKFLOW_ID).hex
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/timeline"):
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_id": WORKFLOW_ID,
+                    "trace_id": trace_id,
+                    "entries": [],
+                    "limit": 25,
+                    "offset": 0,
+                    "diagnostic_status": "unavailable",
+                    "diagnostic_reason_codes": ["no_diagnostic_spans_available"],
+                    "diagnostic_known_limitations": [
+                        "otel_exporter_health_not_persisted"
+                    ],
+                },
+            )
+        if request.url.path.endswith("/trace"):
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_id": WORKFLOW_ID,
+                    "trace_id": trace_id,
+                    "spans": [],
+                    "limit": 25,
+                    "offset": 0,
+                    "status": "unavailable",
+                    "reason_codes": ["no_diagnostic_spans_available"],
+                    "known_limitations": ["distributed_recording_not_linked"],
+                },
+            )
+        if request.url.path.endswith("/metrics"):
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_id": WORKFLOW_ID,
+                    "aggregation_scope": "one_workflow",
+                    "definitions": "Per-workflow observed evidence only.",
+                    "metrics": {
+                        "workflow_status": "COMPLETED",
+                        "attempt_count": 1,
+                        "scheduled_retry_count": 0,
+                        "mean_attempt_duration_ms": 4.0,
+                        "tool_count": 0,
+                        "model_count": 0,
+                        "retrieval_count": 0,
+                        "mean_tool_duration_ms": None,
+                        "mean_model_duration_ms": None,
+                        "mean_retrieval_duration_ms": None,
+                        "retrieval_failure_count": 0,
+                        "evaluation_failure_count": 0,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "workflow_id": WORKFLOW_ID,
+                "status": "COMPLETED",
+                "reason_code": "workflow_completed",
+                "message": "The persisted workflow completed.",
+                "evidence_status": "sufficient",
+                "evidence_ids": [],
+            },
+        )
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            timeline = await client.get_workflow_timeline(WORKFLOW_ID, limit=25)
+            trace = await client.get_workflow_trace(WORKFLOW_ID, limit=25)
+            metrics = await client.get_workflow_metrics(WORKFLOW_ID)
+            explanation = await client.explain_workflow(WORKFLOW_ID)
+            assert timeline.trace_id == trace_id
+            assert timeline.diagnostic_status == "unavailable"
+            assert timeline.diagnostic_reason_codes == ["no_diagnostic_spans_available"]
+            assert trace.status == "unavailable"
+            assert trace.known_limitations == ["distributed_recording_not_linked"]
+            assert metrics.metrics.attempt_count == 1
+            assert explanation.evidence_status == "sufficient"
+
+    asyncio.run(run())
+    assert [request.url.path.rsplit("/", maxsplit=1)[-1] for request in requests] == [
+        "timeline",
+        "trace",
+        "metrics",
+        "explain",
+    ]
+
+
 def test_client_import_is_optional_and_reports_install_hint_without_httpx() -> None:
     script = """
 import sys

@@ -5,7 +5,7 @@ from typing import Any
 from typer.testing import CliRunner
 
 from agentrix.cli import app
-from agentrix.durable.models import DurableWorkflow
+from agentrix.durable.models import DurableTimelinePage, DurableWorkflow
 
 WORKFLOW_ID = "16adcd42-a2d8-4809-9121-3494dc62b539"
 
@@ -42,6 +42,10 @@ def test_durable_help_is_separate_from_local_test_command() -> None:
         "results",
         "events",
         "attempts",
+        "timeline",
+        "trace",
+        "metrics",
+        "explain",
         "cancel",
     ):
         assert command in durable.output
@@ -146,3 +150,74 @@ def test_status_api_failure_is_sanitized_and_uses_error_exit_code(
 
     assert result.exit_code == 2
     assert "HTTP 404" in result.output
+
+
+def test_timeline_command_emits_typed_json(monkeypatch: Any) -> None:
+    page = DurableTimelinePage.model_validate_json(
+        json.dumps(
+            {
+                "workflow_id": WORKFLOW_ID,
+                "trace_id": "16adcd42a2d8480991213494dc62b539",
+                "entries": [
+                    {
+                        "event_id": None,
+                        "sort_id": "5c61eb1a-c34e-48fb-bb5b-f82954f614e6",
+                        "occurred_at": None,
+                        "recorded_at": "2026-10-24T10:00:00Z",
+                        "event_type": "span.retrieval",
+                        "step_id": "5c61eb1a-c34e-48fb-bb5b-f82954f614e6",
+                        "attempt_id": "5c61eb1a-c34e-48fb-bb5b-f82954f614e6",
+                        "operation_ref": "a" * 64,
+                        "worker_id": "5c61eb1a-c34e-48fb-bb5b-f82954f614e6",
+                        "sequence": None,
+                        "status": "ok",
+                        "source": "diagnostic_span",
+                        "trace_id": "16adcd42a2d8480991213494dc62b539",
+                        "span_id": "5c61eb1ac34e48fb",
+                        "parent_span_id": None,
+                        "duration_ms": 6,
+                        "error_category": None,
+                        "fault_injected": False,
+                        "result_count": 3,
+                        "top_k": 4,
+                        "span_sequence": 2,
+                    }
+                ],
+                "limit": 50,
+                "offset": 0,
+                "diagnostic_status": "partial",
+                "diagnostic_reason_codes": ["diagnostic_evidence_missing_for_attempts"],
+                "diagnostic_known_limitations": [
+                    "unmanaged_operations_not_observed_by_contract"
+                ],
+            }
+        )
+    )
+
+    class FakeClient:
+        def __init__(self, _base_url: str) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get_workflow_timeline(
+            self, _workflow_id: str, *, limit: int, offset: int
+        ) -> DurableTimelinePage:
+            assert limit == 50
+            assert offset == 0
+            return page
+
+    monkeypatch.setattr("agentrix.durable.client.AsyncDurableClient", FakeClient)
+    result = CliRunner().invoke(app, ["durable", "timeline", WORKFLOW_ID, "--json"])
+
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.output)
+    assert output["entries"][0]["occurred_at"] is None
+    assert output["entries"][0]["operation_ref"] == "a" * 64
+    assert output["diagnostic_reason_codes"] == [
+        "diagnostic_evidence_missing_for_attempts"
+    ]

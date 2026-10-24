@@ -16,6 +16,7 @@ pub const MAX_HANDLER_ID_BYTES: usize = 64;
 pub const MAX_RUNTIME_VERSION_BYTES: usize = 64;
 pub const MAX_REMOTE_TASKS_PER_CLAIM: u16 = 1;
 pub const MAX_REMOTE_RESULT_BYTES: usize = 1_048_576;
+pub const MAX_DIAGNOSTIC_SPANS_PER_BATCH: usize = 128;
 const DEFAULT_STEP_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +301,8 @@ pub struct WorkerRecord {
     pub capabilities: WorkerCapabilities,
     pub registration_generation: u64,
     pub heartbeat_sequence: u64,
+    #[serde(default)]
+    pub active_attempt_count: u64,
     pub status: WorkerLifecycleStatus,
     pub available: bool,
     pub registered_at: DateTime<Utc>,
@@ -366,6 +369,177 @@ pub struct TaskAssignment {
     pub execution_deadline_at: DateTime<Utc>,
     pub execution_timeout_ms: u64,
     pub retry_policy: RetryPolicy,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+}
+
+impl TaskAssignment {
+    pub fn effective_trace_id(&self) -> String {
+        if self.trace_id.is_empty() {
+            self.workflow_id.as_uuid().simple().to_string()
+        } else {
+            self.trace_id.clone()
+        }
+    }
+
+    pub fn effective_attempt_span_id(&self) -> String {
+        self.traceparent
+            .as_deref()
+            .and_then(|value| value.split('-').nth(2))
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.attempt_id.simple().to_string()[..16].to_owned())
+    }
+
+    pub fn validate_trace_context(&self) -> Result<(), WorkerProtocolError> {
+        let trace_id = self.effective_trace_id();
+        if trace_id != self.workflow_id.as_uuid().simple().to_string()
+            || !valid_hex_id(&trace_id, 32)
+        {
+            return Err(WorkerProtocolError::InvalidTaskRequest);
+        }
+        if let Some(traceparent) = &self.traceparent {
+            let parts = traceparent.split('-').collect::<Vec<_>>();
+            if parts.len() != 4
+                || parts[0] != "00"
+                || parts[1] != trace_id
+                || parts[2] != self.effective_attempt_span_id()
+                || parts[3] != "01"
+                || !valid_hex_id(parts[2], 16)
+            {
+                return Err(WorkerProtocolError::InvalidTaskRequest);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticOperation {
+    Attempt,
+    Tool,
+    Model,
+    Retrieval,
+    Graph,
+    GraphNode,
+    Chain,
+    Evaluation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticStatus {
+    Ok,
+    Error,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticSpan {
+    pub event_id: Uuid,
+    pub workflow_id: RunId,
+    pub step_id: StepId,
+    pub attempt_id: Uuid,
+    pub operation_id: Uuid,
+    pub registration_generation: u64,
+    pub fencing_token: i64,
+    pub trace_id: String,
+    pub span_id: String,
+    pub sequence: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    pub operation: DiagnosticOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub status: DiagnosticStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
+    #[serde(default)]
+    pub fault_injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+}
+
+impl DiagnosticSpan {
+    pub fn validate(&self) -> Result<(), WorkerProtocolError> {
+        if self.registration_generation == 0
+            || self.registration_generation > i64::MAX as u64
+            || self.fencing_token <= 0
+            || self.trace_id != self.workflow_id.as_uuid().simple().to_string()
+            || self.sequence == 0
+            || usize::from(self.sequence) > MAX_DIAGNOSTIC_SPANS_PER_BATCH
+            || !valid_hex_id(&self.span_id, 16)
+            || self
+                .parent_span_id
+                .as_deref()
+                .is_some_and(|value| !valid_hex_id(value, 16))
+            || self.duration_ms.is_some_and(|value| value > 3_600_000)
+            || self.result_count.is_some_and(|value| value > 100_000)
+            || self.top_k.is_some_and(|value| value > 100_000)
+            || self.target.as_deref().is_some_and(|value| {
+                value.len() > MAX_HANDLER_ID_BYTES || !valid_identifier(value, MAX_HANDLER_ID_BYTES)
+            })
+            || self.error_category.as_deref().is_some_and(|value| {
+                value.is_empty()
+                    || value.len() > 64
+                    || !value.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                    })
+            })
+        {
+            return Err(WorkerProtocolError::InvalidTaskRequest);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticSpanBatch {
+    pub protocol_version: WorkerProtocolVersion,
+    pub registration_generation: u64,
+    #[serde(default)]
+    pub dropped_count: u32,
+    #[serde(default)]
+    pub capture_complete: bool,
+    pub spans: Vec<DiagnosticSpan>,
+}
+
+impl DiagnosticSpanBatch {
+    pub fn validate(&self) -> Result<(), WorkerProtocolError> {
+        if self.registration_generation == 0
+            || self.registration_generation > i64::MAX as u64
+            || self.dropped_count > 10_000
+            || (self.capture_complete && self.dropped_count > 0)
+            || self.spans.is_empty()
+            || self.spans.len() > MAX_DIAGNOSTIC_SPANS_PER_BATCH
+        {
+            return Err(WorkerProtocolError::InvalidTaskRequest);
+        }
+        let mut event_ids = std::collections::HashSet::with_capacity(self.spans.len());
+        for span in &self.spans {
+            span.validate()?;
+            if span.registration_generation != self.registration_generation
+                || !event_ids.insert(span.event_id)
+            {
+                return Err(WorkerProtocolError::InvalidTaskRequest);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_hex_id(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && value.bytes().any(|byte| byte != b'0')
 }
 
 fn default_step_heartbeat_interval_ms() -> u64 {

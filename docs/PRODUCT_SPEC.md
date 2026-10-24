@@ -33,7 +33,7 @@ and CI readiness. Multi-run baseline management and broader provenance compariso
 remain deferred follow-up work, not implemented M2.6 capabilities.
 **M3:** Rust durable workflow state and orchestration (Tokio/Axum), SQLx/PostgreSQL transactions and recovery, lease-based scheduling with fencing, retries/cancellation, and external-effect reconciliation. M3 starts with sequential registered Rust handlers.
 **M4:** Authenticated worker registration and remote Rust execution (M4.1–M4.2), followed by allowlisted pure Python worker execution with optional LangGraph/LangChain adapters (M4.3), RAG reliability testing (M4.4), observability (M4.5), and release hardening (M4.6) under the current milestone scope. The formerly listed policy/approval scope is deferred; effectful remote Python handlers remain unsupported until the external-effect protocol covers them.
-**M5:** OpenTelemetry instrumentation, Rust query APIs, and a React/TypeScript dashboard backed by real data.
+**M5:** React/TypeScript developer dashboard backed by accepted M4.5 query APIs. OpenTelemetry export is scoped to M4.5 and remains incomplete until its acceptance evidence passes.
 **M6:** Rust distributed coordination with Redis Streams as non-authoritative delivery hints, multiworker execution, and measured benchmarks.
 
 ## Nonfunctional requirements
@@ -64,3 +64,12 @@ older M4 policy/approval scope is deferred and is not implemented here.
 Chroma is an optional dependency with currently unpatched advisories; use the
 restrictions documented in `docs/SECURITY.md` and do not expose its Python
 server.
+
+## M4.5 observability status
+The implementation provides bounded attempt-bound diagnostics, optional OTLP
+export, graph/chain callback summaries, retention, workflow timeline/trace/
+metrics/explanation, and worker inspection. It does not yet have full mixed
+worker acceptance, a measured performance baseline, or a process-level OTLP
+outage acceptance. Callback coverage is limited to instrumented framework APIs.
+The M4.5 milestone remains incomplete; see
+`docs/M4_OBSERVABILITY_ACCEPTANCE.md`.

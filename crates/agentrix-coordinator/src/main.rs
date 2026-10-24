@@ -7,6 +7,7 @@ use agentrix_coordinator::{
     lifecycle::{ShutdownOutcome, serve_with_shutdown},
     logging::initialize_tracing,
     persistence::{MigrationMode, WorkflowRepository, create_pool},
+    retention::{DiagnosticRetentionConfig, run_diagnostic_retention},
     worker_registry::{WorkerRegistry, run_expiration_scanner},
 };
 use anyhow::Context;
@@ -17,7 +18,7 @@ use tracing::{error, info, warn};
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env()?;
     config.validate()?;
-    initialize_tracing(&config)?;
+    let telemetry = initialize_tracing(&config)?;
 
     let repository = match (&config.persistence_mode, &config.database) {
         (PersistenceMode::Stateless, None) => None,
@@ -75,6 +76,14 @@ async fn main() -> anyhow::Result<()> {
 
     let (worker_control_shutdown, worker_control_receiver) = watch::channel(false);
     let mut expiration_scanner = None;
+    let retention_config = DiagnosticRetentionConfig::from_env()?;
+    let mut retention_scanner = repository.as_ref().map(|repository| {
+        tokio::spawn(run_diagnostic_retention(
+            repository.clone(),
+            retention_config,
+            worker_control_receiver.clone(),
+        ))
+    });
     if config.worker_control.enabled {
         let repository = repository
             .as_ref()
@@ -125,6 +134,11 @@ async fn main() -> anyhow::Result<()> {
     let result = serve_with_shutdown(listener, app, shutdown_signal, shutdown_timeout).await;
 
     worker_control_shutdown.send_replace(true);
+    if let Some(scanner) = retention_scanner.take()
+        && timeout(shutdown_timeout, scanner).await.is_err()
+    {
+        warn!("diagnostic retention scanner exceeded shutdown deadline");
+    }
     if let Some(scanner) = expiration_scanner {
         if timeout(shutdown_timeout, scanner).await.is_err() {
             warn!("worker expiration scanner exceeded shutdown deadline");
@@ -137,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    match result {
+    let shutdown_result = match result {
         Ok(ShutdownOutcome::Graceful) => {
             info!(service = %service_name, "coordinator.stopped");
             Ok(())
@@ -154,7 +168,9 @@ async fn main() -> anyhow::Result<()> {
             error!(error = %error, "coordinator server failed");
             Err(error).context("serve coordinator")
         }
-    }
+    };
+    telemetry.shutdown();
+    shutdown_result
 }
 
 async fn shutdown_signal() {

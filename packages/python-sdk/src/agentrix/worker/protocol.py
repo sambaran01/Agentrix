@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Final, Literal
@@ -30,6 +31,7 @@ MAX_REMOTE_TASKS_PER_CLAIM = 1
 MAX_REMOTE_RESULT_BYTES = 1_048_576
 MAX_WORKER_METADATA_BYTES = 16_384
 MAX_WORKER_JSON_DEPTH = 32
+MAX_DIAGNOSTIC_SPANS_PER_BATCH = 128
 
 
 def _uuid_value(value: object) -> object:
@@ -318,6 +320,8 @@ class TaskAssignment(WorkerResponseModel):
     execution_deadline_at: AwareDateTime
     execution_timeout_ms: int = Field(gt=0, le=3_600_000)
     retry_policy: RetryPolicy
+    trace_id: str | None = None
+    traceparent: str | None = None
 
     @field_validator("handler_id")
     @classmethod
@@ -329,9 +333,121 @@ class TaskAssignment(WorkerResponseModel):
     def assignment_input_is_bounded(cls, value: JsonValue | None) -> JsonValue | None:
         return _valid_json(value)
 
+    @model_validator(mode="after")
+    def trace_context_matches_workflow(self) -> TaskAssignment:
+        if self.trace_id is not None and self.trace_id != self.workflow_id.hex:
+            raise ValueError("trace_id must match workflow identity")
+        if self.traceparent is not None:
+            match = re.fullmatch(
+                r"00-([0-9a-f]{32})-([0-9a-f]{16})-01", self.traceparent
+            )
+            if (
+                match is None
+                or match.group(1) != self.effective_trace_id
+                or match.group(2) != self.attempt_id.hex[:16]
+                or int(match.group(1), 16) == 0
+                or int(match.group(2), 16) == 0
+            ):
+                raise ValueError("traceparent must identify this workflow and attempt")
+        return self
+
     @property
     def has_input(self) -> bool:
         return "input" in self.model_fields_set
+
+    @property
+    def effective_trace_id(self) -> str:
+        return self.trace_id or self.workflow_id.hex
+
+    @property
+    def effective_attempt_span_id(self) -> str:
+        if self.traceparent is not None:
+            return self.traceparent.split("-")[2]
+        return self.attempt_id.hex[:16]
+
+
+class DiagnosticOperation(StrEnum):
+    ATTEMPT = "attempt"
+    TOOL = "tool"
+    MODEL = "model"
+    RETRIEVAL = "retrieval"
+    GRAPH = "graph"
+    GRAPH_NODE = "graph_node"
+    CHAIN = "chain"
+    EVALUATION = "evaluation"
+
+
+class DiagnosticStatus(StrEnum):
+    OK = "ok"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+
+
+_TRACE_ID = re.compile(r"^[0-9a-f]{32}$")
+_SPAN_ID = re.compile(r"^[0-9a-f]{16}$")
+
+
+class DiagnosticSpan(WorkerRequestModel):
+    event_id: CanonicalUUID
+    workflow_id: CanonicalUUID
+    step_id: CanonicalUUID
+    attempt_id: CanonicalUUID
+    operation_id: CanonicalUUID
+    registration_generation: int = Field(ge=1, le=2**63 - 1)
+    fencing_token: int = Field(ge=1, le=2**63 - 1)
+    trace_id: str = Field(pattern=_TRACE_ID)
+    span_id: str = Field(pattern=_SPAN_ID)
+    sequence: int = Field(ge=1, le=MAX_DIAGNOSTIC_SPANS_PER_BATCH)
+    parent_span_id: str | None = Field(default=None, pattern=_SPAN_ID)
+    operation: DiagnosticOperation
+    target: str | None = Field(default=None, min_length=1, max_length=64)
+    status: DiagnosticStatus
+    duration_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    error_category: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    fault_injected: bool = False
+    result_count: int | None = Field(default=None, ge=0, le=100_000)
+    top_k: int | None = Field(default=None, ge=0, le=100_000)
+
+    @model_validator(mode="after")
+    def identity_and_span_ids_are_valid(self) -> DiagnosticSpan:
+        if self.trace_id != self.workflow_id.hex:
+            raise ValueError("trace_id must match workflow identity")
+        if int(self.span_id, 16) == 0 or (
+            self.parent_span_id is not None and int(self.parent_span_id, 16) == 0
+        ):
+            raise ValueError("span identifiers cannot be all zero")
+        if self.target is not None:
+            _valid_identifier(self.target)
+        return self
+
+
+class DiagnosticSpanBatch(WorkerRequestModel):
+    protocol_version: Literal["worker-protocol/v1"] = "worker-protocol/v1"
+    registration_generation: int = Field(ge=1, le=2**63 - 1)
+    dropped_count: int = Field(default=0, ge=0, le=10_000)
+    capture_complete: bool = False
+    spans: tuple[DiagnosticSpan, ...] = Field(
+        min_length=1, max_length=MAX_DIAGNOSTIC_SPANS_PER_BATCH
+    )
+
+    @field_validator("spans", mode="before")
+    @classmethod
+    def immutable_spans(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def batch_identities_are_consistent(self) -> DiagnosticSpanBatch:
+        if self.capture_complete and self.dropped_count > 0:
+            raise ValueError("complete diagnostic capture cannot report dropped spans")
+        event_ids = [span.event_id for span in self.spans]
+        if len(set(event_ids)) != len(event_ids):
+            raise ValueError("diagnostic event identifiers must be unique")
+        if any(
+            span.registration_generation != self.registration_generation
+            for span in self.spans
+        ):
+            raise ValueError("diagnostic registration generation does not match batch")
+        return self
 
 
 class AssignedTask(WorkerResponseModel):

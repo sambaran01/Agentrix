@@ -506,3 +506,33 @@ fixture retriever. It can be registered as a pure Python worker handler because
 it has no external effects, but the worker's attempt result is not attached to
 M2 recording artifacts. Distributed replay and vector-store network isolation
 are not provided.
+
+## M4.5 observability and diagnostic evidence (acceptance in progress)
+
+The coordinator keeps authoritative workflow transitions, attempts, leases,
+retries, and effect evidence separate from optional diagnostic span summaries.
+The additive `workflow_diagnostic_spans` table stores only bounded allowlisted
+metadata and is keyed to the exact attempt, worker registration generation,
+and fencing token. An authenticated upload cannot create or alter workflow
+state. Exact retries of a diagnostic batch are idempotent; conflicting
+retries are rejected. Operation identity is checked against PostgreSQL and
+returned only as a SHA-256 reference fingerprint.
+
+The current worker attempt span uses workflow-derived trace identity and
+attempt-derived span identity. Python managed tool/model/retrieval boundaries,
+LangGraph node callbacks, and supported LangChain callbacks emit bounded,
+payload-free summaries. The Rust worker emits an attempt summary and optional
+OpenTelemetry spans. OTLP export is disabled by default and is not a durable
+execution dependency. Upload is best-effort after result submission; an upload
+or exporter failure cannot rewrite the already persisted result. No heartbeat
+is persisted as an unbounded diagnostic event.
+
+Timeline ordering uses persisted database receipt timestamps with stable
+source/sequence/attempt tie-breakers. Buffered spans have no asserted operation
+occurrence timestamp; timeline output separates `occurred_at` from
+`recorded_at`. Trace completeness records the bounded worker's declared
+capture status, not universal instrumentation coverage. Missing telemetry
+remains missing. These summaries are not M2 recordings and do not make
+distributed attempts replayable. Diagnostic retention defaults to 30 days and
+uses bounded indexed deletion. Full mixed-worker and performance acceptance
+remain outstanding; see `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.

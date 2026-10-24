@@ -22,6 +22,10 @@ pub enum PersistenceError {
     WorkerRegistrationLost,
     #[error("worker result submission conflicts with an accepted result")]
     RemoteResultConflict,
+    #[error("diagnostic event conflicts with previously accepted evidence")]
+    DiagnosticConflict,
+    #[error("diagnostic event is invalid or does not match the registered attempt")]
+    InvalidDiagnostic,
     #[error("remote execution is not enabled for this handler")]
     RemoteExecutionNotAllowed,
     #[error("executable workflows require at least one step")]
@@ -60,6 +64,9 @@ impl From<sqlx::Error> for PersistenceError {
             return match database_error.constraint() {
                 Some("workflow_steps_pkey") => Self::DuplicateStepId,
                 Some("workflow_steps_unique_name") => Self::DuplicateStepName,
+                Some("workflow_diagnostic_span_attempt_sequence_unique") => {
+                    Self::DiagnosticConflict
+                }
                 _ => Self::Database,
             };
         }

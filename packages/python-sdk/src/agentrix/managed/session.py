@@ -3,11 +3,13 @@
 import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable, Sequence
+from time import perf_counter_ns
 from typing import Any, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
 
+from agentrix.diagnostics import DiagnosticSink
 from agentrix.managed.errors import (
     MalformedModelResponseError,
     MalformedRetrievalResponseError,
@@ -115,6 +117,7 @@ class ManagedServicesSession:
         max_model_calls: int | None = None,
         max_retrieval_calls: int | None = None,
         recording: InteractionCapture | None = None,
+        diagnostic_sink: DiagnosticSink | None = None,
     ) -> None:
         self._model_providers = model_providers
         self._retrievers = retrievers
@@ -122,6 +125,7 @@ class ManagedServicesSession:
         self._limits = {"model": max_model_calls, "retriever": max_retrieval_calls}
         self._counts = {"model": 0, "retriever": 0}
         self._recording = recording
+        self._diagnostic_sink = diagnostic_sink
         self._lock = asyncio.Lock()
         self._active: dict[asyncio.Task[Any], str] = {}
         self._closed = False
@@ -259,6 +263,7 @@ class ManagedServicesSession:
         invoke: Callable[[Fault | None], Awaitable[_ResultT]],
         validate: Callable[[object], _ResultT],
     ) -> _ResultT:
+        started_ns = perf_counter_ns()
         if self._closed:
             raise ManagedCallError("session_closed", "Managed run session is closed.")
         task = asyncio.current_task()
@@ -287,6 +292,13 @@ class ManagedServicesSession:
                 invocation_id,
                 error=limit_error,
                 outcome=RecordingOutcome.MANAGED_CALL_LIMIT,
+            )
+            self._emit_diagnostic(
+                boundary_type,
+                identifier,
+                success=False,
+                started_ns=started_ns,
+                error_category="invocation_limit",
             )
             raise limit_error
 
@@ -327,6 +339,28 @@ class ManagedServicesSession:
                 fault_seed=fault_seed,
                 fault_latency_ms=fault_latency_ms,
             )
+            retrieval_response = (
+                cast(RetrievalResponse, result)
+                if boundary_type == "retriever"
+                else None
+            )
+            request_top_k = None
+            if boundary_type == "retriever" and isinstance(request, dict):
+                top_k_value = request.get("top_k")
+                request_top_k = top_k_value if type(top_k_value) is int else None
+            self._emit_diagnostic(
+                boundary_type,
+                identifier,
+                success=True,
+                started_ns=started_ns,
+                fault_injected=fault is not None,
+                result_count=(
+                    len(retrieval_response.documents)
+                    if retrieval_response is not None
+                    else None
+                ),
+                top_k=request_top_k,
+            )
             return result
         except asyncio.CancelledError:
             error = ManagedCallError("cancelled", "Managed call was cancelled.")
@@ -339,6 +373,15 @@ class ManagedServicesSession:
                 fault_seed=fault_seed,
                 fault_latency_ms=fault_latency_ms,
             )
+            self._emit_diagnostic(
+                boundary_type,
+                identifier,
+                success=False,
+                started_ns=started_ns,
+                error_category="cancelled",
+                fault_injected=fault is not None,
+                cancelled=True,
+            )
             raise
         except ManagedCallError as managed_error:
             self._finish_capture(
@@ -349,6 +392,14 @@ class ManagedServicesSession:
                 fault_metadata=fault_metadata,
                 fault_seed=fault_seed,
                 fault_latency_ms=fault_latency_ms,
+            )
+            self._emit_diagnostic(
+                boundary_type,
+                identifier,
+                success=False,
+                started_ns=started_ns,
+                error_category=managed_error.code,
+                fault_injected=fault is not None,
             )
             raise
         except Exception as error:
@@ -366,9 +417,49 @@ class ManagedServicesSession:
                 fault_seed=fault_seed,
                 fault_latency_ms=fault_latency_ms,
             )
+            self._emit_diagnostic(
+                boundary_type,
+                identifier,
+                success=False,
+                started_ns=started_ns,
+                error_category=(
+                    "provider_error" if boundary_type == "model" else "retrieval_error"
+                ),
+                fault_injected=fault is not None,
+            )
             raise safe_error from None
         finally:
             self._active.pop(task, None)
+
+    def _emit_diagnostic(
+        self,
+        boundary_type: str,
+        identifier: str,
+        *,
+        success: bool,
+        started_ns: int,
+        error_category: str | None = None,
+        fault_injected: bool = False,
+        result_count: int | None = None,
+        top_k: int | None = None,
+        cancelled: bool = False,
+    ) -> None:
+        if self._diagnostic_sink is None:
+            return
+        try:
+            self._diagnostic_sink.record(
+                "model" if boundary_type == "model" else "retrieval",
+                identifier,
+                success=success,
+                duration_ms=max(0, (perf_counter_ns() - started_ns) // 1_000_000),
+                error_category=error_category,
+                fault_injected=fault_injected,
+                result_count=result_count,
+                top_k=top_k,
+                cancelled=cancelled,
+            )
+        except Exception:
+            return
 
     def close(self) -> int:
         if self._closed:

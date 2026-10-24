@@ -16,6 +16,7 @@ from uuid import UUID
 from agentrix.recording.canonical import canonicalize_json_value
 from agentrix.scenarios.models import JsonValue
 
+from .diagnostics import DiagnosticRecorder
 from .errors import (
     DuplicateWorkerHandlerError,
     InvalidWorkerHandlerError,
@@ -48,6 +49,7 @@ class WorkerExecutionContext:
     worker_id: UUID
     has_input: bool
     cancellation: asyncio.Event
+    diagnostics: DiagnosticRecorder | None = None
 
 
 @dataclass(frozen=True, slots=True)

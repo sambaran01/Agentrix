@@ -243,3 +243,19 @@ Redacted prompt, query, document, metadata or response fields continue to make
 the relevant interaction unavailable for exact replay. Local M2 records are
 not automatically attached to M4.3 distributed worker attempts. No distributed
 recording or replay guarantee is added.
+
+## M4.5 diagnostic traces are not recordings
+
+M4.5 diagnostic spans correlate to distributed workflow attempts but do not
+contain managed interaction requests/responses or enough evidence for strict
+replay. They must never be passed to the M2 reader or described as a replay
+artifact. Existing M2 recording IDs may be linked by application code, but no
+durable distributed correlation manifest or attempt-merging guarantee is
+implemented. Missing distributed recording evidence remains unavailable.
+
+The distributed trace ID is a correlation value derived from the workflow ID;
+each attempt has its own attempt-root span and diagnostic batch. A local M2
+recording ID is a separate identity and is not inferred from a trace ID,
+workflow ID, or attempt ID. Diagnostic spans may be removed by their retention
+policy, while M2 recordings remain governed by their own storage lifecycle.
+Trace completeness does not upgrade diagnostic data into replay evidence.

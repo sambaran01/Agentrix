@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol
 
+from agentrix.diagnostics import DiagnosticSink
 from agentrix.managed.models import (
     ModelRequest,
     ModelResponse,
@@ -106,6 +107,7 @@ class ExecutionContext:
     tools: ToolAccess = field(default_factory=_UnavailableToolAccess)
     models: ModelAccess = field(default_factory=_UnavailableModelAccess)
     retrievers: RetrievalAccess = field(default_factory=_UnavailableRetrievalAccess)
+    diagnostics: DiagnosticSink | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -129,4 +131,8 @@ class ExecutionContext:
             raise ValueError("models must provide a generate method")
         if not callable(getattr(self.retrievers, "search", None)):
             raise ValueError("retrievers must provide a search method")
+        if self.diagnostics is not None and not callable(
+            getattr(self.diagnostics, "record", None)
+        ):
+            raise ValueError("diagnostics must provide a record method")
         object.__setattr__(self, "tool_handles", MappingProxyType(handles))

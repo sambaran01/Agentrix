@@ -11,6 +11,7 @@ use std::{
 use agentrix_core::WorkerId;
 use agentrix_core::retry::ExecutionErrorCategory;
 use agentrix_protocol::worker::{
+    DiagnosticOperation, DiagnosticSpan, DiagnosticSpanBatch, DiagnosticStatus,
     MAX_REMOTE_TASKS_PER_CLAIM, StepLeaseHeartbeatRequest, StepLeaseHeartbeatResponse,
     TaskAssignment, TaskClaimRequest, TaskClaimResponse, TaskResultAcknowledgement,
     TaskResultOutcome, TaskResultSubmission, WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature,
@@ -19,6 +20,8 @@ use agentrix_protocol::worker::{
 };
 use anyhow::{Context, bail};
 use chrono::Utc;
+#[cfg(feature = "otel")]
+use opentelemetry::trace::TracerProvider;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,7 +30,14 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep, timeout},
 };
+use tracing::Instrument;
 use tracing::{error, info, warn};
+#[cfg(feature = "otel")]
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+#[cfg(feature = "otel")]
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::prelude::*;
+use uuid::Uuid;
 
 use crate::handlers::WorkerHandlerRegistry;
 
@@ -199,7 +209,7 @@ struct ErrorDetail {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = WorkerConfig::from_env()?;
-    initialize_logging()?;
+    let telemetry = initialize_logging()?;
     info!(
         worker_id = %config.worker_id,
         coordinator_host = config.coordinator_url.host_str().unwrap_or("invalid"),
@@ -215,10 +225,15 @@ async fn main() -> anyhow::Result<()> {
         .context("build coordinator HTTP client")?;
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     tokio::spawn(shutdown_signal(shutdown_sender));
-    let final_registration =
-        run_control_loop(config.clone(), client.clone(), shutdown_receiver.clone()).await?;
-    notify_stopped(&config, &client, final_registration).await;
-    Ok(())
+    let result = async {
+        let final_registration =
+            run_control_loop(config.clone(), client.clone(), shutdown_receiver.clone()).await?;
+        notify_stopped(&config, &client, final_registration).await;
+        Ok(())
+    }
+    .await;
+    telemetry.shutdown();
+    result
 }
 
 async fn run_control_loop(
@@ -530,6 +545,8 @@ async fn execute_assignment(
     task: TaskAssignment,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    task.validate_trace_context()
+        .context("coordinator provided invalid trace context")?;
     let started = StepLeaseHeartbeatRequest {
         protocol_version: WORKER_PROTOCOL_V1.parse()?,
         registration_generation: task.registration_generation,
@@ -553,7 +570,7 @@ async fn execute_assignment(
 
     let deadline_remaining = Duration::from_millis(task.execution_timeout_ms);
     if deadline_remaining.is_zero() {
-        submit_task_result(
+        let submitted = submit_task_result(
             config,
             client,
             &task,
@@ -563,8 +580,17 @@ async fn execute_assignment(
             },
             &mut shutdown,
         )
-        .await?;
-        return Ok(());
+        .await;
+        submit_attempt_diagnostic(
+            config,
+            client,
+            &task,
+            DiagnosticStatus::Error,
+            0,
+            Some("handler_timeout"),
+        )
+        .await;
+        return submitted;
     }
 
     let lease_remaining = task
@@ -575,9 +601,27 @@ async fn execute_assignment(
     let heartbeat_interval = (lease_remaining / 3).max(Duration::from_millis(100));
     let mut heartbeat_at = Instant::now() + heartbeat_interval;
     let deadline = Instant::now() + deadline_remaining;
+    let handler_started = Instant::now();
+    let handler_span = tracing::info_span!(
+        "worker.attempt",
+        workflow_id = %task.workflow_id,
+        step_id = %task.step_id,
+        attempt_id = %task.attempt_id,
+        worker_id = %task.worker_id,
+        registration_generation = task.registration_generation,
+        fencing_token = task.fencing_token,
+    );
+    #[cfg(feature = "otel")]
+    if handler_span
+        .set_parent(remote_trace_context(&task)?)
+        .is_err()
+    {
+        warn!(attempt_id = %task.attempt_id, "worker trace parent could not be attached");
+    }
     let handler_future = config
         .handler_registry
-        .execute(&task.handler_id, task.input.clone().unwrap_or(Value::Null));
+        .execute(&task.handler_id, task.input.clone().unwrap_or(Value::Null))
+        .instrument(handler_span);
     tokio::pin!(handler_future);
 
     let result = loop {
@@ -598,9 +642,29 @@ async fn execute_assignment(
                             .unwrap_or(Duration::from_millis(100));
                         heartbeat_at = Instant::now() + (remaining / 3).max(Duration::from_millis(100));
                     }
-                    Ok(StepLeaseHeartbeatResponse::LeaseLost) => return Ok(()),
+                    Ok(StepLeaseHeartbeatResponse::LeaseLost) => {
+                        submit_attempt_diagnostic(
+                            config,
+                            client,
+                            &task,
+                            DiagnosticStatus::Cancelled,
+                            handler_started.elapsed().as_millis() as u64,
+                            Some("lease_lost"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
                     Err(error) => {
                         warn!(attempt_id = %task.attempt_id, error = %error, "step lease renewal failed; abandoning task result");
+                        submit_attempt_diagnostic(
+                            config,
+                            client,
+                            &task,
+                            DiagnosticStatus::Cancelled,
+                            handler_started.elapsed().as_millis() as u64,
+                            Some("lease_renewal_failed"),
+                        )
+                        .await;
                         return Ok(());
                     }
                 }
@@ -608,18 +672,103 @@ async fn execute_assignment(
         }
     };
 
-    let outcome = match result {
-        Some(Ok(output)) => TaskResultOutcome::Succeeded { output },
-        Some(Err(error)) => TaskResultOutcome::Failed {
-            error_code: error.code.to_owned(),
-            category: error.category,
-        },
-        None => TaskResultOutcome::Failed {
-            error_code: "handler_timeout".to_owned(),
-            category: ExecutionErrorCategory::Timeout,
-        },
+    let (outcome, diagnostic_status, error_category) = match result {
+        Some(Ok(output)) => (
+            TaskResultOutcome::Succeeded { output },
+            DiagnosticStatus::Ok,
+            None,
+        ),
+        Some(Err(error)) => (
+            TaskResultOutcome::Failed {
+                error_code: error.code.to_owned(),
+                category: error.category,
+            },
+            DiagnosticStatus::Error,
+            Some(error.category.as_str().to_ascii_lowercase()),
+        ),
+        None => (
+            TaskResultOutcome::Failed {
+                error_code: "handler_timeout".to_owned(),
+                category: ExecutionErrorCategory::Timeout,
+            },
+            DiagnosticStatus::Error,
+            Some("handler_timeout".to_owned()),
+        ),
     };
-    submit_task_result(config, client, &task, outcome, &mut shutdown).await
+    let submitted = submit_task_result(config, client, &task, outcome, &mut shutdown).await;
+    submit_attempt_diagnostic(
+        config,
+        client,
+        &task,
+        diagnostic_status,
+        handler_started.elapsed().as_millis() as u64,
+        error_category.as_deref(),
+    )
+    .await;
+    submitted
+}
+
+async fn submit_attempt_diagnostic(
+    config: &WorkerConfig,
+    client: &Client,
+    task: &TaskAssignment,
+    status: DiagnosticStatus,
+    duration_ms: u64,
+    error_category: Option<&str>,
+) {
+    let Ok(url) = config
+        .coordinator_url
+        .join(&format!("/v1/workers/{}/diagnostics", config.worker_id))
+    else {
+        return;
+    };
+    let Ok(protocol_version) = WORKER_PROTOCOL_V1.parse::<WorkerProtocolVersion>() else {
+        return;
+    };
+    let batch = DiagnosticSpanBatch {
+        protocol_version,
+        registration_generation: task.registration_generation,
+        dropped_count: 0,
+        capture_complete: false,
+        spans: vec![DiagnosticSpan {
+            event_id: Uuid::new_v4(),
+            workflow_id: task.workflow_id,
+            step_id: task.step_id,
+            attempt_id: task.attempt_id,
+            operation_id: task.operation_id,
+            registration_generation: task.registration_generation,
+            fencing_token: task.fencing_token,
+            trace_id: task.effective_trace_id(),
+            span_id: task.effective_attempt_span_id(),
+            sequence: 1,
+            parent_span_id: None,
+            operation: DiagnosticOperation::Attempt,
+            target: Some(task.handler_id.clone()),
+            status,
+            duration_ms: Some(duration_ms.min(3_600_000)),
+            error_category: error_category.map(ToOwned::to_owned),
+            fault_injected: false,
+            result_count: None,
+            top_k: None,
+        }],
+    };
+    let result = timeout(
+        config.request_timeout,
+        client
+            .post(url)
+            .bearer_auth(&config.credential)
+            .json(&batch)
+            .send(),
+    )
+    .await;
+    if !matches!(result, Ok(Ok(response)) if response.status().is_success()) {
+        warn!(
+            workflow_id = %task.workflow_id,
+            step_id = %task.step_id,
+            attempt_id = %task.attempt_id,
+            "attempt diagnostic was not acknowledged; execution result is unaffected"
+        );
+    }
 }
 
 async fn renew_task_lease(
@@ -997,12 +1146,116 @@ fn validate_coordinator_url(value: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-fn initialize_logging() -> anyhow::Result<()> {
+struct TelemetryGuard {
+    #[cfg(feature = "otel")]
+    provider: opentelemetry_sdk::trace::SdkTracerProvider,
+}
+
+impl TelemetryGuard {
+    fn shutdown(self) {
+        #[cfg(feature = "otel")]
+        if let Err(error) = self.provider.force_flush() {
+            warn!(error = %error, "OpenTelemetry flush failed; worker execution is unaffected");
+        }
+    }
+}
+
+fn initialize_logging() -> anyhow::Result<TelemetryGuard> {
     let filter = env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let registry = tracing_subscriber::registry().with(
+        tracing_subscriber::EnvFilter::try_new(filter).context("build worker tracing filter")?,
+    );
+    #[cfg(feature = "otel")]
+    let provider = build_otel_provider()?;
+    #[cfg(feature = "otel")]
+    let telemetry_layer = tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("agentrix-worker"))
+        .with_filter(filter_fn(|metadata| metadata.name() == "worker.attempt"));
+    #[cfg(feature = "otel")]
+    let registry = registry.with(telemetry_layer);
+    registry
+        .with(tracing_subscriber::fmt::layer())
         .try_init()
-        .map_err(|_| anyhow::anyhow!("initialize worker tracing"))
+        .map_err(|_| anyhow::anyhow!("initialize worker tracing"))?;
+    #[cfg(feature = "otel")]
+    return Ok(TelemetryGuard { provider });
+    #[cfg(not(feature = "otel"))]
+    Ok(TelemetryGuard {})
+}
+
+#[cfg(feature = "otel")]
+fn build_otel_provider() -> anyhow::Result<opentelemetry_sdk::trace::SdkTracerProvider> {
+    use opentelemetry_otlp::WithExportConfig;
+    use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
+    use std::time::Duration;
+
+    let mode = env::var("AGENTRIX_OTEL_EXPORTER").unwrap_or_else(|_| "none".to_owned());
+    let mut builder = opentelemetry_sdk::trace::SdkTracerProvider::builder();
+    match mode.as_str() {
+        "none" => info!("OpenTelemetry exporter disabled"),
+        "otlp" => {
+            let endpoint = env::var("AGENTRIX_OTEL_ENDPOINT")
+                .context("AGENTRIX_OTEL_ENDPOINT is required when exporter=otlp")?;
+            if !valid_otlp_endpoint(&endpoint) {
+                bail!("AGENTRIX_OTEL_ENDPOINT must be a bounded HTTP(S) endpoint");
+            }
+            let queue_size = parse_bounded("AGENTRIX_OTEL_MAX_QUEUE_SIZE", 16, 16_384, 2048)?;
+            let batch_size = parse_bounded("AGENTRIX_OTEL_MAX_BATCH_SIZE", 1, queue_size, 512)?;
+            let timeout_seconds = parse_bounded("AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS", 1, 30, 3)?;
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(Duration::from_secs(timeout_seconds))
+                .build()
+                .context("configure worker OTLP exporter")?;
+            let batch_config = BatchConfigBuilder::default()
+                .with_max_queue_size(queue_size as usize)
+                .with_max_export_batch_size(batch_size as usize)
+                .build();
+            builder = builder.with_span_processor(
+                BatchSpanProcessor::builder(exporter)
+                    .with_batch_config(batch_config)
+                    .build(),
+            );
+            info!("OpenTelemetry OTLP span exporter enabled");
+        }
+        _ => bail!("AGENTRIX_OTEL_EXPORTER must be none or otlp"),
+    }
+    Ok(builder.build())
+}
+
+#[cfg(feature = "otel")]
+fn valid_otlp_endpoint(value: &str) -> bool {
+    let Some((scheme, remainder)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = remainder.split('/').next().unwrap_or_default();
+    matches!(scheme, "http" | "https")
+        && value.len() <= 2048
+        && !authority.is_empty()
+        && !authority.contains(['@', '?', '#'])
+        && !remainder.contains(['?', '#'])
+        && !value.chars().any(char::is_whitespace)
+}
+
+#[cfg(feature = "otel")]
+fn remote_trace_context(task: &TaskAssignment) -> anyhow::Result<opentelemetry::Context> {
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    };
+
+    let trace_id = u128::from_str_radix(&task.effective_trace_id(), 16)
+        .context("parse validated worker trace identifier")?;
+    let parent_span_id = u64::from_str_radix(&task.effective_attempt_span_id(), 16)
+        .context("parse validated worker parent span identifier")?;
+    let remote = SpanContext::new(
+        TraceId::from(trace_id),
+        SpanId::from(parent_span_id),
+        TraceFlags::new(1),
+        true,
+        TraceState::default(),
+    );
+    Ok(opentelemetry::Context::new().with_remote_span_context(remote))
 }
 
 async fn shutdown_signal(sender: watch::Sender<bool>) {
@@ -1097,5 +1350,21 @@ mod tests {
         assert!(validate_auth_token("a-long-worker-token with-space-0123456789").is_err());
         assert!(validate_auth_token(&"a".repeat(MAX_TOKEN_BYTES)).is_ok());
         assert!(validate_auth_token("abcdefghijklmnopqrstuvwxyz012345é").is_err());
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    fn otlp_endpoint_validation_rejects_credentials() {
+        assert!(valid_otlp_endpoint("http://127.0.0.1:4318/v1/traces"));
+        assert!(!valid_otlp_endpoint(
+            "https://user:secret@collector.example"
+        ));
+        assert!(!valid_otlp_endpoint("http://"));
+        assert!(!valid_otlp_endpoint(
+            "http://collector.example/v1/traces?token=secret"
+        ));
+        assert!(!valid_otlp_endpoint(
+            "http://collector.example/v1/traces#fragment"
+        ));
     }
 }

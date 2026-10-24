@@ -28,6 +28,7 @@ from agentrix.durable.errors import (
     CoordinatorProtocolError,
     CoordinatorTimeoutError,
     CoordinatorUnavailableError,
+    WorkerInspectionAuthError,
     WorkflowWaitTimeoutError,
 )
 from agentrix.durable.models import (
@@ -38,8 +39,14 @@ from agentrix.durable.models import (
     DurableStepInput,
     DurableStepResolution,
     DurableStepResult,
+    DurableTimelinePage,
+    DurableTracePage,
+    DurableWorker,
+    DurableWorkerPage,
     DurableWorkflow,
+    DurableWorkflowExplanation,
     DurableWorkflowInput,
+    DurableWorkflowMetricsResponse,
     WorkflowStatus,
 )
 from agentrix.scenarios.models import JsonValue
@@ -71,6 +78,7 @@ class AsyncDurableClient:
         read_timeout: float = 30.0,
         total_timeout: float = 35.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
+        worker_auth_token: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         parsed_url = httpx.URL(base_url)
@@ -103,6 +111,17 @@ class AsyncDurableClient:
         )
         self._total_timeout = total_timeout
         self._max_response_bytes = max_response_bytes
+        if worker_auth_token is not None and (
+            not 32 <= len(worker_auth_token) <= 4096
+            or not worker_auth_token.isascii()
+            or any(
+                not char.isprintable() or char.isspace() for char in worker_auth_token
+            )
+        ):
+            raise ValueError(
+                "worker_auth_token must be visible ASCII of bounded length"
+            )
+        self._worker_auth_token = worker_auth_token
         self._client = httpx.AsyncClient(
             base_url=str(parsed_url).rstrip("/"),
             timeout=phase_timeout,
@@ -194,6 +213,70 @@ class AsyncDurableClient:
             params={"limit": limit, "after_sequence": after_sequence},
         )
         return _parse_list(body, DurableEvent)
+
+    async def get_workflow_timeline(
+        self, workflow_id: UUID | str, *, limit: int = 50, offset: int = 0
+    ) -> DurableTimelinePage:
+        _validate_page(limit)
+        if not 0 <= offset <= MAX_OFFSET:
+            raise ValueError(f"offset must be between 0 and {MAX_OFFSET}")
+        body = await self._request(
+            "GET",
+            f"/v1/workflows/{_uuid_path(workflow_id)}/timeline",
+            params={"limit": limit, "offset": offset},
+        )
+        return _parse_model(body, DurableTimelinePage)
+
+    async def get_workflow_trace(
+        self, workflow_id: UUID | str, *, limit: int = 50, offset: int = 0
+    ) -> DurableTracePage:
+        _validate_page(limit)
+        if not 0 <= offset <= MAX_OFFSET:
+            raise ValueError(f"offset must be between 0 and {MAX_OFFSET}")
+        body = await self._request(
+            "GET",
+            f"/v1/workflows/{_uuid_path(workflow_id)}/trace",
+            params={"limit": limit, "offset": offset},
+        )
+        return _parse_model(body, DurableTracePage)
+
+    async def get_workflow_metrics(
+        self, workflow_id: UUID | str
+    ) -> DurableWorkflowMetricsResponse:
+        body = await self._request(
+            "GET", f"/v1/workflows/{_uuid_path(workflow_id)}/metrics"
+        )
+        return _parse_model(body, DurableWorkflowMetricsResponse)
+
+    async def explain_workflow(
+        self, workflow_id: UUID | str
+    ) -> DurableWorkflowExplanation:
+        body = await self._request(
+            "GET", f"/v1/workflows/{_uuid_path(workflow_id)}/explain"
+        )
+        return _parse_model(body, DurableWorkflowExplanation)
+
+    async def list_workers(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> DurableWorkerPage:
+        _validate_page(limit)
+        if not 0 <= offset <= MAX_OFFSET:
+            raise ValueError(f"offset must be between 0 and {MAX_OFFSET}")
+        body = await self._request(
+            "GET",
+            "/v1/workers",
+            params={"limit": limit, "offset": offset},
+            worker_auth=True,
+        )
+        return _parse_model(body, DurableWorkerPage)
+
+    async def get_worker(self, worker_id: UUID | str) -> DurableWorker:
+        body = await self._request(
+            "GET",
+            f"/v1/workers/{_uuid_path(worker_id)}",
+            worker_auth=True,
+        )
+        return _parse_model(body, DurableWorker)
 
     async def list_attempts(
         self,
@@ -297,8 +380,13 @@ class AsyncDurableClient:
         params: dict[str, str | int] | None = None,
         payload: dict[str, object] | None = None,
         mutation: str | None = None,
+        worker_auth: bool = False,
     ) -> bytes:
         headers: dict[str, str] = {}
+        if worker_auth:
+            if self._worker_auth_token is None:
+                raise WorkerInspectionAuthError()
+            headers["authorization"] = f"Bearer {self._worker_auth_token}"
         content: bytes | None = None
         if payload is not None:
             try:

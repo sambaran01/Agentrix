@@ -161,6 +161,7 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             "The workflow definition contains duplicate step identifiers or names.",
         ),
         PersistenceError::InvalidName
+        | PersistenceError::InvalidDiagnostic
         | PersistenceError::InvalidHandler
         | PersistenceError::EmptyExecutableWorkflow
         | PersistenceError::InvalidPagination
@@ -191,6 +192,11 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             StatusCode::CONFLICT,
             "worker_result_conflict",
             "A different result has already been accepted for this attempt.",
+        ),
+        PersistenceError::DiagnosticConflict => (
+            StatusCode::CONFLICT,
+            "diagnostic_conflict",
+            "Diagnostic evidence conflicts with an earlier event.",
         ),
         PersistenceError::RemoteExecutionNotAllowed => (
             StatusCode::CONFLICT,

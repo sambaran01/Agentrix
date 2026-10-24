@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated, cast
@@ -18,8 +19,14 @@ from agentrix.durable.models import (
     DurableStep,
     DurableStepResolution,
     DurableStepResult,
+    DurableTimelinePage,
+    DurableTracePage,
+    DurableWorker,
+    DurableWorkerPage,
     DurableWorkflow,
+    DurableWorkflowExplanation,
     DurableWorkflowInput,
+    DurableWorkflowMetricsResponse,
 )
 from agentrix.reports.redaction import redact_value
 from agentrix.scenarios.models import JsonValue
@@ -47,6 +54,7 @@ def durable_callback(
 ) -> None:
     context.ensure_object(dict)
     context.obj["coordinator_url"] = coordinator_url
+    context.obj["worker_auth_token"] = os.environ.get("AGENTRIX_WORKER_AUTH_TOKEN")
 
 
 @durable_app.command()
@@ -128,6 +136,97 @@ def events(
         limit=limit,
         after_sequence=after_sequence,
     )
+
+
+@durable_app.command()
+def timeline(
+    context: typer.Context,
+    workflow_id: str,
+    limit: Annotated[int, typer.Option(min=1, max=100)] = 50,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """Show the merged persisted workflow and diagnostic timeline."""
+    _run(
+        context,
+        "get_workflow_timeline",
+        json_output,
+        workflow_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@durable_app.command()
+def trace(
+    context: typer.Context,
+    workflow_id: str,
+    limit: Annotated[int, typer.Option(min=1, max=100)] = 50,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """Show payload-free diagnostic spans for a workflow."""
+    _run(
+        context,
+        "get_workflow_trace",
+        json_output,
+        workflow_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@durable_app.command()
+def metrics(
+    context: typer.Context,
+    workflow_id: str,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """Show bounded metrics calculated from one workflow's persisted evidence."""
+    _run(context, "get_workflow_metrics", json_output, workflow_id)
+
+
+@durable_app.command()
+def explain(
+    context: typer.Context,
+    workflow_id: str,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """Explain a workflow outcome from persisted coordinator evidence."""
+    _run(context, "explain_workflow", json_output, workflow_id)
+
+
+@durable_app.command("workers")
+def workers(
+    context: typer.Context,
+    limit: Annotated[int, typer.Option(min=1, max=100)] = 50,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """List registered workers using the configured worker credential."""
+    _run(context, "list_workers", json_output, limit=limit, offset=offset)
+
+
+@durable_app.command("worker")
+def worker(
+    context: typer.Context,
+    worker_id: str,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print JSON response.")
+    ] = False,
+) -> None:
+    """Inspect one worker registration and its lease state."""
+    _run(context, "get_worker", json_output, worker_id)
 
 
 @durable_app.command()
@@ -240,9 +339,12 @@ def _run(
     *args: object,
     **kwargs: object,
 ) -> None:
-    base_url = cast(dict[str, str], context.obj)["coordinator_url"]
+    options = cast(dict[str, str | None], context.obj)
+    base_url = options["coordinator_url"]
+    worker_auth_token = options.get("worker_auth_token")
+    assert base_url is not None
     try:
-        result = asyncio.run(_call(base_url, method, args, kwargs))
+        result = asyncio.run(_call(base_url, method, args, kwargs, worker_auth_token))
     except DurableError as error:
         typer.echo(f"Durable workflow request failed: {error}", err=True)
         raise typer.Exit(code=2) from None
@@ -265,10 +367,17 @@ async def _call(
     method: str,
     args: tuple[object, ...],
     kwargs: dict[str, object],
+    worker_auth_token: str | None = None,
 ) -> object:
     from agentrix.durable import AsyncDurableClient
 
-    async with AsyncDurableClient(base_url) as client:
+    if method in {"list_workers", "get_worker"}:
+        client_context = AsyncDurableClient(
+            base_url, worker_auth_token=worker_auth_token
+        )
+    else:
+        client_context = AsyncDurableClient(base_url)
+    async with client_context as client:
         action = getattr(client, method)
         return await action(*args, **kwargs)
 
@@ -307,6 +416,70 @@ def _display(result: object, json_output: bool) -> None:
         typer.echo(
             f"External operation: {result.status.value}; version: {result.version}"
         )
+    elif isinstance(result, DurableTimelinePage):
+        typer.echo(
+            f"Workflow timeline: {result.workflow_id}; "
+            f"entries: {len(result.entries)}; diagnostics: {result.diagnostic_status}"
+        )
+        if result.diagnostic_reason_codes:
+            typer.echo(
+                "Diagnostic reasons: " + ", ".join(result.diagnostic_reason_codes)
+            )
+        if result.diagnostic_known_limitations:
+            typer.echo(
+                "Diagnostic limits: " + ", ".join(result.diagnostic_known_limitations)
+            )
+        for item in result.entries:
+            occurred_at = (
+                item.occurred_at.isoformat() if item.occurred_at else "unknown"
+            )
+            typer.echo(
+                f"occurred={occurred_at} "
+                f"recorded={item.recorded_at.isoformat()} {item.event_type} "
+                f"[{item.source}] status={item.status or 'unknown'}"
+            )
+    elif isinstance(result, DurableTracePage):
+        typer.echo(
+            f"Workflow trace: {result.workflow_id}; "
+            f"spans: {len(result.spans)}; status: {result.status}"
+        )
+        if result.reason_codes:
+            typer.echo("Completeness reasons: " + ", ".join(result.reason_codes))
+        if result.known_limitations:
+            typer.echo("Trace limitations: " + ", ".join(result.known_limitations))
+        for span in result.spans:
+            typer.echo(
+                f"{span.operation} target={span.target or 'unknown'} "
+                f"status={span.status} duration_ms={span.duration_ms}"
+            )
+    elif isinstance(result, DurableWorker):
+        typer.echo(f"Worker ID: {result.worker_id}")
+        typer.echo(f"Runtime: {result.capabilities.runtime}")
+        typer.echo(f"Status: {result.status}")
+        typer.echo(f"Generation: {result.registration_generation}")
+        typer.echo(f"Available: {result.available}")
+        typer.echo(f"Lease expires: {result.lease_expires_at.isoformat()}")
+    elif isinstance(result, DurableWorkerPage):
+        typer.echo(f"Workers: {len(result.items)}")
+        for worker_item in result.items:
+            typer.echo(
+                f"{worker_item.worker_id} {worker_item.status} "
+                f"generation={worker_item.registration_generation} "
+                f"available={worker_item.available}"
+            )
+    elif isinstance(result, DurableWorkflowMetricsResponse):
+        typer.echo(f"Workflow metrics: {result.workflow_id}")
+        typer.echo(f"Status: {result.metrics.workflow_status}")
+        typer.echo(f"Attempts: {result.metrics.attempt_count}")
+        typer.echo(f"Scheduled retries: {result.metrics.scheduled_retry_count}")
+        typer.echo(
+            f"Tool/model/retrieval spans: {result.metrics.tool_count}/"
+            f"{result.metrics.model_count}/{result.metrics.retrieval_count}"
+        )
+    elif isinstance(result, DurableWorkflowExplanation):
+        typer.echo(f"Workflow: {result.workflow_id}; status: {result.status}")
+        typer.echo(f"Reason: {result.reason_code}; evidence: {result.evidence_status}")
+        typer.echo(result.message)
     elif isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
         for item in result:
             _display(item, False)

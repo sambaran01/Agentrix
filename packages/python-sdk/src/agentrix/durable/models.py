@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -216,6 +217,165 @@ class DurableExternalOperation(DurableModel):
     created_at: datetime
     updated_at: datetime
     resolved_at: datetime | None
+
+
+class DurableTimelineEntry(DurableModel):
+    event_id: UUID | None
+    sort_id: UUID
+    occurred_at: datetime | None
+    recorded_at: datetime
+    event_type: str
+    step_id: UUID | None
+    attempt_id: UUID | None
+    operation_ref: str | None
+    worker_id: UUID | None
+    sequence: int | None
+    status: str | None
+    source: Literal["workflow_event", "attempt_record", "diagnostic_span"]
+    trace_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+    parent_span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+    duration_ms: int | None
+    error_category: str | None
+    fault_injected: bool | None
+    result_count: int | None
+    top_k: int | None
+    span_sequence: int | None
+
+
+TraceCompletenessReason = Literal[
+    "no_attempts",
+    "no_diagnostic_spans_available",
+    "diagnostic_evidence_missing_for_attempts",
+    "diagnostic_attempt_count_mismatch",
+    "attempt_root_missing",
+    "worker_reported_incomplete_capture",
+    "capture_completeness_unknown",
+    "worker_reported_dropped_events",
+]
+
+TraceCoverageLimitation = Literal[
+    "worker_process_death_not_proven_by_lease_expiry",
+    "otel_exporter_health_not_persisted",
+    "unmanaged_operations_not_observed_by_contract",
+    "distributed_recording_not_linked",
+    "diagnostic_timestamps_are_database_receipt_times",
+]
+
+
+class DurableTimelinePage(DurableModel):
+    workflow_id: UUID
+    trace_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    entries: list[DurableTimelineEntry]
+    limit: int
+    offset: int
+    diagnostic_status: Literal["complete", "partial", "unavailable"]
+    diagnostic_reason_codes: list[TraceCompletenessReason] = Field(default_factory=list)
+    diagnostic_known_limitations: list[TraceCoverageLimitation] = Field(
+        default_factory=list
+    )
+
+
+class DurableTraceSpan(DurableModel):
+    event_id: UUID
+    workflow_run_id: UUID
+    step_id: UUID
+    attempt_id: UUID
+    operation_ref: str
+    worker_id: UUID
+    registration_generation: int
+    fencing_token: int
+    trace_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    span_id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    parent_span_id: str | None
+    span_sequence: int
+    operation: str
+    target: str | None
+    status: str
+    duration_ms: int | None
+    error_category: str | None
+    fault_injected: bool
+    result_count: int | None
+    top_k: int | None
+    dropped_count: int
+    capture_complete: bool = False
+    recorded_at: datetime
+
+
+class DurableTracePage(DurableModel):
+    workflow_id: UUID
+    trace_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    spans: list[DurableTraceSpan]
+    limit: int
+    offset: int
+    status: Literal["complete", "partial", "unavailable"]
+    reason_codes: list[TraceCompletenessReason] = Field(default_factory=list)
+    known_limitations: list[TraceCoverageLimitation] = Field(default_factory=list)
+
+
+class DurableWorkerCapabilities(DurableModel):
+    runtime: Literal["rust", "python"]
+    handler_ids: list[str]
+    protocol_features: list[str]
+    max_concurrency: int
+
+
+class DurableWorker(DurableModel):
+    worker_id: UUID
+    instance_id: UUID
+    protocol_version: Literal["worker-protocol/v1"]
+    runtime_version: str
+    capabilities: DurableWorkerCapabilities
+    registration_generation: int
+    heartbeat_sequence: int
+    active_attempt_count: int | None = None
+    status: Literal["REGISTERED", "ACTIVE", "DRAINING", "EXPIRED", "STOPPED"]
+    available: bool
+    registered_at: datetime
+    last_heartbeat_at: datetime | None
+    lease_expires_at: datetime
+
+
+class DurableWorkerPage(DurableModel):
+    items: list[DurableWorker]
+    limit: int
+    offset: int
+
+
+class DurableWorkflowMetrics(DurableModel):
+    workflow_status: str
+    attempt_count: int
+    scheduled_retry_count: int
+    mean_attempt_duration_ms: float | None
+    mean_claim_latency_ms: float | None = None
+    mean_step_execution_duration_ms: float | None = None
+    worker_lease_expiration_count: int | None = None
+    mean_queue_wait_ms: float | None = None
+    mean_result_submission_latency_ms: float | None = None
+    tool_count: int
+    model_count: int
+    retrieval_count: int
+    mean_tool_duration_ms: float | None
+    mean_model_duration_ms: float | None
+    mean_retrieval_duration_ms: float | None
+    retrieval_failure_count: int
+    evaluation_failure_count: int
+
+
+class DurableWorkflowMetricsResponse(DurableModel):
+    workflow_id: UUID
+    aggregation_scope: Literal["one_workflow"]
+    definitions: str
+    metrics: DurableWorkflowMetrics
+
+
+class DurableWorkflowExplanation(DurableModel):
+    workflow_id: UUID
+    status: str
+    reason_code: str
+    message: str
+    evidence_status: Literal["sufficient", "insufficient"]
+    evidence_ids: list[UUID]
 
 
 class DurableStepResolution(BaseModel):

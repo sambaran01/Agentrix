@@ -16,15 +16,17 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use agentrix_protocol::worker::{
-    WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature, WorkerRuntime,
+    DiagnosticSpanBatch, WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature, WorkerRuntime,
 };
+use sha2::{Digest, Sha256};
 
 use super::{
     PersistenceError,
     models::{
-        AttemptRow, ClaimCandidateRow, ClaimedStep, EventRow, ExternalOperationRecord,
-        ExternalOperationRow, LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow,
-        WorkflowCreate, WorkflowEvent, WorkflowRecord, WorkflowRow,
+        AttemptRow, ClaimCandidateRow, ClaimedStep, DiagnosticSpanRecord,
+        DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord, ExternalOperationRow,
+        LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow, TimelineRecord, WorkflowCreate,
+        WorkflowEvent, WorkflowMetricsRecord, WorkflowRecord, WorkflowRow,
     },
 };
 
@@ -275,6 +277,242 @@ impl WorkflowRepository {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn latest_event(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<WorkflowEvent>, PersistenceError> {
+        let row = query_as::<_, EventRow>(
+            "SELECT id, workflow_run_id, workflow_step_id, sequence, event_type, previous_status, new_status, occurred_at, metadata FROM workflow_events WHERE workflow_run_id = $1 ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn record_diagnostic_spans(
+        &self,
+        worker_id: WorkerId,
+        authentication_fingerprint: [u8; 32],
+        batch: DiagnosticSpanBatch,
+    ) -> Result<usize, PersistenceError> {
+        batch
+            .validate()
+            .map_err(|_| PersistenceError::InvalidDiagnostic)?;
+        let generation = i64::try_from(batch.registration_generation)
+            .map_err(|_| PersistenceError::InvalidDiagnostic)?;
+        let mut transaction = self.pool.begin().await?;
+        lock_remote_registration(
+            &mut transaction,
+            worker_id,
+            generation,
+            &authentication_fingerprint,
+        )
+        .await?;
+
+        let mut accepted = 0;
+        for span in &batch.spans {
+            let span_generation = i64::try_from(span.registration_generation)
+                .map_err(|_| PersistenceError::InvalidDiagnostic)?;
+            let fencing_token = span.fencing_token;
+            let operation_matches: bool = query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workflow_steps WHERE id = $1 AND workflow_run_id = $2 AND operation_key = $3)",
+            )
+            .bind(span.step_id.as_uuid())
+            .bind(span.workflow_id.as_uuid())
+            .bind(span.operation_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !operation_matches {
+                return Err(PersistenceError::InvalidDiagnostic);
+            }
+            let attempt_matches: bool = query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workflow_step_attempts WHERE id = $1 AND workflow_run_id = $2 AND step_id = $3 AND worker_id = $4 AND fencing_token = $5 AND worker_registration_generation = $6)",
+            )
+            .bind(span.attempt_id)
+            .bind(span.workflow_id.as_uuid())
+            .bind(span.step_id.as_uuid())
+            .bind(worker_id.as_uuid())
+            .bind(fencing_token)
+            .bind(span_generation)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !attempt_matches {
+                return Err(PersistenceError::InvalidDiagnostic);
+            }
+            let payload = serde_json::to_vec(&(batch.dropped_count, batch.capture_complete, span))
+                .map_err(|_| PersistenceError::InvalidDiagnostic)?;
+            let fingerprint: [u8; 32] = Sha256::digest(payload).into();
+            let operation_fingerprint: [u8; 32] =
+                Sha256::digest(span.operation_id.as_bytes()).into();
+            let result = sqlx::query(
+                "INSERT INTO workflow_diagnostic_spans (event_id, workflow_run_id, step_id, attempt_id, operation_fingerprint, worker_id, registration_generation, fencing_token, trace_id, span_id, parent_span_id, span_sequence, operation, target, status, duration_ms, error_category, fault_injected, result_count, top_k, dropped_count, payload_fingerprint, capture_complete) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) ON CONFLICT DO NOTHING",
+            )
+            .bind(span.event_id)
+            .bind(span.workflow_id.as_uuid())
+            .bind(span.step_id.as_uuid())
+            .bind(span.attempt_id)
+            .bind(operation_fingerprint.as_slice())
+            .bind(worker_id.as_uuid())
+            .bind(span_generation)
+            .bind(fencing_token)
+            .bind(&span.trace_id)
+            .bind(&span.span_id)
+            .bind(&span.parent_span_id)
+            .bind(i16::try_from(span.sequence).map_err(|_| PersistenceError::InvalidDiagnostic)?)
+            .bind(serde_json::to_value(span.operation).map_err(|_| PersistenceError::InvalidDiagnostic)?.as_str().ok_or(PersistenceError::InvalidDiagnostic)?)
+            .bind(&span.target)
+            .bind(serde_json::to_value(span.status).map_err(|_| PersistenceError::InvalidDiagnostic)?.as_str().ok_or(PersistenceError::InvalidDiagnostic)?)
+            .bind(span.duration_ms.map(i64::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
+            .bind(&span.error_category)
+            .bind(span.fault_injected)
+            .bind(span.result_count.map(i32::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
+            .bind(span.top_k.map(i32::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
+            .bind(i16::try_from(batch.dropped_count).map_err(|_| PersistenceError::InvalidDiagnostic)?)
+            .bind(fingerprint.as_slice())
+            .bind(batch.capture_complete)
+            .execute(&mut *transaction)
+            .await?;
+            if result.rows_affected() == 0 {
+                let stored: Option<Vec<u8>> = query_scalar(
+                    "SELECT payload_fingerprint FROM workflow_diagnostic_spans WHERE event_id = $1 OR (attempt_id = $2 AND span_sequence = $3) LIMIT 1",
+                )
+                .bind(span.event_id)
+                .bind(span.attempt_id)
+                .bind(i16::try_from(span.sequence).map_err(|_| PersistenceError::InvalidDiagnostic)?)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                if stored.as_deref() != Some(fingerprint.as_slice()) {
+                    return Err(PersistenceError::DiagnosticConflict);
+                }
+            } else {
+                accepted += 1;
+            }
+        }
+        transaction.commit().await?;
+        Ok(accepted)
+    }
+
+    pub async fn list_diagnostic_spans(
+        &self,
+        run_id: RunId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<DiagnosticSpanRecord>, PersistenceError> {
+        validate_page(limit, offset)?;
+        let rows = sqlx::query_as::<_, DiagnosticSpanRecord>(
+            "SELECT event_id, workflow_run_id, step_id, attempt_id, encode(operation_fingerprint, 'hex') AS operation_ref, worker_id, registration_generation, fencing_token, trace_id, span_id, parent_span_id, span_sequence, operation, target, status, duration_ms, error_category, fault_injected, result_count, top_k, dropped_count, capture_complete, recorded_at FROM workflow_diagnostic_spans WHERE workflow_run_id = $1 ORDER BY recorded_at, attempt_id, span_sequence, event_id LIMIT $2 OFFSET $3",
+        )
+        .bind(run_id.as_uuid())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn diagnostic_trace_completeness(
+        &self,
+        run_id: RunId,
+    ) -> Result<DiagnosticTraceCompleteness, PersistenceError> {
+        let row = sqlx::query_as::<_, (i64, i64, Option<bool>, bool, i64)>(
+            "SELECT count(DISTINCT attempts.id), count(DISTINCT spans.attempt_id), bool_and(spans.capture_complete), COALESCE(bool_or(spans.dropped_count > 0), FALSE), count(DISTINCT spans.attempt_id) FILTER (WHERE spans.operation = 'attempt') FROM workflow_step_attempts AS attempts LEFT JOIN workflow_diagnostic_spans AS spans ON spans.attempt_id = attempts.id WHERE attempts.workflow_run_id = $1",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await?;
+        let (
+            attempt_count,
+            diagnostic_attempt_count,
+            capture_complete,
+            has_drops,
+            attempt_root_count,
+        ) = row;
+        Ok(trace_completeness_from_evidence(
+            attempt_count,
+            diagnostic_attempt_count,
+            capture_complete,
+            has_drops,
+            attempt_root_count,
+        ))
+    }
+
+    pub async fn latest_diagnostic_failure(
+        &self,
+        run_id: RunId,
+        attempt_id: Option<Uuid>,
+    ) -> Result<Option<DiagnosticSpanRecord>, PersistenceError> {
+        let row = sqlx::query_as::<_, DiagnosticSpanRecord>(
+            "SELECT event_id, workflow_run_id, step_id, attempt_id, encode(operation_fingerprint, 'hex') AS operation_ref, worker_id, registration_generation, fencing_token, trace_id, span_id, parent_span_id, span_sequence, operation, target, status, duration_ms, error_category, fault_injected, result_count, top_k, dropped_count, capture_complete, recorded_at FROM workflow_diagnostic_spans WHERE workflow_run_id = $1 AND status = 'error' AND ($2::UUID IS NULL OR attempt_id = $2) ORDER BY recorded_at DESC, event_id DESC LIMIT 1",
+        )
+        .bind(run_id.as_uuid())
+        .bind(attempt_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_diagnostic_spans_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<u64, PersistenceError> {
+        if !(1..=10_000).contains(&limit) {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        let result = sqlx::query(
+            "WITH expired AS (SELECT event_id FROM workflow_diagnostic_spans WHERE recorded_at < $1 ORDER BY recorded_at, event_id LIMIT $2 FOR UPDATE SKIP LOCKED) DELETE FROM workflow_diagnostic_spans AS spans USING expired WHERE spans.event_id = expired.event_id",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn workflow_timeline(
+        &self,
+        run_id: RunId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<TimelineRecord>, PersistenceError> {
+        validate_page(limit, offset)?;
+        let rows = sqlx::query_as::<_, TimelineRecord>(
+            "WITH timeline AS (\
+                SELECT e.id AS event_id, e.id AS sort_id, e.occurred_at AS occurred_at, e.occurred_at AS recorded_at, e.event_type, e.workflow_step_id AS step_id, NULL::UUID AS attempt_id, NULL::TEXT AS operation_ref, NULL::UUID AS worker_id, e.sequence, COALESCE(e.new_status, e.previous_status) AS status, 'workflow_event'::TEXT AS source, replace($1::TEXT, '-', '') AS trace_id, NULL::TEXT AS span_id, NULL::TEXT AS parent_span_id, NULL::BIGINT AS duration_ms, NULL::TEXT AS error_category, NULL::BOOLEAN AS fault_injected, NULL::INTEGER AS result_count, NULL::INTEGER AS top_k, NULL::SMALLINT AS span_sequence \
+                FROM workflow_events e WHERE e.workflow_run_id = $1 \
+                UNION ALL \
+                SELECT NULL::UUID AS event_id, a.id AS sort_id, lifecycle.occurred_at AS occurred_at, lifecycle.occurred_at AS recorded_at, lifecycle.event_type, a.step_id, a.id AS attempt_id, NULL::TEXT AS operation_ref, a.worker_id, NULL::BIGINT AS sequence, a.status AS status, 'attempt_record'::TEXT AS source, replace($1::TEXT, '-', '') AS trace_id, NULL::TEXT AS span_id, NULL::TEXT AS parent_span_id, NULL::BIGINT AS duration_ms, a.error_code AS error_category, NULL::BOOLEAN AS fault_injected, NULL::INTEGER AS result_count, NULL::INTEGER AS top_k, NULL::SMALLINT AS span_sequence \
+                FROM workflow_step_attempts a CROSS JOIN LATERAL (VALUES ('attempt.started'::TEXT, a.started_at), ('attempt.completed'::TEXT, a.completed_at), ('attempt.lease_lost'::TEXT, a.lease_lost_at)) AS lifecycle(event_type, occurred_at) \
+                WHERE a.workflow_run_id = $1 AND lifecycle.occurred_at IS NOT NULL \
+                UNION ALL \
+                SELECT d.event_id, d.event_id AS sort_id, NULL::TIMESTAMPTZ AS occurred_at, d.recorded_at AS recorded_at, 'span.' || d.operation AS event_type, d.step_id, d.attempt_id, encode(d.operation_fingerprint, 'hex') AS operation_ref, d.worker_id, NULL::BIGINT AS sequence, d.status AS status, 'diagnostic_span'::TEXT AS source, d.trace_id, d.span_id, d.parent_span_id, d.duration_ms, d.error_category, d.fault_injected, d.result_count, d.top_k, d.span_sequence \
+                FROM workflow_diagnostic_spans d WHERE d.workflow_run_id = $1 \
+            ) SELECT event_id, sort_id, occurred_at, recorded_at, event_type, step_id, attempt_id, operation_ref, worker_id, sequence, status, source, trace_id, span_id, parent_span_id, duration_ms, error_category, fault_injected, result_count, top_k, span_sequence FROM timeline \
+              ORDER BY recorded_at, source, COALESCE(sequence, 0), COALESCE(attempt_id, sort_id), COALESCE(span_sequence, 0), sort_id LIMIT $2 OFFSET $3",
+        )
+        .bind(run_id.as_uuid())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn workflow_metrics(
+        &self,
+        run_id: RunId,
+    ) -> Result<WorkflowMetricsRecord, PersistenceError> {
+        let row = sqlx::query_as::<_, WorkflowMetricsRecord>(
+            "SELECT w.status AS workflow_status, COALESCE(a.attempt_count, 0)::BIGINT AS attempt_count, COALESCE(a.scheduled_retry_count, 0)::BIGINT AS scheduled_retry_count, a.mean_attempt_duration_ms, a.mean_claim_latency_ms, a.mean_step_execution_duration_ms, COALESCE(a.worker_lease_expiration_count, 0)::BIGINT AS worker_lease_expiration_count, NULL::DOUBLE PRECISION AS mean_queue_wait_ms, NULL::DOUBLE PRECISION AS mean_result_submission_latency_ms, COALESCE(d.tool_count, 0)::BIGINT AS tool_count, COALESCE(d.model_count, 0)::BIGINT AS model_count, COALESCE(d.retrieval_count, 0)::BIGINT AS retrieval_count, d.mean_tool_duration_ms, d.mean_model_duration_ms, d.mean_retrieval_duration_ms, COALESCE(d.retrieval_failure_count, 0)::BIGINT AS retrieval_failure_count, COALESCE(d.evaluation_failure_count, 0)::BIGINT AS evaluation_failure_count FROM workflow_runs w LEFT JOIN LATERAL (SELECT count(*) AS attempt_count, count(*) FILTER (WHERE retry_decision = 'SCHEDULED') AS scheduled_retry_count, AVG((EXTRACT(EPOCH FROM (COALESCE(completed_at, clock_timestamp()) - started_at)) * 1000)::DOUBLE PRECISION) AS mean_attempt_duration_ms, AVG((EXTRACT(EPOCH FROM (handler_started_at - started_at)) * 1000)::DOUBLE PRECISION) FILTER (WHERE handler_started_at IS NOT NULL) AS mean_claim_latency_ms, AVG((EXTRACT(EPOCH FROM (completed_at - handler_started_at)) * 1000)::DOUBLE PRECISION) FILTER (WHERE completed_at IS NOT NULL AND handler_started_at IS NOT NULL) AS mean_step_execution_duration_ms, count(*) FILTER (WHERE lease_lost_at IS NOT NULL) AS worker_lease_expiration_count FROM workflow_step_attempts WHERE workflow_run_id = w.id) a ON TRUE LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE operation = 'tool') AS tool_count, count(*) FILTER (WHERE operation = 'model') AS model_count, count(*) FILTER (WHERE operation = 'retrieval') AS retrieval_count, AVG(duration_ms::DOUBLE PRECISION) FILTER (WHERE operation = 'tool') AS mean_tool_duration_ms, AVG(duration_ms::DOUBLE PRECISION) FILTER (WHERE operation = 'model') AS mean_model_duration_ms, AVG(duration_ms::DOUBLE PRECISION) FILTER (WHERE operation = 'retrieval') AS mean_retrieval_duration_ms, count(*) FILTER (WHERE operation = 'retrieval' AND status = 'error') AS retrieval_failure_count, count(*) FILTER (WHERE operation = 'evaluation' AND status = 'error') AS evaluation_failure_count FROM workflow_diagnostic_spans WHERE workflow_run_id = w.id) d ON TRUE WHERE w.id = $1",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::NotFound)?;
+        Ok(row)
     }
 
     pub async fn transition_workflow(
@@ -2223,6 +2461,72 @@ impl WorkflowRepository {
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
+
+    pub async fn latest_attempt(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<StepAttemptRecord>, PersistenceError> {
+        let row = query_as::<_, AttemptRow>(
+            "SELECT id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, next_eligible_at, lease_lost_at, handler_started_at FROM workflow_step_attempts WHERE workflow_run_id = $1 ORDER BY started_at DESC, attempt_number DESC, id DESC LIMIT 1",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(TryInto::try_into).transpose()
+    }
+}
+
+const TRACE_KNOWN_LIMITATIONS: [&str; 5] = [
+    "worker_process_death_not_proven_by_lease_expiry",
+    "otel_exporter_health_not_persisted",
+    "unmanaged_operations_not_observed_by_contract",
+    "distributed_recording_not_linked",
+    "diagnostic_timestamps_are_database_receipt_times",
+];
+
+fn trace_completeness_from_evidence(
+    attempt_count: i64,
+    diagnostic_attempt_count: i64,
+    capture_complete: Option<bool>,
+    has_drops: bool,
+    attempt_root_count: i64,
+) -> DiagnosticTraceCompleteness {
+    let mut reason_codes = Vec::new();
+    let status = if attempt_count == 0 {
+        reason_codes.push("no_attempts");
+        "unavailable"
+    } else if diagnostic_attempt_count == 0 {
+        reason_codes.push("no_diagnostic_spans_available");
+        "unavailable"
+    } else {
+        if attempt_count > diagnostic_attempt_count {
+            reason_codes.push("diagnostic_evidence_missing_for_attempts");
+        } else if attempt_count < diagnostic_attempt_count {
+            reason_codes.push("diagnostic_attempt_count_mismatch");
+        }
+        if diagnostic_attempt_count > attempt_root_count {
+            reason_codes.push("attempt_root_missing");
+        }
+        match capture_complete {
+            Some(true) => {}
+            Some(false) => reason_codes.push("worker_reported_incomplete_capture"),
+            None => reason_codes.push("capture_completeness_unknown"),
+        }
+        if has_drops {
+            reason_codes.push("worker_reported_dropped_events");
+        }
+        if reason_codes.is_empty() {
+            "complete"
+        } else {
+            "partial"
+        }
+    };
+
+    DiagnosticTraceCompleteness {
+        status,
+        reason_codes,
+        known_limitations: TRACE_KNOWN_LIMITATIONS.to_vec(),
+    }
 }
 
 async fn lock_valid_claim(
@@ -2796,4 +3100,54 @@ async fn insert_execution_event(
     .execute(&mut **transaction)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod trace_completeness_tests {
+    use super::trace_completeness_from_evidence;
+
+    #[test]
+    fn complete_trace_is_scoped_and_has_no_failure_reasons() {
+        let completeness = trace_completeness_from_evidence(2, 2, Some(true), false, 2);
+
+        assert_eq!(completeness.status, "complete");
+        assert!(completeness.reason_codes.is_empty());
+        assert!(
+            completeness
+                .known_limitations
+                .contains(&"otel_exporter_health_not_persisted")
+        );
+        assert!(
+            completeness
+                .known_limitations
+                .contains(&"distributed_recording_not_linked")
+        );
+    }
+
+    #[test]
+    fn partial_trace_explains_missing_roots_drops_and_incomplete_capture() {
+        let completeness = trace_completeness_from_evidence(3, 2, Some(false), true, 1);
+
+        assert_eq!(completeness.status, "partial");
+        assert_eq!(
+            completeness.reason_codes,
+            [
+                "diagnostic_evidence_missing_for_attempts",
+                "attempt_root_missing",
+                "worker_reported_incomplete_capture",
+                "worker_reported_dropped_events",
+            ]
+        );
+    }
+
+    #[test]
+    fn unavailable_trace_distinguishes_no_attempts_from_missing_diagnostics() {
+        let before_execution = trace_completeness_from_evidence(0, 0, None, false, 0);
+        let missing = trace_completeness_from_evidence(1, 0, None, false, 0);
+
+        assert_eq!(before_execution.status, "unavailable");
+        assert_eq!(before_execution.reason_codes, ["no_attempts"]);
+        assert_eq!(missing.status, "unavailable");
+        assert_eq!(missing.reason_codes, ["no_diagnostic_spans_available"]);
+    }
 }

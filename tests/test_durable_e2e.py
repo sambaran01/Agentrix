@@ -775,7 +775,11 @@ def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
                 tmp_path / "mixed-python-worker.log",
             ],
         )
-        asyncio.run(_exercise_mixed_langgraph_workflow(server))
+        asyncio.run(
+            _exercise_mixed_langgraph_workflow(
+                server, rust_worker_id=rust_worker_id, python_worker_id=python_worker_id
+            )
+        )
     finally:
         for worker in (python_worker, rust_worker):
             if worker is not None and worker.poll() is None:
@@ -941,6 +945,60 @@ async def _exercise_managed_langgraph_rag(server: _CoordinatorProcess) -> None:
         ]
         assert len(attempts) == 1
         assert attempts[0].status.value == "SUCCEEDED"
+
+        trace = await client.get_workflow_trace(workflow.id, limit=100)
+        deadline = time.monotonic() + 5
+        while not trace.spans and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            trace = await client.get_workflow_trace(workflow.id, limit=100)
+        assert trace.status == "complete"
+        assert trace.trace_id == workflow.id.hex
+        operations = {span.operation for span in trace.spans}
+        assert {"attempt", "graph", "graph_node", "model", "retrieval"} <= operations
+        attempt_span = next(span for span in trace.spans if span.operation == "attempt")
+        assert attempt_span.attempt_id == attempts[0].id
+        assert attempt_span.worker_id == attempts[0].worker_id
+        assert attempt_span.span_id == attempts[0].id.hex[:16]
+        graph_spans = [span for span in trace.spans if span.operation == "graph"]
+        assert any(span.parent_span_id == attempt_span.span_id for span in graph_spans)
+        node_span_ids = {
+            span.span_id for span in trace.spans if span.operation == "graph_node"
+        }
+        assert node_span_ids
+        recorded_span_ids = {span.span_id for span in trace.spans}
+        assert all(
+            span.parent_span_id in recorded_span_ids
+            for span in trace.spans
+            if span.operation == "graph_node"
+        )
+        assert all(
+            span.parent_span_id is not None
+            for span in trace.spans
+            if span.operation in {"model", "retrieval"}
+        )
+
+        timeline_payload = json.loads(
+            _run_durable_cli(server.base_url, "timeline", str(workflow.id), "--json")
+        )
+        assert timeline_payload["trace_id"] == workflow.id.hex
+        trace_payload = json.loads(
+            _run_durable_cli(server.base_url, "trace", str(workflow.id), "--json")
+        )
+        assert {span["operation"] for span in trace_payload["spans"]} >= {
+            "attempt",
+            "graph",
+            "graph_node",
+            "model",
+            "retrieval",
+        }
+        metrics_payload = json.loads(
+            _run_durable_cli(server.base_url, "metrics", str(workflow.id), "--json")
+        )
+        assert metrics_payload["metrics"]["model_count"] == 1
+        explanation_payload = json.loads(
+            _run_durable_cli(server.base_url, "explain", str(workflow.id), "--json")
+        )
+        assert explanation_payload["reason_code"] == "workflow_completed"
 
 
 async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
@@ -1444,7 +1502,12 @@ async def _cancel_cancellable_graph_workflow(
         assert all(step.status.value == "CANCELLED" for step in steps)
 
 
-async def _exercise_mixed_langgraph_workflow(server: _CoordinatorProcess) -> None:
+async def _exercise_mixed_langgraph_workflow(
+    server: _CoordinatorProcess,
+    *,
+    rust_worker_id: UUID,
+    python_worker_id: UUID,
+) -> None:
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.models import (
         DurableRetryPolicy,
@@ -1500,6 +1563,22 @@ async def _exercise_mixed_langgraph_workflow(server: _CoordinatorProcess) -> Non
             attempts = await client.list_attempts(workflow.id, step.id)
             assert len(attempts) == 1
             assert attempts[0].status.value == "SUCCEEDED"
+            expected_worker = (
+                rust_worker_id if step.name == "rust" else python_worker_id
+            )
+            assert attempts[0].worker_id == expected_worker
+        trace = await client.get_workflow_trace(workflow.id, limit=100)
+        span_ids = {span.span_id for span in trace.spans}
+        graph_spans = [span for span in trace.spans if span.operation == "graph"]
+        node_spans = [span for span in trace.spans if span.operation == "graph_node"]
+        assert node_spans
+        assert all(span.parent_span_id in span_ids for span in node_spans)
+        assert any(
+            span.worker_id == python_worker_id
+            for span in trace.spans
+            if span.operation == "graph_node"
+        )
+        assert graph_spans
 
 
 async def _exercise_langchain_workflow(
@@ -1533,6 +1612,17 @@ async def _exercise_langchain_workflow(
         assert completed.status is WorkflowStatus.COMPLETED
         result = (await client.list_results(workflow.id))[0]
         assert result.output == {"value": "persisted from LangChain"}
+        steps = await client.list_steps(workflow.id)
+        attempts = await client.list_attempts(workflow.id, steps[0].id)
+        assert len(attempts) == 1
+        trace = await client.get_workflow_trace(workflow.id, limit=100)
+        assert trace.status == "complete"
+        chain_spans = [span for span in trace.spans if span.operation == "chain"]
+        assert len(chain_spans) >= 1
+        assert all(span.attempt_id == attempts[0].id for span in chain_spans)
+        assert all(span.worker_id == attempts[0].worker_id for span in chain_spans)
+        span_ids = {span.span_id for span in trace.spans}
+        assert all(span.parent_span_id in span_ids for span in chain_spans)
 
 
 def _run_durable_cli(base_url: str, *arguments: str) -> str:

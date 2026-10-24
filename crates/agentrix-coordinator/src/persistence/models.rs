@@ -76,6 +76,86 @@ pub struct WorkflowEvent {
     pub metadata: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct DiagnosticSpanRecord {
+    pub event_id: Uuid,
+    pub workflow_run_id: Uuid,
+    pub step_id: Uuid,
+    pub attempt_id: Uuid,
+    pub operation_ref: String,
+    pub worker_id: Uuid,
+    pub registration_generation: i64,
+    pub fencing_token: i64,
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub span_sequence: i16,
+    pub operation: String,
+    pub target: Option<String>,
+    pub status: String,
+    pub duration_ms: Option<i64>,
+    pub error_category: Option<String>,
+    pub fault_injected: bool,
+    pub result_count: Option<i32>,
+    pub top_k: Option<i32>,
+    pub dropped_count: i16,
+    pub capture_complete: bool,
+    pub recorded_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiagnosticTraceCompleteness {
+    pub status: &'static str,
+    pub reason_codes: Vec<&'static str>,
+    pub known_limitations: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct TimelineRecord {
+    pub event_id: Option<Uuid>,
+    pub sort_id: Uuid,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub recorded_at: DateTime<Utc>,
+    pub event_type: String,
+    pub step_id: Option<Uuid>,
+    pub attempt_id: Option<Uuid>,
+    pub operation_ref: Option<String>,
+    pub worker_id: Option<Uuid>,
+    pub sequence: Option<i64>,
+    pub status: Option<String>,
+    pub source: String,
+    pub trace_id: String,
+    pub span_id: Option<String>,
+    pub parent_span_id: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub error_category: Option<String>,
+    pub fault_injected: Option<bool>,
+    pub result_count: Option<i32>,
+    pub top_k: Option<i32>,
+    pub span_sequence: Option<i16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct WorkflowMetricsRecord {
+    pub workflow_status: String,
+    pub attempt_count: i64,
+    pub scheduled_retry_count: i64,
+    pub mean_attempt_duration_ms: Option<f64>,
+    pub mean_claim_latency_ms: Option<f64>,
+    pub mean_step_execution_duration_ms: Option<f64>,
+    pub worker_lease_expiration_count: i64,
+    pub mean_queue_wait_ms: Option<f64>,
+    pub mean_result_submission_latency_ms: Option<f64>,
+    pub tool_count: i64,
+    pub model_count: i64,
+    pub retrieval_count: i64,
+    pub mean_tool_duration_ms: Option<f64>,
+    pub mean_model_duration_ms: Option<f64>,
+    pub mean_retrieval_duration_ms: Option<f64>,
+    pub retrieval_failure_count: i64,
+    pub evaluation_failure_count: i64,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ClaimedStep {
     pub workflow_run_id: RunId,

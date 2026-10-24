@@ -175,6 +175,174 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
     assert_eq!(task["registration_generation"], generation);
     let attempt_id = task["attempt_id"].as_str().unwrap();
     let fencing_token = task["fencing_token"].as_i64().unwrap();
+    let trace_id = workflow_id.replace('-', "");
+    let attempt_span_id = attempt_id.replace('-', "")[..16].to_owned();
+    assert_eq!(task["trace_id"], trace_id);
+    assert_eq!(
+        task["traceparent"],
+        format!("00-{trace_id}-{attempt_span_id}-01")
+    );
+    let (worker_status, worker_record) = send_json(
+        &router,
+        Request::get(format!("/v1/workers/{worker_id}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(worker_status, StatusCode::OK);
+    assert_eq!(worker_record["active_attempt_count"], 1);
+
+    let diagnostic_batch = json!({
+        "protocol_version": WORKER_PROTOCOL_V1,
+        "registration_generation": generation,
+        "dropped_count": 0,
+        "capture_complete": true,
+        "spans": [
+            {
+                "event_id": "f0e5f34f-444f-4e85-b2b9-d31a433a19a4",
+                "workflow_id": workflow_id,
+                "step_id": task["step_id"],
+                "attempt_id": attempt_id,
+                "operation_id": task["operation_id"],
+                "registration_generation": generation,
+                "fencing_token": fencing_token,
+                "trace_id": trace_id,
+                "span_id": attempt_span_id,
+                "sequence": 1,
+                "operation": "attempt",
+                "target": "json.identity",
+                "status": "ok",
+                "duration_ms": 4,
+                "fault_injected": false
+            },
+            {
+                "event_id": "f0e5f34f-444f-4e85-b2b9-d31a433a19a5",
+                "workflow_id": workflow_id,
+                "step_id": task["step_id"],
+                "attempt_id": attempt_id,
+                "operation_id": task["operation_id"],
+                "registration_generation": generation,
+                "fencing_token": fencing_token,
+                "trace_id": trace_id,
+                "span_id": "e0e5f34f444f4e85",
+                "sequence": 2,
+                "parent_span_id": attempt_span_id,
+                "operation": "tool",
+                "target": "orders.lookup",
+                "status": "ok",
+                "duration_ms": 2,
+                "fault_injected": false
+            }
+        ]
+    });
+    let diagnostic_path = format!("/v1/workers/{worker_id}/diagnostics");
+    let mut wrong_operation = diagnostic_batch.clone();
+    wrong_operation["spans"][0]["operation_id"] = json!("f0e5f34f-444f-4e85-b2b9-d31a433a19a6");
+    let (wrong_operation_status, _) = send_json(
+        &router,
+        authorized_post(diagnostic_path.clone(), wrong_operation),
+    )
+    .await;
+    assert_eq!(wrong_operation_status, StatusCode::BAD_REQUEST);
+    let (diagnostic_status, diagnostic_ack) = send_json(
+        &router,
+        authorized_post(diagnostic_path.clone(), diagnostic_batch.clone()),
+    )
+    .await;
+    assert_eq!(diagnostic_status, StatusCode::OK);
+    assert_eq!(diagnostic_ack["stored"], 2);
+    let (duplicate_diagnostic_status, duplicate_diagnostic_ack) = send_json(
+        &router,
+        authorized_post(diagnostic_path.clone(), diagnostic_batch.clone()),
+    )
+    .await;
+    assert_eq!(duplicate_diagnostic_status, StatusCode::OK);
+    assert_eq!(duplicate_diagnostic_ack["stored"], 0);
+    let mut conflicting_diagnostics = diagnostic_batch.clone();
+    conflicting_diagnostics["spans"][1]["target"] = json!("orders.other");
+    let (conflicting_diagnostic_status, conflicting_diagnostic) = send_json(
+        &router,
+        authorized_post(diagnostic_path, conflicting_diagnostics),
+    )
+    .await;
+    assert_eq!(conflicting_diagnostic_status, StatusCode::CONFLICT);
+    assert_eq!(
+        conflicting_diagnostic["error"]["code"],
+        "diagnostic_conflict"
+    );
+    let mut duplicate_sequence = diagnostic_batch.clone();
+    duplicate_sequence["spans"][1]["event_id"] = json!("f0e5f34f-444f-4e85-b2b9-d31a433a19a6");
+    let (duplicate_sequence_status, duplicate_sequence_error) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/diagnostics"),
+            duplicate_sequence,
+        ),
+    )
+    .await;
+    assert_eq!(duplicate_sequence_status, StatusCode::CONFLICT);
+    assert_eq!(
+        duplicate_sequence_error["error"]["code"],
+        "diagnostic_conflict"
+    );
+
+    let (trace_status, trace) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/trace"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(trace_status, StatusCode::OK);
+    assert_eq!(trace["status"], "complete");
+    assert_eq!(trace["reason_codes"], json!([]));
+    assert!(
+        trace["known_limitations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("otel_exporter_health_not_persisted"))
+    );
+    assert_eq!(trace["spans"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        trace["spans"][0]["operation_ref"].as_str().unwrap().len(),
+        64
+    );
+    assert_ne!(trace["spans"][0]["operation_ref"], task["operation_id"]);
+
+    let (timeline_status, timeline) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/timeline"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(timeline_status, StatusCode::OK);
+    assert_eq!(timeline["diagnostic_status"], "complete");
+    assert_eq!(timeline["diagnostic_reason_codes"], json!([]));
+    assert!(timeline["entries"].as_array().unwrap().iter().any(|entry| {
+        entry["source"] == "diagnostic_span" && entry["worker_id"] == worker_id.to_string()
+    }));
+    assert!(
+        timeline["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["source"] == "diagnostic_span" && entry["occurred_at"].is_null()
+        })
+    );
+
+    let (metrics_status, metrics) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/metrics"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(metrics_status, StatusCode::OK);
+    assert_eq!(metrics["metrics"]["tool_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_queue_wait_ms"], Value::Null);
+    assert_eq!(
+        metrics["metrics"]["mean_result_submission_latency_ms"],
+        Value::Null
+    );
 
     let (at_capacity_status, at_capacity) = send_json(
         &router,
@@ -277,6 +445,56 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
     assert_eq!(second_claim_status, StatusCode::OK);
     assert_eq!(second_claim["status"], "assigned");
     assert_eq!(second_claim["task"]["workflow_id"], second_workflow_id);
+
+    let run_id = RunId::from_uuid(uuid::Uuid::parse_str(&workflow_id).unwrap());
+    let event_count_before_retention = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap()
+        .len();
+    sqlx::query(
+        "UPDATE workflow_diagnostic_spans SET recorded_at = clock_timestamp() - INTERVAL '60 days' WHERE workflow_run_id = $1",
+    )
+    .bind(run_id.as_uuid())
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    assert_eq!(
+        database
+            .repository
+            .delete_diagnostic_spans_before(cutoff, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_diagnostic_spans(run_id, 100, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        database
+            .repository
+            .delete_diagnostic_spans_before(cutoff, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_events(run_id, 100, None)
+            .await
+            .unwrap()
+            .len(),
+        event_count_before_retention
+    );
     database.cleanup().await;
 }
 

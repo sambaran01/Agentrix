@@ -1,0 +1,74 @@
+from uuid import UUID
+
+from agentrix.worker.diagnostics import DiagnosticRecorder
+from agentrix.worker.protocol import DiagnosticOperation, TaskAssignment
+
+
+def _assignment() -> TaskAssignment:
+    return TaskAssignment.model_validate(
+        {
+            "protocol_version": "worker-protocol/v1",
+            "worker_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a4",
+            "registration_generation": 2,
+            "workflow_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a5",
+            "step_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a6",
+            "attempt_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a7",
+            "attempt_number": 1,
+            "handler_id": "python.agent.echo",
+            "operation_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a8",
+            "fencing_token": 3,
+            "lease_expires_at": "2026-10-24T10:00:30Z",
+            "execution_deadline_at": "2026-10-24T10:01:00Z",
+            "execution_timeout_ms": 30_000,
+            "retry_policy": {
+                "max_attempts": 3,
+                "initial_delay_ms": 1_000,
+                "max_delay_ms": 60_000,
+                "backoff_multiplier_milli": 2_000,
+                "jitter_percent": 0,
+                "retryable_error_categories": [],
+                "handler_safety": "PURE",
+            },
+            "trace_id": "c0e5f34f444f4e85b2b9d31a433a19a5",
+            "traceparent": "00-c0e5f34f444f4e85b2b9d31a433a19a5-c0e5f34f444f4e85-01",
+        }
+    )
+
+
+def test_diagnostic_spans_are_attempt_scoped_and_payload_free() -> None:
+    recorder = DiagnosticRecorder(_assignment(), registration_generation=2)
+    recorder.record(
+        DiagnosticOperation.RETRIEVAL,
+        "qdrant.search",
+        success=True,
+        duration_ms=18,
+        result_count=4,
+        top_k=5,
+        fault_injected=True,
+    )
+    recorder.add_attempt(success=True, duration_ms=25, error_category=None)
+
+    batch = recorder.batch()
+    assert batch is not None
+    assert batch.spans[0].operation == DiagnosticOperation.ATTEMPT
+    assert batch.spans[0].span_id == "c0e5f34f444f4e85"
+    assert batch.spans[1].parent_span_id == batch.spans[0].span_id
+    assert batch.spans[1].trace_id == _assignment().effective_trace_id
+    assert batch.spans[1].fault_injected
+    serialized = str(batch.model_dump(mode="json"))
+    assert "qdrant.search" in serialized
+    assert "document text" not in serialized
+    assert "prompt" not in serialized
+    assert batch.spans[0].attempt_id == UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19a7")
+
+
+def test_diagnostic_batch_is_bounded_and_reports_drops() -> None:
+    recorder = DiagnosticRecorder(_assignment(), registration_generation=2)
+    recorder.add_attempt(success=True, duration_ms=1, error_category=None)
+    for _ in range(140):
+        recorder.record("tool", "orders.lookup", success=True, duration_ms=1)
+
+    batch = recorder.batch()
+    assert batch is not None
+    assert len(batch.spans) <= 128
+    assert batch.dropped_count > 0

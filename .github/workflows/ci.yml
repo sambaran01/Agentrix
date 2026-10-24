@@ -242,6 +242,10 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build Rust workspace
         run: cargo build --locked --workspace
+      - name: Test optional OTLP-enabled coordinator and worker builds
+        run: |
+          cargo test --locked -p agentrix-coordinator --features otel
+          cargo test --locked -p agentrix-worker --features otel
       - name: Run real multi-process worker control-plane acceptance
         run: cargo test --locked -p agentrix-coordinator --features test-support --test worker_process_acceptance -- --ignored --test-threads=1
       - name: Install Python for cross-language acceptance

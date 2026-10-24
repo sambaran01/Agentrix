@@ -738,3 +738,47 @@ the ephemeral client it creates; injected clients remain caller-owned.
 
 Retrieval capture uses schema v3 fault metadata while retaining v1/v2 reader
 support. Strict replay uses the existing sequential managed-interaction cursor.
+
+## M4.5 observability inspection (acceptance in progress)
+
+The coordinator exposes bounded inspection routes using the existing
+loopback-only, unauthenticated workflow-read boundary. They do not broaden the
+network bind policy:
+
+- `GET /v1/workflows/{id}/timeline?limit=50&offset=0` returns a stable merge of
+  persisted workflow events, attempt records, and diagnostic spans.
+- `GET /v1/workflows/{id}/trace?limit=50&offset=0` returns diagnostic span
+  summaries only.
+- `GET /v1/workflows/{id}/metrics` returns per-workflow counts and means;
+  unavailable timing values remain `null`, not fabricated zeroes.
+- `GET /v1/workflows/{id}/explain` returns a deterministic reason backed by
+  persisted events, attempts, or diagnostics, or `insufficient_evidence`.
+- `GET /v1/workers?limit=50&offset=0` and
+  `GET /v1/workers/{id}` provide authenticated worker inspection, including
+  registration generation, capabilities, lease state, and active attempt
+  count. The count is `null` in older additive responses when absent.
+- `POST /v1/workers/{id}/diagnostics` requires worker authentication and binds
+  each batch to its current generation, step attempt, fence, and operation ID.
+
+Pages default to 50 records; existing page validation bounds the maximum.
+Diagnostic summaries carry `recorded_at` from PostgreSQL ingestion. Their
+`occurred_at` is null because the current client event does not carry a
+verified occurrence timestamp. Workflow events and attempts retain their
+persisted timestamps. Trace and timeline responses include completeness status,
+reason codes, and known limitations. Reason codes distinguish no attempts,
+no diagnostic spans, attempt/root coverage mismatches, worker-reported
+incomplete capture, unknown capture completeness, and reported dropped events.
+Known limitations explicitly identify facts the schema cannot establish:
+exporter health, process death from lease expiry, unmanaged operation coverage,
+distributed-recording linkage, and operation occurrence time versus database
+receipt time. These response fields are additive and may be absent in older
+responses. `complete` means all known attempts have attempt-root summaries,
+each persisted batch reported capture complete, and no dropped count was
+recorded. It is scoped to supported instrumentation and does not prove
+arbitrary graph-node, network, or unmanaged-call coverage. Missing evidence is
+never inferred as a successful operation. Retention defaults to 30 days and
+deletes diagnostic spans only, in bounded batches; authoritative events and
+effect evidence are not subject to this cleanup. Worker draining is not
+implemented because the current protocol has no durable, versioned claim-pause
+state. `operation_ref` is a one-way fingerprint, not the raw operation key.
+See `docs/M4_OBSERVABILITY_ACCEPTANCE.md` for acceptance status.

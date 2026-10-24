@@ -10,6 +10,7 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from agentrix.adapters.context import AgentOutput, ExecutionContext
+from agentrix.integrations.langchain import make_diagnostic_callback_handler
 from agentrix.scenarios.models import JsonObject
 from agentrix.simulation.tools import ToolRegistry
 
@@ -131,10 +132,32 @@ class LangGraphAgent:
         state = copy.deepcopy(self._initial_state)
         state.update(copy.deepcopy(dict(mapped_input)))
         config = copy.deepcopy(self._config) or None
+        if context.diagnostics is not None:
+            config = dict(config or {})
+            callbacks = config.get("callbacks")
+            if isinstance(callbacks, Sequence) and not isinstance(callbacks, str):
+                callback_list = list(callbacks)
+            elif callbacks is None:
+                callback_list = []
+            else:
+                callback_list = [callbacks]
+            callback_list.append(
+                make_diagnostic_callback_handler(
+                    context.diagnostics, framework="langgraph"
+                )
+            )
+            config["callbacks"] = callback_list
         graph_call = cast(
             Callable[..., Awaitable[object]], cast(Any, self._graph).ainvoke
         )
-        output = await graph_call(state, config=config, context=context)
+        try:
+            output = await graph_call(state, config=config, context=context)
+        finally:
+            callbacks = (config or {}).get("callbacks", ())
+            for callback in callbacks if isinstance(callbacks, Sequence) else ():
+                flush = getattr(callback, "flush", None)
+                if callable(flush):
+                    flush()
         mapped_output = (
             output if self._output_mapper is None else self._output_mapper(output)
         )

@@ -52,6 +52,34 @@ class RagGraphState(TypedDict, total=False):
     answer: str
 
 
+class DiagnosticCollector:
+    def __init__(self) -> None:
+        self.spans: list[dict[str, object]] = []
+
+    def record(
+        self,
+        operation: str,
+        target: str | None,
+        *,
+        success: bool,
+        duration_ms: int | None = None,
+        error_category: str | None = None,
+        parent_span_id: str | None = None,
+        **_ignored: object,
+    ) -> None:
+        self.spans.append(
+            {
+                "operation": operation,
+                "target": target,
+                "success": success,
+                "duration_ms": duration_ms,
+                "error_category": error_category,
+                "span_id": _ignored.get("span_id"),
+                "parent_span_id": parent_span_id,
+            }
+        )
+
+
 def _scenario(
     agent_name: str,
     *,
@@ -882,3 +910,38 @@ def test_unmanaged_graph_exception_is_classified_as_agent_error() -> None:
     assert result.status is RunStatus.ERROR
     assert result.error is not None and result.error.code == "agent_exception"
     assert "private graph detail" not in result.error.message
+
+
+def test_langgraph_records_actual_node_callbacks() -> None:
+    class State(TypedDict, total=False):
+        count: int
+
+    async def increment(state: State) -> dict[str, int]:
+        return {"count": state["count"] + 1}
+
+    builder = StateGraph(State)
+    builder.add_node("increment", increment)
+    builder.add_edge(START, "increment")
+    builder.add_edge("increment", END)
+    diagnostics = DiagnosticCollector()
+    context = ExecutionContext(
+        run_id="langgraph-node-trace",
+        agent_name="node-trace",
+        diagnostics=diagnostics,
+    )
+
+    output = asyncio.run(
+        LangGraphAgent("node-trace", builder.compile())({"count": 4}, context)
+    )
+
+    assert output == {"count": 5}
+    node_spans = [
+        span for span in diagnostics.spans if span["operation"] == "graph_node"
+    ]
+    assert len(node_spans) == 1
+    assert node_spans[0]["target"] == "increment"
+    assert node_spans[0]["success"] is True
+    graph_span = next(
+        span for span in diagnostics.spans if span["operation"] == "graph"
+    )
+    assert node_spans[0]["parent_span_id"] == graph_span["span_id"]

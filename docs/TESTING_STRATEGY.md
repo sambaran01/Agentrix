@@ -318,3 +318,15 @@ This exception does not make the audit clean or approve the release risk. The
 blocked until patched versions are available or a human explicitly accepts a
 scoped risk. Re-run the audit against the lockfile before release and remove
 the exception when the advisories are resolved.
+
+## M4.5 observability evidence
+
+Focused tests validate trace context, node/callback span ancestry, bounded
+diagnostic DTOs, authenticated attempt-bound ingestion, exact retry
+idempotency/conflict rejection, timeline ordering and provenance, per-workflow
+metrics, retention, and Python SDK/CLI parsing. PostgreSQL integration tests
+use a disposable database. The acceptance record distinguishes unit and DB
+evidence from independent-process coverage. The required full mixed-worker
+matrix, real OTLP outage process run, and performance measurements remain
+blockers; they are not treated as implicit passes. Exact commands and current
+results are recorded in `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.

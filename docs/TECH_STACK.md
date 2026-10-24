@@ -27,7 +27,7 @@
 | LangChain Core / LangGraph | Optional Python adapters (`langchain`, `langgraph` extras) | M2.4 / M4.3 | Existing local integrations plus trusted, locally constructed remote handler wrappers; no mandatory framework dependency |
 | tonic / Prost | Optional future Rust RPC | M3+ only if justified | Adopt only for demonstrated protocol requirements |
 | cargo test / cargo fmt / cargo clippy | Rust tests, formatting, linting | M3.1 | Rust quality gates begin with the Rust workspace |
-| OpenTelemetry | Python/Rust traces and metrics | M5 | Cross-component observability |
+| OpenTelemetry SDK/exporters | Optional Python/Rust external trace export | M4.5 in progress | Optional OTLP exporter and payload-free spans exist; external collector outage/process behavior remains to be acceptance-tested |
 | React/TypeScript/Vite | Local dashboard | M5 | Browser debugging experience |
 | Tailwind/shadcn/ui | UI implementation | M5 | Consistent components |
 | React Flow | DAG visualization | M5 | Workflow graph |
@@ -51,3 +51,11 @@ for the read-only adapter and requires a caller-provisioned PostgreSQL vector
 extension. The rag extra contains the local fixture/evaluation surface and
 does not require a cloud model or vector service. None is a core dependency,
 and none replaces the Rust coordinator database.
+
+## M4.5 observability status
+Rust `tracing` remains the logging foundation; optional OpenTelemetry SDKs
+bridge Rust tracing and Python spans to OTLP. External export is disabled by
+default. PostgreSQL persists bounded diagnostic summaries separately from
+authoritative events, with indexed retention. Framework callbacks cover only
+observed APIs, not arbitrary internal or unmanaged operations. Do not equate a
+diagnostic trace with an M2 replay recording or universal execution coverage.

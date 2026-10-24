@@ -82,6 +82,14 @@ class CoordinatorProtocolError(DurableError):
         super().__init__("Coordinator returned an invalid or oversized response.")
 
 
+class WorkerInspectionAuthError(DurableError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Worker inspection requires AGENTRIX_WORKER_AUTH_TOKEN or an "
+            "explicit worker_auth_token."
+        )
+
+
 class WorkflowWaitTimeoutError(DurableError):
     def __init__(self, timeout: float, last_workflow: DurableWorkflow | None) -> None:
         self.timeout = timeout

@@ -23,10 +23,10 @@ use agentrix_core::{
     retry::{ExternalOperationStatus, RetryPolicy},
 };
 use agentrix_protocol::worker::{
-    StepLeaseHeartbeatRequest, StepLeaseHeartbeatResponse, TaskAssignment, TaskClaimRequest,
-    TaskClaimResponse, TaskResultAcknowledgement, TaskResultOutcome, TaskResultSubmission,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerLifecycleEvent, WorkerProtocolVersion,
-    WorkerRecord, WorkerRegisterRequest, WorkerRegistrationResponse,
+    DiagnosticSpanBatch, StepLeaseHeartbeatRequest, StepLeaseHeartbeatResponse, TaskAssignment,
+    TaskClaimRequest, TaskClaimResponse, TaskResultAcknowledgement, TaskResultOutcome,
+    TaskResultSubmission, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerLifecycleEvent,
+    WorkerProtocolVersion, WorkerRecord, WorkerRegisterRequest, WorkerRegistrationResponse,
 };
 
 use crate::{
@@ -35,8 +35,9 @@ use crate::{
     execution::{ExecutionConfig, StepHandlerRegistry, WorkerReadiness},
     health,
     persistence::{
-        ExternalOperationRecord, PersistenceError, RemoteTaskContext, StepCreate, StepRecord,
-        WorkflowCreate, WorkflowEvent, WorkflowRecord, WorkflowRepository,
+        DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError, RemoteTaskContext,
+        StepCreate, StepRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
+        WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository,
     },
     worker_auth::WorkerCredential,
     worker_registry::{WorkerRegistry, WorkerRegistryError},
@@ -140,7 +141,11 @@ fn build_router_internal(
             "/v1/workflows/{id}/steps/{step_id}/resolve",
             post(resolve_external_operation),
         )
-        .route("/v1/workflows/{id}/events", get(list_events));
+        .route("/v1/workflows/{id}/events", get(list_events))
+        .route("/v1/workflows/{id}/timeline", get(workflow_timeline))
+        .route("/v1/workflows/{id}/trace", get(workflow_trace))
+        .route("/v1/workflows/{id}/metrics", get(workflow_metrics))
+        .route("/v1/workflows/{id}/explain", get(explain_workflow));
 
     if let Some(credential) = state.worker_auth.clone() {
         let worker_routes = Router::new()
@@ -161,6 +166,7 @@ fn build_router_internal(
                 "/v1/workers/{id}/tasks/{attempt_id}/result",
                 post(submit_remote_result),
             )
+            .route("/v1/workers/{id}/diagnostics", post(ingest_diagnostics))
             .route("/v1/workers/{id}/events", get(list_worker_events))
             .with_state(state.clone())
             .layer(middleware::from_fn_with_state(
@@ -401,6 +407,12 @@ async fn claim_remote_task(
                     )
                     .map_err(|_| ApiError::internal())?,
                     retry_policy: claim.retry_policy,
+                    trace_id: claim.workflow_run_id.as_uuid().simple().to_string(),
+                    traceparent: Some(format!(
+                        "00-{}-{}-01",
+                        claim.workflow_run_id.as_uuid().simple(),
+                        &claim.attempt_id.simple().to_string()[..16]
+                    )),
                 }),
             }))
         }
@@ -529,6 +541,34 @@ async fn submit_remote_result(
     let acknowledgement =
         serde_json::from_value(acknowledgement).map_err(|_| ApiError::internal())?;
     Ok(Json(acknowledgement))
+}
+
+#[derive(Serialize)]
+struct DiagnosticAcknowledgement {
+    accepted: bool,
+    stored: usize,
+}
+
+async fn ingest_diagnostics(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+    payload: Result<Json<DiagnosticSpanBatch>, JsonRejection>,
+) -> Result<Json<DiagnosticAcknowledgement>, ApiError> {
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(batch) = payload.map_err(|_| ApiError::BadRequest)?;
+    batch.validate().map_err(|_| ApiError::BadRequest)?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let stored = required_repository(&state)?
+        .record_diagnostic_spans(worker_id, registry.authentication_fingerprint(), batch)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(DiagnosticAcknowledgement {
+        accepted: true,
+        stored,
+    }))
 }
 
 fn ensure_remote_execution(state: &AppState) -> Result<(), ApiError> {
@@ -812,6 +852,292 @@ async fn list_events(
         .await
         .map_err(ApiError::Persistence)?;
     Ok(Json(records))
+}
+
+#[derive(Serialize)]
+struct TimelinePage {
+    workflow_id: RunId,
+    trace_id: String,
+    entries: Vec<TimelineRecord>,
+    limit: i64,
+    offset: i64,
+    diagnostic_status: &'static str,
+    diagnostic_reason_codes: Vec<&'static str>,
+    diagnostic_known_limitations: Vec<&'static str>,
+}
+
+async fn workflow_timeline(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<TimelinePage>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    if query.after_sequence.is_some() {
+        return Err(ApiError::Persistence(PersistenceError::InvalidPagination));
+    }
+    let id = parse_run_id(&raw_id)?;
+    let repository = required_repository(&state)?;
+    repository
+        .get_workflow(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let entries = repository
+        .workflow_timeline(id, limit, offset)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let diagnostic_status = repository
+        .diagnostic_trace_completeness(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(TimelinePage {
+        workflow_id: id,
+        trace_id: id.as_uuid().simple().to_string(),
+        entries,
+        limit,
+        offset,
+        diagnostic_status: diagnostic_status.status,
+        diagnostic_reason_codes: diagnostic_status.reason_codes,
+        diagnostic_known_limitations: diagnostic_status.known_limitations,
+    }))
+}
+
+#[derive(Serialize)]
+struct TracePage {
+    workflow_id: RunId,
+    trace_id: String,
+    spans: Vec<DiagnosticSpanRecord>,
+    limit: i64,
+    offset: i64,
+    status: &'static str,
+    reason_codes: Vec<&'static str>,
+    known_limitations: Vec<&'static str>,
+}
+
+async fn workflow_trace(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<TracePage>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    if query.after_sequence.is_some() {
+        return Err(ApiError::Persistence(PersistenceError::InvalidPagination));
+    }
+    let id = parse_run_id(&raw_id)?;
+    let repository = required_repository(&state)?;
+    repository
+        .get_workflow(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let spans = repository
+        .list_diagnostic_spans(id, limit, offset)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let completeness = repository
+        .diagnostic_trace_completeness(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(TracePage {
+        workflow_id: id,
+        trace_id: id.as_uuid().simple().to_string(),
+        spans,
+        limit,
+        offset,
+        status: completeness.status,
+        reason_codes: completeness.reason_codes,
+        known_limitations: completeness.known_limitations,
+    }))
+}
+
+#[derive(Serialize)]
+struct MetricsResponse {
+    workflow_id: RunId,
+    aggregation_scope: &'static str,
+    definitions: &'static str,
+    metrics: WorkflowMetricsRecord,
+}
+
+async fn workflow_metrics(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<MetricsResponse>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let id = parse_run_id(&raw_id)?;
+    let metrics = required_repository(&state)?
+        .workflow_metrics(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(MetricsResponse {
+        workflow_id: id,
+        aggregation_scope: "one_workflow",
+        definitions: "Counts are per workflow; mean durations use observed attempts or persisted diagnostic spans only. Missing diagnostics are not zero-latency observations.",
+        metrics,
+    }))
+}
+
+#[derive(Serialize)]
+struct FailureExplanation {
+    workflow_id: RunId,
+    status: String,
+    reason_code: String,
+    message: String,
+    evidence_status: &'static str,
+    evidence_ids: Vec<uuid::Uuid>,
+}
+
+async fn explain_workflow(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<FailureExplanation>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let id = parse_run_id(&raw_id)?;
+    let record = required_repository(&state)?
+        .get_workflow(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let latest = required_repository(&state)?
+        .latest_event(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let latest_attempt = required_repository(&state)?
+        .latest_attempt(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let latest_diagnostic_failure = required_repository(&state)?
+        .latest_diagnostic_failure(id, latest_attempt.as_ref().map(|attempt| attempt.id))
+        .await
+        .map_err(ApiError::Persistence)?;
+    let (reason_code, message) = match record.status.as_str() {
+        "COMPLETED" => ("workflow_completed", "The persisted workflow completed."),
+        "CANCELLED" => (
+            "workflow_cancelled",
+            "The persisted workflow was cancelled.",
+        ),
+        "NEEDS_ATTENTION" => (
+            "external_effect_ambiguous",
+            "The workflow is blocked pending resolution of an external outcome.",
+        ),
+        "FAILED"
+            if latest_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.lease_lost_at.is_some()) =>
+        {
+            (
+                "step_lease_expired",
+                "The latest persisted attempt lost its execution lease.",
+            )
+        }
+        "FAILED"
+            if latest_attempt.as_ref().is_some_and(|attempt| {
+                attempt.retry_decision == Some(agentrix_core::retry::RetryDecision::Exhausted)
+            }) =>
+        {
+            (
+                "retry_exhausted",
+                "The persisted attempt history shows that the retry budget was exhausted.",
+            )
+        }
+        "FAILED"
+            if latest_diagnostic_failure.as_ref().is_some_and(|span| {
+                span.operation == "retrieval"
+                    && matches!(
+                        span.error_category.as_deref(),
+                        Some("timeout" | "retrieval_timeout")
+                    )
+            }) =>
+        {
+            (
+                "retrieval_timeout",
+                "A persisted retrieval diagnostic for the latest attempt reported a timeout.",
+            )
+        }
+        "FAILED"
+            if latest_diagnostic_failure.as_ref().is_some_and(|span| {
+                span.operation == "evaluation"
+                    && matches!(
+                        span.error_category.as_deref(),
+                        Some("citation_validation" | "citation_validation_failed")
+                    )
+            }) =>
+        {
+            (
+                "citation_validation_failed",
+                "A persisted evaluation diagnostic for the latest attempt reported citation validation failure.",
+            )
+        }
+        "FAILED"
+            if latest_attempt.as_ref().is_some_and(|attempt| {
+                attempt.status == agentrix_core::workflow::AttemptStatus::TimedOut
+            }) =>
+        {
+            (
+                "handler_timeout",
+                "The latest persisted handler attempt timed out.",
+            )
+        }
+        "FAILED"
+            if latest_attempt.as_ref().is_some_and(|attempt| {
+                attempt.status == agentrix_core::workflow::AttemptStatus::Failed
+            }) =>
+        {
+            (
+                if record.error_code.as_deref() == Some("handler_error") {
+                    "handler_exception"
+                } else {
+                    "handler_failed"
+                },
+                "The latest persisted handler attempt failed; raw exception details are intentionally unavailable.",
+            )
+        }
+        "FAILED" => (
+            "insufficient_evidence",
+            "The workflow failed, but persisted evidence does not identify a specific cause.",
+        ),
+        _ => (
+            "workflow_in_progress",
+            "The workflow has not reached a terminal status.",
+        ),
+    };
+    let mut evidence_ids = latest_attempt
+        .as_ref()
+        .filter(|_| {
+            record.status.as_str() == "FAILED" || record.status.as_str() == "NEEDS_ATTENTION"
+        })
+        .map(|attempt| vec![attempt.id])
+        .unwrap_or_default();
+    evidence_ids.extend(
+        latest
+            .as_ref()
+            .filter(|event| event.new_status.as_deref() == Some(record.status.as_str()))
+            .map(|event| vec![event.id])
+            .unwrap_or_default(),
+    );
+    evidence_ids.extend(
+        latest_diagnostic_failure
+            .as_ref()
+            .map(|span| vec![span.event_id])
+            .unwrap_or_default(),
+    );
+    evidence_ids.sort_unstable();
+    evidence_ids.dedup();
+    let evidence_status = if reason_code == "insufficient_evidence" || evidence_ids.is_empty() {
+        "insufficient"
+    } else {
+        "sufficient"
+    };
+    Ok(Json(FailureExplanation {
+        workflow_id: id,
+        status: record.status.as_str().to_owned(),
+        reason_code: reason_code.to_owned(),
+        message: message.to_owned(),
+        evidence_status,
+        evidence_ids,
+    }))
 }
 
 async fn cancel_workflow(

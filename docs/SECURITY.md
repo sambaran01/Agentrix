@@ -378,3 +378,28 @@ resistance. Strict replay blocks managed retrieval calls from contacting
 configured stores, but does not sandbox trusted agent code or prevent direct
 network access outside the managed boundary. RAG reports contain metric and
 check evidence, not raw answer/document text.
+
+## M4.5 diagnostic telemetry boundary
+
+Diagnostic span ingestion is authenticated with the existing worker credential
+and is bound transactionally to the active registration generation and exact
+attempt fence. Span attributes are a closed, bounded schema: no prompt,
+completion, retrieved text, tool arguments/results, credentials, or raw
+operation key are accepted. The database stores only a one-way fingerprint of
+the stable operation identity. Diagnostic writes cannot mutate authoritative
+workflow events or result state. Read-only timeline/trace/metrics/explanation
+routes reuse the existing unauthenticated loopback-only workflow inspection
+boundary; they must not be exposed through a remote bind without a separate
+authentication design.
+
+This implementation does not provide cryptographic artifact integrity or
+comprehensive PII detection. OTLP export is optional and disabled by default;
+the operator controls exporter endpoint and network security. Exported
+attributes are allowlisted and do not include prompts, completions, documents,
+tool arguments, or credentials by default. Diagnostic rows have a configurable
+30-day default retention period and bounded cleanup, but backups and database
+storage policy remain operator responsibilities. `complete` is scoped to
+instrumented capture reports and is not proof of arbitrary trace coverage.
+Trace identifiers are correlation values, never credentials.
+The M4.4 Chroma advisories remain unresolved and release-security blocked; this
+work does not accept that risk. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.

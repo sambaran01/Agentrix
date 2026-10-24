@@ -46,19 +46,19 @@
 **Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency; the Python SDK submits and inspects supported Rust-handler workflows without claiming Python callable execution. Local M3.6 evidence, residual limitations, and release gates are in [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 
-## M4 — Distributed workers and RAG reliability [IN PROGRESS; M4.1–M4.4 COMPLETE LOCALLY; M4.4 RELEASE SECURITY BLOCKED; HOSTED CI PENDING]
+## M4 — Distributed workers, RAG reliability, and observability [IN PROGRESS; M4.1–M4.4 COMPLETE LOCALLY; M4.4 RELEASE SECURITY BLOCKED; M4.5 ACCEPTANCE INCOMPLETE; HOSTED CI PENDING]
 **Tasks:**
 - [x] M4.1 Authenticated worker registration, capability advertisement, heartbeats, registration leases, expiry, and lifecycle inspection. Local Rust/PostgreSQL tests and real two-worker/coordinator process acceptance pass; hosted CI remains pending. No task claiming or remote execution is implemented.
 - [x] M4.2 Remote Rust task claiming, capability-aware dispatch, independent worker execution, fenced result submission, durable duplicate-result acknowledgements, and crash/restart recovery. Local PostgreSQL and multi-process acceptance passed; hosted CI remains unverified.
 - [x] M4.3 Distributed Python workers for explicitly allowlisted pure handlers, with optional LangGraph/LangChain adapters. Local verification passed: Rust checks (138 passed, 2 ignored), Python suite (339 passed), seven real PostgreSQL/Python process E2E tests, and two Rust worker-process acceptance tests; hosted CI remains pending.
 - [x] M4.4 RAG reliability, optional Chroma/Qdrant/pgvector adapters, deterministic retrieval faults, retrieval/answer evaluation, and RAG regressions. Local acceptance passed: real pgvector on disposable PostgreSQL, Chroma/Qdrant local integrations, distributed Python-worker RAG fault matrix, full Rust workspace, and Python suite. Four unresolved Chroma advisories block release without human risk acceptance; hosted CI remains unverified. Evidence: [M4 RAG acceptance](docs/M4_RAG_ACCEPTANCE.md).
-- [ ] M4.5 Observability. NOT STARTED.
+- [ ] M4.5 Distributed observability, trace/timeline APIs, SDK/CLI inspection, and operational diagnostics. Core work is implemented locally: optional OTLP export, attempt-bound summaries, framework callback summaries, retention, worker inspection, metrics, and explanations. Scoped OTLP export and outage process checks pass; acceptance remains incomplete pending the full mixed-worker matrix and reproducible disabled/local/OTLP performance baseline. Locked installs pass; the unresolved dependency advisories remain separately release-blocking. See [M4 observability acceptance](docs/M4_OBSERVABILITY_ACCEPTANCE.md).
 - [ ] M4.6 Release hardening. NOT STARTED.
 **Exit:** Supported real adapters and offline RAG examples pass; retrieval faults and metrics are deterministic; required evidence is explicit; distributed worker RAG passes against isolated PostgreSQL; optional pgvector integration is verified or explicitly excluded from supported acceptance.
 **Risks:** retrieved text is untrusted; score meaning varies by provider; adapter integrations and worker execution do not provide network isolation or semantic truth guarantees; the optional locked Chroma dependency has four unpatched advisory IDs. CI has a narrow visible audit exception, not a clean audit or accepted risk. **Deferred:** policy/approval enforcement previously listed under M4.4–M4.5 is not implemented by the RAG milestone.
 
-## M5 — Observability and developer studio [NOT STARTED]
-**Tasks:** OpenTelemetry instrumentation; Rust query APIs; React/TypeScript/Vite dashboard; timelines; DAG; event/effect inspection; replay diff; run metrics and cost estimates.
+## M5 — Developer studio [NOT STARTED]
+**Tasks:** React/TypeScript/Vite dashboard; DAG; replay diff; run metrics and cost estimates, built on verified M4 observability APIs.
 **Exit:** Every UI metric backed by stored run data; failure traced to event/effect; loopback-only default.
 **Risks:** sensitive trace data; misleading cost estimates.
 

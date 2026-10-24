@@ -124,11 +124,30 @@ def test_task_assignment_preserves_missing_input_versus_json_null() -> None:
         }
     )
     explicit_null = TaskAssignment.model_validate({**base, "input": None})
+    traced = TaskAssignment.model_validate(
+        {
+            **base,
+            "trace_id": "c0e5f34f444f4e85b2b9d31a433a19a5",
+            "traceparent": "00-c0e5f34f444f4e85b2b9d31a433a19a5-c0e5f34f444f4e85-01",
+        }
+    )
 
     assert not missing.has_input
     assert legacy_assignment.lease_heartbeat_interval_ms == 1000
     assert explicit_null.has_input
     assert explicit_null.input is None
+    assert traced.effective_trace_id == "c0e5f34f444f4e85b2b9d31a433a19a5"
+    assert traced.effective_attempt_span_id == "c0e5f34f444f4e85"
+    with pytest.raises(ValidationError):
+        TaskAssignment.model_validate(
+            {
+                **base,
+                "trace_id": "c0e5f34f444f4e85b2b9d31a433a19a5",
+                "traceparent": (
+                    "00-00000000000000000000000000000000-c0e5f34f444f4e85-01"
+                ),
+            }
+        )
 
 
 def test_protocol_models_reject_invalid_versions_features_and_bounds() -> None:

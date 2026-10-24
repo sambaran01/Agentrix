@@ -9,6 +9,7 @@ import random
 import signal
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
+from time import monotonic_ns
 from typing import Any
 from uuid import uuid4
 
@@ -22,8 +23,10 @@ except ImportError:
     ) from None
 
 from agentrix.durable.models import ErrorCategory
+from agentrix.telemetry import Telemetry, configure_telemetry
 
 from .config import WorkerConfig
+from .diagnostics import DiagnosticRecorder, elapsed_milliseconds
 from .errors import (
     UnknownWorkerHandlerError,
     WorkerAuthenticationError,
@@ -36,6 +39,7 @@ from .protocol import (
     MAX_REMOTE_RESULT_BYTES,
     AssignedTask,
     CoordinatorErrorEnvelope,
+    DiagnosticSpanBatch,
     FailedOutcome,
     LostLease,
     NoWorkAvailable,
@@ -99,6 +103,7 @@ class Worker:
         self._registration: WorkerRegistrationResponse | None = None
         self._sequence = 0
         self._heartbeat_failure: WorkerError | None = None
+        self._telemetry: Telemetry | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -131,9 +136,18 @@ class Worker:
 
     async def run_async(self) -> None:
         try:
+            self._telemetry = configure_telemetry()
+        except (RuntimeError, ValueError) as error:
+            raise WorkerProtocolError(
+                "OpenTelemetry configuration is invalid"
+            ) from error
+        try:
             await self._run_loop()
         finally:
             self.registry.close()
+            if self._telemetry is not None:
+                await self._telemetry.shutdown(self.config.shutdown_timeout)
+                self._telemetry = None
 
     async def _run_loop(self) -> None:
         limits = httpx.Limits(
@@ -349,16 +363,29 @@ class Worker:
         except WorkerError:
             return
 
+        diagnostics = DiagnosticRecorder(
+            assignment,
+            registration_generation=registration.registration_generation,
+            telemetry=self._telemetry,
+        )
         if assignment.retry_policy.handler_safety != "PURE":
-            await self._submit_result(
-                client,
-                assignment,
-                FailedOutcome(
-                    outcome="failed",
-                    error_code="unsupported_safety",
-                    category=ErrorCategory.VALIDATION,
-                ),
+            diagnostics.add_attempt(
+                success=False,
+                duration_ms=0,
+                error_category="unsupported_safety",
             )
+            try:
+                await self._submit_result(
+                    client,
+                    assignment,
+                    FailedOutcome(
+                        outcome="failed",
+                        error_code="unsupported_safety",
+                        category=ErrorCategory.VALIDATION,
+                    ),
+                )
+            finally:
+                await self._submit_diagnostics(client, diagnostics)
             return
 
         cancellation = asyncio.Event()
@@ -374,11 +401,13 @@ class Worker:
             worker_id=assignment.worker_id,
             has_input=assignment.has_input,
             cancellation=cancellation,
+            diagnostics=diagnostics,
         )
         heartbeat = asyncio.create_task(
             self._step_heartbeat_loop(client, assignment, cancellation)
         )
         outcome: SucceededOutcome | FailedOutcome | None = None
+        started_ns = monotonic_ns()
         try:
             remaining = max(
                 0.0,
@@ -399,8 +428,9 @@ class Worker:
                 timeout=remaining,
             )
             if cancellation.is_set():
-                return
-            outcome = SucceededOutcome(outcome="succeeded", output=output)
+                outcome = None
+            else:
+                outcome = SucceededOutcome(outcome="succeeded", output=output)
         except asyncio.CancelledError:
             cancellation.set()
             raise
@@ -425,7 +455,6 @@ class Worker:
             )
         except WorkerError:
             cancellation.set()
-            return
         except Exception:
             outcome = FailedOutcome(
                 outcome="failed",
@@ -436,8 +465,46 @@ class Worker:
             cancellation.set()
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+            error_category = None
+            if isinstance(outcome, FailedOutcome):
+                error_category = outcome.error_code
+            diagnostics.add_attempt(
+                success=isinstance(outcome, SucceededOutcome),
+                duration_ms=elapsed_milliseconds(started_ns),
+                error_category=error_category
+                or ("cancelled" if outcome is None else None),
+                cancelled=outcome is None,
+            )
+            if outcome is None:
+                await self._submit_diagnostics(client, diagnostics)
         if outcome is not None:
-            await self._submit_result(client, assignment, outcome)
+            try:
+                await self._submit_result(client, assignment, outcome)
+            finally:
+                await self._submit_diagnostics(client, diagnostics)
+
+    async def _submit_diagnostics(
+        self, client: httpx.AsyncClient, diagnostics: DiagnosticRecorder
+    ) -> None:
+        batch: DiagnosticSpanBatch | None = diagnostics.batch()
+        if batch is None:
+            return
+        registration = self._registration
+        if registration is None:
+            return
+        try:
+            await self._request(
+                client,
+                "POST",
+                f"/v1/workers/{registration.worker_id}/diagnostics",
+                batch.model_dump(mode="json"),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.warning(
+                "diagnostic spans were not persisted; workflow execution is unaffected"
+            )
 
     async def _step_heartbeat_loop(
         self,

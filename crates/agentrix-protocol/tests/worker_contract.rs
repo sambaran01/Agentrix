@@ -2,8 +2,9 @@ use std::str::FromStr;
 
 use agentrix_core::WorkerId;
 use agentrix_protocol::worker::{
-    TaskClaimRequest, TaskResultSubmission, WorkerCapabilities, WorkerFeature, WorkerInstanceId,
-    WorkerLifecycleStatus, WorkerProtocolVersion, WorkerRegisterRequest, WorkerRuntime,
+    DiagnosticSpanBatch, TaskClaimRequest, TaskResultSubmission, WorkerCapabilities, WorkerFeature,
+    WorkerInstanceId, WorkerLifecycleStatus, WorkerProtocolVersion, WorkerRegisterRequest,
+    WorkerRuntime,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -179,4 +180,40 @@ fn registration_requires_a_typed_worker_id() {
     });
     assert!(serde_json::from_value::<WorkerRegisterRequest>(invalid).is_err());
     let _ = WorkerId::new();
+}
+
+#[test]
+fn diagnostic_span_contract_is_bounded_and_attempt_correlated() {
+    let workflow_id = "c0e5f34f-444f-4e85-b2b9-d31a433a19a5";
+    let batch: DiagnosticSpanBatch = serde_json::from_value(json!({
+        "protocol_version": "worker-protocol/v1",
+        "registration_generation": 2,
+        "dropped_count": 1,
+        "spans": [{
+            "event_id": "f0e5f34f-444f-4e85-b2b9-d31a433a19a4",
+            "workflow_id": workflow_id,
+            "step_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a6",
+            "attempt_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a7",
+            "operation_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a8",
+            "registration_generation": 2,
+            "fencing_token": 3,
+            "trace_id": "c0e5f34f444f4e85b2b9d31a433a19a5",
+            "span_id": "c0e5f34f444f4e85",
+            "sequence": 1,
+            "operation": "attempt",
+            "target": "python.agent.echo",
+            "status": "ok",
+            "fault_injected": false
+        }]
+    }))
+    .unwrap();
+    assert!(batch.validate().is_ok());
+    let encoded = serde_json::to_value(&batch).unwrap();
+    assert_eq!(encoded["spans"][0]["operation"], "attempt");
+    assert_eq!(encoded["dropped_count"], 1);
+
+    let mut invalid = encoded;
+    invalid["spans"][0]["trace_id"] = json!("00000000000000000000000000000000");
+    let invalid: DiagnosticSpanBatch = serde_json::from_value(invalid).unwrap();
+    assert!(invalid.validate().is_err());
 }

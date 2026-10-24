@@ -35,8 +35,8 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
-| M4 | Distributed worker control plane and RAG reliability | M4.1–M4.3 complete locally; M4.4 implemented locally but real pgvector/distributed acceptance incomplete; M4.5–M4.6 not started |
-| M5 | OpenTelemetry and React dashboard | Not started |
+| M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.4 complete locally; M4.4 release-security blocked by unresolved Chroma advisories; M4.5 partial and acceptance incomplete; M4.6 not started |
+| M5 | Developer studio | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
@@ -734,6 +734,25 @@ Local M4.4.1 acceptance evidence and the current release/security status are
 tracked in [`docs/M4_RAG_ACCEPTANCE.md`](docs/M4_RAG_ACCEPTANCE.md).
 Local technical acceptance passes, but release remains security-blocked until
 the advisories are fixed or a human explicitly accepts the documented risk.
+
+## M4.5 observability status
+
+The current M4.5 implementation adds payload-free, attempt-bound diagnostic
+summaries for remote Rust/Python workers, optional Rust/Python OpenTelemetry
+OTLP export, LangGraph node and LangChain callback summaries, diagnostic
+retention, and loopback workflow timeline, trace, metrics, and evidence-based
+explanation APIs. Python SDK and `agentrix durable` commands expose those APIs.
+Diagnostic evidence is separate from append-only workflow events. `complete`
+means the instrumented worker capture reported no drops and all attempts have
+root summaries; it does not guarantee coverage of unmanaged operations. See
+[`docs/M4_OBSERVABILITY_ACCEPTANCE.md`](docs/M4_OBSERVABILITY_ACCEPTANCE.md).
+
+M4.5 is **not technically accepted**: full mixed-worker acceptance, an actual
+OTLP outage process test, and performance measurements remain outstanding.
+Locked installs pass, but the dependency audit still reports four unresolved
+Chroma advisories. LangGraph/LangChain callback coverage is supported for
+instrumented APIs but not arbitrary internal or unmanaged operations. M4.6
+remains not started. The M4.4 Chroma advisory release blocker is unchanged.
 
 For RAG regression reports, call compare_rag_evidence with explicit
 baseline/candidate metrics, answer checks, and fault-recovery evidence, then

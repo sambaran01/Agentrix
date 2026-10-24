@@ -32,13 +32,13 @@ flowchart TD
     API <-->|Authenticated worker-protocol/v1 + task_execution_v1| RustWorker
     Scheduler <-.->|Wake-up and delivery hints only - M6| Redis[(Redis Streams)]
 
-    subgraph Observability[Observability plane - M5]
-        Telemetry[OpenTelemetry traces and metrics]
+    subgraph Observability[Observability plane - M4.5]
+        Telemetry[Attempt-bound diagnostic summaries - partial]
         Dashboard[React and TypeScript developer dashboard]
     end
     Scheduler --> Telemetry
     Worker --> Telemetry
-    Dashboard -->|Read-only query APIs| API
+    Dashboard -->|Read-only query APIs - M5| API
 ```
 
 ## M1 target data flow
@@ -79,7 +79,7 @@ not network isolation.
 - **Service boundary:** coordinator and workers communicate over versioned HTTP/JSON (`worker-protocol/v1`, with additive `task_execution_v1` and `python_execution_v1` negotiation). Workers do not connect directly to PostgreSQL. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
 - **Persistence plane (PostgreSQL):** authoritative workflows, step states, leases, action records, event ordering, checkpoints, and audit. Rust uses transactional SQLx operations; recovery derives from committed database state.
 - **Coordination plane (Redis Streams, M6):** wake-up/delivery hints for distributed workers, never authoritative state. Every delivery must be reconciled against PostgreSQL state and fencing.
-- **Observability plane (M5):** Rust and Python emit OpenTelemetry signals; React/TypeScript dashboard reads actual run/workflow data through Rust query APIs. Telemetry and UI are not workflow truth.
+- **Observability plane (M4.5):** PostgreSQL workflow events/attempts remain authoritative; separate attempt-bound diagnostic summaries feed loopback inspection APIs. Optional OpenTelemetry SDK/exporters provide best-effort export and never participate in state transitions. Telemetry cannot mutate workflow state.
 
 M3.1 establishes the Cargo workspace, typed shared identifiers, and an Axum
 service with configuration, health/version routes, tracing, and bounded
@@ -209,3 +209,17 @@ evidence. They do not establish semantic faithfulness. Distributed Python RAG
 is supported only as a locally registered pure handler using local fixtures;
 M4.3 distributed attempts do not produce M2 recording/replay artifacts, and
 unmanaged network access is not intercepted.
+
+### M4.5 observability boundary (implementation in progress)
+
+The implementation adds an additive PostgreSQL table for bounded, attempt-bound
+diagnostic summaries and loopback timeline/trace/metrics/explanation and worker
+inspection APIs. Workflow events, attempts, leases, and effect evidence remain
+authoritative. Optional OpenTelemetry export is best-effort; worker diagnostic
+summaries remain a separate, authenticated persistence path. Graph and chain
+callbacks cover instrumented framework events, not arbitrary unmanaged work.
+Retention deletes only expired diagnostic spans in bounded batches. Buffered
+diagnostics use database receipt timestamps rather than fabricated occurrence
+times. These records do not make distributed attempts M2-replayable. Full mixed
+process acceptance and performance evidence remain pending; see
+`docs/M4_OBSERVABILITY_ACCEPTANCE.md`.

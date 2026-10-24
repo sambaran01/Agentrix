@@ -53,7 +53,7 @@ Python remains responsible for the SDK, AI agent and LLM integrations, LangGraph
 Compared with the former Go plan, Rust imposes greater ownership/lifetime, async, compile-time, and onboarding complexity and may lengthen implementation cycles; Go can be simpler for teams familiar with its deployment and concurrency model. Rust provides memory-safety and type-system tools, but neither language is automatically faster or more reliable for every workload. Performance, resource use, and operational behavior must be measured in the actual M6 benchmark. Memory safety does not replace authorization, transaction design, idempotency, reconciliation, fencing, or security review.
 
 ### Milestone impact
-M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator and PostgreSQL persistence. M3 starts with sequential Rust handlers; M4.3 adds pure, allowlisted Python handlers over HTTP/JSON. Earlier roadmap text assigned M4.4–M4.6 to permission and approval enforcement; that scope is superseded by ADR-030, which assigns M4.4 to RAG reliability, M4.5 to observability, and M4.6 to release hardening. Permission and approval enforcement is deferred. M5 adds Rust query APIs, OpenTelemetry, and the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
+M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator and PostgreSQL persistence. M3 starts with sequential Rust handlers; M4.3 adds pure, allowlisted Python handlers over HTTP/JSON. Earlier roadmap text assigned M4.4–M4.6 to permission and approval enforcement; that scope is superseded by ADR-030, which assigns M4.4 to RAG reliability, M4.5 to observability, and M4.6 to release hardening. Permission and approval enforcement is deferred. M4.5 owns Rust inspection APIs and optional OpenTelemetry export; M5 adds the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
 
 ## Pending owner decisions
 - Choose license for the fresh repository.
@@ -968,3 +968,78 @@ The dependency audit exits 1 and release is blocked until a patched release is
 available or a human explicitly accepts a scoped risk. Consumers must
 consciously opt into the Chroma extra and evaluate their deployment mode.
 Assessment sources checked 2026-10-24: [OSV PYSEC-2026-311](https://osv.dev/vulnerability/PYSEC-2026-311), [OSV PYSEC-2026-3813](https://osv.dev/vulnerability/PYSEC-2026-3813), [OSV PYSEC-2026-3814](https://osv.dev/vulnerability/PYSEC-2026-3814), [OSV PYSEC-2026-3815](https://osv.dev/vulnerability/PYSEC-2026-3815), [PyPI release history](https://pypi.org/project/chromadb/), and [upstream remediation tracking](https://github.com/chroma-core/chroma/issues/7909).
+
+## ADR-032 — Separate Attempt-Bound Diagnostic Spans from Workflow Events (2026-10-24)
+
+### Status
+Accepted for the partial M4.5 implementation; milestone acceptance remains incomplete.
+
+### Context
+The coordinator already persists authoritative workflow transitions, step
+attempts, leases, retries, and effect evidence. Python and Rust worker
+boundaries expose additional operation timing and error-category information,
+but diagnostic collection must not become a second source of execution truth.
+Distributed attempt artifacts also are not M2 strict-replay recordings.
+
+### Decision
+Store bounded, payload-free diagnostic span summaries in a dedicated additive
+table and ingest them only through the authenticated worker protocol. Verify
+each batch against the active worker generation and exact attempt fencing
+identity; verify its stable operation ID against PostgreSQL, persist only a
+SHA-256 reference fingerprint, and make exact batch retries idempotent. Build
+workflow timelines by merging durable events, attempts, and diagnostic spans
+while labeling their provenance. Diagnostic timestamps from buffered worker
+batches are database receipt times, not asserted operation timestamps. Failed
+diagnostic uploads do not alter execution results.
+
+This decision supersedes only the observability milestone timing in ADR-011:
+OpenTelemetry export and Rust query/inspection APIs belong to M4.5; the M5
+dashboard consumes accepted M4.5 APIs and is not part of this milestone.
+
+### Consequences and limits
+Workflow state remains authoritative and diagnostics can be incomplete or
+absent. At the time of this decision, exporter, callback, and retention work
+were pending. Their current semantics and remaining evidence gaps are recorded
+in ADR-033 and `docs/M4_OBSERVABILITY_ACCEPTANCE.md`. Inspection APIs inherit
+the coordinator's loopback-only unauthenticated read boundary. The unresolved
+Chroma advisories remain release blockers and are not accepted by this
+decision.
+
+### Milestone impact
+At this decision's initial implementation stage, M4.5 remained incomplete while
+framework, exporter, and retention work was pending. ADR-033 and
+`docs/M4_OBSERVABILITY_ACCEPTANCE.md` record the current implementation and
+remaining process/performance evidence. M4.6 remains not started.
+
+## ADR-033 — Keep Telemetry Best-Effort and Completeness Scoped (2026-10-24)
+
+### Status
+Accepted for the M4.5 implementation; operational acceptance remains incomplete.
+
+### Context
+M4.5 adds two observation paths: authenticated attempt-bound summaries stored
+in PostgreSQL for SDK/CLI inspection, and optional OpenTelemetry export. Neither
+path may become an execution dependency or a competing source of state. A
+reported complete trace must not imply arbitrary Python, graph, or network
+operations were observed.
+
+### Decision
+Keep OTLP disabled by default, use bounded batch queues and export deadlines,
+and make flush/export errors diagnostic-only. Attribute allowlists exclude
+prompt, completion, retrieved-document, tool-payload, and credential values by
+default. Diagnostic completeness is `complete` only when every persisted
+attempt has a root summary, all batches reported capture complete, and no
+dropped events were reported; `partial` describes incomplete available
+evidence and `unavailable` means no diagnostic spans remain. The status is
+explicitly scoped to the worker's declared instrumentation. Retention removes
+only bounded batches of diagnostic rows. Worker drain/resume is not exposed
+until a durable claim-pause state can be versioned and serialized with claims.
+
+### Consequences and limits
+Telemetry loss cannot alter workflow outcomes, but an unreachable exporter can
+still create operational visibility gaps. `complete` is not a guarantee of
+complete application tracing. Timeline diagnostic timestamps are receipt
+times unless an occurrence timestamp is verified. There is no performance
+baseline yet; full mixed-worker acceptance and a real OTLP outage run remain
+required. Chroma dependency advisories remain a separate unaccepted release
+security blocker. M4.6 remains not started.
