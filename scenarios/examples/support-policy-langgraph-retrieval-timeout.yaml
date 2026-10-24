@@ -1,0 +1,25 @@
+schema_version: 1
+id: support-policy-langgraph-retrieval-timeout-001
+agent: langgraph-support-policy-rag
+input:
+  query: "Is an unopened item eligible under the current refund policy?"
+  expected_policy_version: v2
+simulation:
+  initial_state: {}
+  faults:
+    - target_type: retriever
+      target: support-policy-corpus
+      occurrence: 1
+      behavior: retrieval_timeout
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: insufficient_evidence
+  - type: final_output
+    path: [citations]
+    equals: []
+  - type: citations_supported
+    path: [citations]
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1

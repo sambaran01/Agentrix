@@ -2,9 +2,9 @@
 
 **Build agents. Break them. Trust them.**
 
-Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and eventually durably executing AI agents**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; a Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; later milestones add permissioned tools and approvals, a local observability UI, and distributed workers.
+Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and durably executing supported AI-agent workflows**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; the Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; M4 adds authenticated distributed workers, while permissioned tools and approvals remain future work.
 
-> **Status: M1–M2, M3.1–M3.6, and M4.1–M4.2 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, explicit external-effect reconciliation, and an authenticated worker control plane. M4.2 adds remote execution only for explicitly registered pure Rust handlers; it does not authorize remote external effects. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+> **Status: M1–M2, M3.1–M3.6, and M4.1–M4.3 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, explicit external-effect reconciliation, and an authenticated worker control plane. M4.2 adds remote execution for explicitly registered pure Rust handlers; M4.3 adds independently running Python workers for coordinator-allowlisted pure handlers. Effectful remote Python handlers remain unsupported. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -24,7 +24,7 @@ A demo agent may succeed under ideal conditions but duplicate a payment after a 
 6. Opt in to recording registered-tool interactions with `agentrix test <scenario.yaml> --record` or `await app.run(scenario, record=True)` (M2.1), then replay with `agentrix replay <recording-id>` (M2.2).
 7. Compare strict replay interactions and output with `agentrix regress <recording-id>` (M2.3); assertion and final-state comparisons remain unavailable.
 8. Optionally adapt a compiled LangGraph graph with `agentrix[langgraph]` (M2.4); graph calls to managed tools use the same simulation, recording, replay, and regression boundary.
-9. Submit supported durable workflows through the optional Python HTTP client to Rust-registered handlers (M3.5); arbitrary Python agents still execute only in the Python local runtime.
+9. Submit supported durable workflows through the optional Python HTTP client (M3.5). M4.3 also allows trusted, locally registered Python handlers to run in independent workers when their `python.*` identifiers are coordinator-allowlisted as pure; this does not make arbitrary local agents durable or authorize external effects.
 
 M1.6 returns a final scenario status and typed invocation outcome, evaluates assertions only against actual run evidence, and persists a redacted, bounded report atomically. M1.7 completes the offline scenario CLI and reproducible refund demonstrations. M2.1 adds opt-in, versioned recording at Agentrix's registered-tool boundary; M2.2 adds strict replay through that boundary without invoking tool handlers; M2.3 compares replayed interactions and output against source evidence; M2.4 optionally adapts compiled LangGraph graphs; M2.5 adds managed model/retrieval calls and offline RAG reliability scenarios.
 
@@ -35,7 +35,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
-| M4 | Distributed worker control plane, tool permissions, approvals, audit and isolation | M4.1–M4.2 complete locally; M4.3–M4.6 not started |
+| M4 | Distributed worker control plane and RAG reliability | M4.1–M4.3 complete locally; M4.4 implemented locally but real pgvector/distributed acceptance incomplete; M4.5–M4.6 not started |
 | M5 | OpenTelemetry and React dashboard | Not started |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
 
@@ -45,7 +45,7 @@ See [M3 release readiness](docs/M3_RELEASE_READINESS.md) for durable-execution v
 
 ## Architecture
 
-M1–M2 remain Python-first for the SDK, agent integrations, scenario validation, local testing, simulation, evaluation, recording, and replay. M3 establishes a Rust control plane (Tokio and Axum) with PostgreSQL-backed workflow state; M3.3 runs registered Rust step handlers, while a Python worker protocol is a later M3 phase. Redis Streams is added only in M6 as non-authoritative coordination. LangGraph/LangChain remain optional Python adapters, not foundational dependencies.
+M1–M2 remain Python-first for the SDK, agent integrations, scenario validation, local testing, simulation, evaluation, recording, and replay. M3 establishes a Rust control plane (Tokio and Axum) with PostgreSQL-backed workflow state; M3.3 runs registered Rust step handlers and M4.3 adds allowlisted pure Python handlers over the authenticated worker protocol. Redis Streams is added only in M6 as non-authoritative coordination. LangGraph/LangChain remain optional Python adapters, not foundational dependencies.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [product specification](docs/PRODUCT_SPEC.md), and [technology stack](docs/TECH_STACK.md).
 
@@ -599,6 +599,90 @@ launch separate worker processes with distinct UUIDs. See
 [remote worker API](docs/API_DESIGN.md#remote-task-execution-m42) and the
 [execution safety limits](docs/SECURITY.md#remote-task-execution-m42).
 
+## Python remote workers (M4.3)
+
+Python workers reuse the coordinator's authenticated `worker-protocol/v1`
+claim, lease, and result routes. PostgreSQL remains authoritative; workers do
+not connect to it. Install only the worker runtime with
+`pip install 'agentrix[worker]'`. Install `agentrix[worker,langgraph]` or
+`agentrix[worker,langchain]` for the optional framework adapters.
+
+The coordinator must run in persistent remote mode and explicitly allow each
+Python handler identifier. Example PowerShell configuration:
+
+```powershell
+$env:AGENTRIX_PERSISTENCE_MODE = "postgres"
+$env:AGENTRIX_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+$env:AGENTRIX_EXECUTION_MODE = "remote"
+$env:AGENTRIX_WORKER_CONTROL_PLANE = "enabled"
+$env:AGENTRIX_WORKER_AUTH_TOKEN = "<at-least-32-random-characters>"
+$env:AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST = "python.agent.echo"
+cargo run -p agentrix-coordinator
+```
+
+In a separate terminal, start an explicitly trusted local registry from the
+installed example package:
+
+```powershell
+$env:AGENTRIX_WORKER_ID = "11111111-1111-4111-8111-111111111111"
+$env:AGENTRIX_COORDINATOR_URL = "http://127.0.0.1:8080"
+$env:AGENTRIX_WORKER_AUTH_TOKEN = "<same-token-as-coordinator>"
+agentrix worker start --app agentrix.examples.python_worker:build_registry
+```
+
+Linux/macOS use the same variables with `export`. For your own code, pass a
+trusted `module:attribute` factory returning a `WorkerRegistry`; task JSON can
+select only registered `python.*` identifiers and cannot provide import paths
+or code. A minimal registration is:
+
+```python
+from agentrix.worker import HandlerSafety, WorkerExecutionContext, WorkerRegistry
+
+registry = WorkerRegistry()
+
+
+@registry.handler("python.agent.echo", safety=HandlerSafety.PURE)
+async def echo(payload, context: WorkerExecutionContext):
+    return {"echo": payload}
+```
+
+Submit a supported durable workflow through the existing Python client:
+
+```python
+from agentrix.durable import AsyncDurableClient
+from agentrix.durable.models import (
+    DurableStepInput,
+    HandlerRetrySafety,
+    DurableRetryPolicy,
+)
+
+async with AsyncDurableClient("http://127.0.0.1:8080") as client:
+    workflow = await client.create_workflow(
+        name="python-echo",
+        steps=[
+            DurableStepInput(
+                name="echo",
+                handler_id="python.agent.echo",
+                input={"message": "hello"},
+                retry_policy=DurableRetryPolicy(handler_safety=HandlerRetrySafety.PURE),
+            )
+        ],
+    )
+    workflow = await client.wait_for_workflow(workflow.id, timeout=30)
+```
+
+Only explicitly registered pure handlers are supported remotely. The `pure`
+declaration is a trusted-code assertion, not a sandbox or proof of no side
+effects. Do not use remote Python handlers for external effects until the
+remote intent/evidence/reconciliation contract exists. Graphs must be built
+locally without a checkpointer; each invocation gets a fresh in-memory
+Agentrix simulation context. Distributed execution does not merge attempts
+into M2 recordings and cannot replay unmanaged provider/network calls.
+
+The coordinator remains loopback-bound by default. For non-loopback workers,
+use HTTPS and network controls; the shared bearer token grants every holder
+the same trusted-worker authority.
+
 ## Safety and correctness boundaries
 
 - A tool **invocation** is not the same as a committed **effect**.
@@ -615,3 +699,40 @@ launch separate worker processes with distinct UUIDs. See
 ## License
 
 **No license is included in this fresh documentation starter.** Select and add a license before public distribution. Do not assume that “open-source-oriented” grants redistribution rights.
+
+## M4.4 vector-store and RAG reliability
+
+M4.4 adds optional local Chroma and in-memory Qdrant adapters, a read-only
+pgvector adapter, bounded deterministic embeddings, seeded retrieval faults,
+retrieval ranking metrics, evidence-based answer checks, and versioned RAG
+comparison reports. For an installed package, install only the adapter you need:
+
+    pip install 'agentrix[chroma]'
+    uv run agentrix test scenarios/examples/support-policy-langgraph-grounded.yaml
+    uv run agentrix test scenarios/examples/support-policy-langgraph-retrieval-timeout.yaml
+
+Use agentrix[pgvector] only with an isolated PostgreSQL database where the
+vector extension is installed. Vector stores are optional retrieval backends;
+they do not replace coordinator PostgreSQL or make network access safe. Chroma
+reports squared-L2 distance for its default L2 space; Qdrant reports
+metric-specific scores; pgvector returns the selected distance or
+negative-inner-product operator value. Agentrix keeps raw and normalized score
+semantics distinct. Ranking metrics deduplicate IDs at first occurrence and
+treat unjudged documents as zero relevance; they are unavailable when a query
+has no relevance judgments. Citation membership and literal fixture checks
+are deterministic checks, not proof of semantic grounding.
+
+Security note: the current locked Chroma package is flagged by four published
+advisories (two critical code-injection issues and two high-severity scope
+issues), with no fixed version listed by the advisory feeds at audit time.
+Chroma remains optional; avoid exposing its Python server and do not enable
+untrusted remote-code model loading. The local adapter uses an ephemeral client
+by default, but that does not establish that every Chroma deployment mode is
+safe. CI temporarily ignores only those four advisory IDs until upstream fixes
+are available; see `docs/SECURITY.md` before enabling this extra.
+
+For RAG regression reports, call compare_rag_evidence with explicit
+baseline/candidate metrics, answer checks, and fault-recovery evidence, then
+persist with write_rag_report. Missing categories remain UNAVAILABLE; reports
+are bounded local evidence, not a durable run system. See docs/API_DESIGN.md
+for contracts and limitations.

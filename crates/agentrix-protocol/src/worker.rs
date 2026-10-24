@@ -16,6 +16,7 @@ pub const MAX_HANDLER_ID_BYTES: usize = 64;
 pub const MAX_RUNTIME_VERSION_BYTES: usize = 64;
 pub const MAX_REMOTE_TASKS_PER_CLAIM: u16 = 1;
 pub const MAX_REMOTE_RESULT_BYTES: usize = 1_048_576;
+const DEFAULT_STEP_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerProtocolVersion {
@@ -124,6 +125,7 @@ impl<'de> Deserialize<'de> for WorkerInstanceId {
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRuntime {
     Rust,
+    Python,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +135,7 @@ pub enum WorkerFeature {
     HeartbeatsV1,
     GracefulStopV1,
     TaskExecutionV1,
+    PythonExecutionV1,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,13 +356,20 @@ pub struct TaskAssignment {
     pub attempt_id: Uuid,
     pub attempt_number: u64,
     pub handler_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
     pub operation_id: Uuid,
     pub fencing_token: i64,
     pub lease_expires_at: DateTime<Utc>,
+    #[serde(default = "default_step_heartbeat_interval_ms")]
+    pub lease_heartbeat_interval_ms: u64,
     pub execution_deadline_at: DateTime<Utc>,
     pub execution_timeout_ms: u64,
     pub retry_policy: RetryPolicy,
+}
+
+fn default_step_heartbeat_interval_ms() -> u64 {
+    DEFAULT_STEP_HEARTBEAT_INTERVAL_MS
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -91,6 +91,9 @@ class InteractionCapture(Protocol):
         unfinished: bool = False,
         outcome: RecordingOutcome | None = None,
         fault_behavior: str | None = None,
+        fault_metadata: Sequence[str] = (),
+        fault_seed: int | None = None,
+        fault_latency_ms: int | None = None,
     ) -> None: ...
 
 

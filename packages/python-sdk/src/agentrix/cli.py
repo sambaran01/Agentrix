@@ -25,12 +25,14 @@ from agentrix.recording.errors import RecordingReadError
 from agentrix.reports import ReportReadError, RunReport, read_run_report
 from agentrix.runner.models import ExecutionResult
 from agentrix.scenarios.loader import ScenarioValidationError, load_scenario
+from agentrix.worker.cli import worker_app
 
 app = typer.Typer(
     name="agentrix",
     help="Build agents. Break them. Trust them.",
 )
 app.add_typer(durable_app, name="durable")
+app.add_typer(worker_app, name="worker")
 
 
 @app.callback()

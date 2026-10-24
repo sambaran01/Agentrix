@@ -53,7 +53,7 @@ Python remains responsible for the SDK, AI agent and LLM integrations, LangGraph
 Compared with the former Go plan, Rust imposes greater ownership/lifetime, async, compile-time, and onboarding complexity and may lengthen implementation cycles; Go can be simpler for teams familiar with its deployment and concurrency model. Rust provides memory-safety and type-system tools, but neither language is automatically faster or more reliable for every workload. Performance, resource use, and operational behavior must be measured in the actual M6 benchmark. Memory safety does not replace authorization, transaction design, idempotency, reconciliation, fencing, or security review.
 
 ### Milestone impact
-M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator and PostgreSQL persistence. M3.3 starts with sequential in-process Rust handlers; a later M3 phase may connect Python workers over HTTP/JSON. M4 adds Rust-backed permission and approval enforcement; M5 adds Rust query APIs, OpenTelemetry, and the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
+M1/M2 remain Python-first with Python-only current CI. M3 introduces the Rust/Tokio/Axum/SQLx coordinator and PostgreSQL persistence. M3 starts with sequential Rust handlers; M4.3 adds pure, allowlisted Python handlers over HTTP/JSON. Earlier roadmap text assigned M4.4–M4.6 to permission and approval enforcement; that scope is superseded by ADR-030, which assigns M4.4 to RAG reliability, M4.5 to observability, and M4.6 to release hardening. Permission and approval enforcement is deferred. M5 adds Rust query APIs, OpenTelemetry, and the React/TypeScript dashboard; M6 adds Redis Streams coordination and horizontal workers. Milestone status and exit criteria are otherwise unchanged.
 
 ## Pending owner decisions
 - Choose license for the fresh repository.
@@ -826,4 +826,126 @@ crash/lease recovery, stale fencing, coordinator restart, cancellation, and a
 Python durable client against a real coordinator and two OS worker processes.
 Run ignored process acceptance with `--features test-support` and Python
 durable E2E against an isolated loopback PostgreSQL database. Hosted CI remains
-unverified until a completed hosted run. M4.3–M4.6 remain not started.
+unverified until a completed hosted run. M4.3 has since completed locally;
+M4.4–M4.6 remain not started.
+
+## ADR-029 — M4.3 Python Workers Reuse the Fenced Worker Protocol (2026-10-24)
+
+### Context
+M4.2 already owns the durable workflow state machine, remote claim transaction,
+worker registration generation checks, step leases, fencing, retry scheduling,
+and duplicate-result receipts. Python agents and optional LangGraph integrations
+currently execute in the local SDK; moving scheduling or workflow state into a
+Python worker would create a competing authority and bypass those guarantees.
+The initial remote protocol also permits only handlers explicitly declared
+remote-pure by the coordinator.
+
+### Decision
+Implement Python execution as another authenticated `worker-protocol/v1`
+runtime, not as a second workflow client or scheduler. Add additive Python
+runtime/feature identifiers and require an explicit coordinator-side list of
+Python handler IDs that may be dispatched as pure. The coordinator continues
+to select eligible work and atomically create attempts; Python workers only
+register, heartbeat, claim, renew, invoke locally registered code, and submit
+fenced outcomes through the existing APIs. They never connect to PostgreSQL.
+
+Workflow JSON contains a handler identifier and data only. A worker application
+is supplied by the trusted operator at process startup and explicitly builds a
+Python handler registry. Handler identifiers are namespaced as `python.*`;
+only registry entries declared pure are advertised. The coordinator allowlist
+is an independent dispatch gate, and a shared bearer token still means every
+token holder is trusted. An advertised capability is not an authorization
+grant.
+
+The worker runtime provides bounded async execution and a bounded thread pool
+for synchronous handlers. LangGraph and LangChain adapters are optional
+wrappers around locally constructed trusted graphs/runnables and use
+per-attempt execution context. If an adapter uses Agentrix simulated tools,
+those are in-memory per-attempt fixtures only: no durable or external effect
+is implied. Existing M2 recording/replay remains unchanged and only captures
+managed interactions when its established local capture path is explicitly
+used; distributed execution does not claim complete recordings or replay of
+unmanaged provider/network calls.
+
+### Consequences and tradeoffs
+The Rust coordinator remains authoritative and reuse preserves lease fencing,
+retry and result-ack semantics. Python callable definitions never cross the
+wire, and no task payload can select an import path or execute code. A Python
+worker crash may cause pure handler code to run again after lease expiry;
+execution is at-least-once. Sync Python code cannot be forcibly stopped safely
+when its thread is cancelled. Pure declarations are trusted claims, not a
+sandbox or proof of absence of side effects. Effectful Python handlers remain
+unavailable until the full remote external-operation intent, evidence, and
+reconciliation protocol is implemented.
+
+### Verification and milestone impact
+Local M4.3 verification passed: Rust workspace quality checks and 138 tests
+(with two process acceptance tests ignored in the default suite), 339 Python
+tests, seven Python/PostgreSQL independent-process E2E tests, and two Rust
+worker-process acceptance tests. The coordinator-side allowlist and Python
+runtime feature reject unapproved registrations without changing M4.2 Rust
+worker dispatch. Hosted CI remains unverified until a workflow completes.
+M4.4–M4.6 remain not started.
+## ADR-030 — M4.4 Managed RAG Reliability Scope (2026-10-24)
+
+### Context
+The existing roadmap associated M4.4–M4.6 with authorization, approvals, and
+execution budgets. The active milestone request explicitly assigns M4.4 to
+RAG reliability and names M4.5 observability and M4.6 release hardening. The
+Python SDK already has a registered, recorded retrieval boundary and optional
+LangChain/LangGraph adapters, so RAG integrations can extend it without
+creating a second runtime.
+
+### Decision
+Treat the current explicit request as the source of scope: M4.4 adds optional
+Chroma, Qdrant and read-only pgvector adapters, bounded deterministic
+retrieval faults, metrics against declared labels, literal answer checks,
+versioned evidence comparison reports, and an offline LangGraph sample. Keep
+strict replay on the existing managed interaction cursor. Do not implement
+authorization, approvals, budgets, or observability as part of this task.
+
+Provider score meanings remain explicit rather than normalized into a false
+common metric. For offline ranking, duplicate IDs count at first rank and
+unjudged documents are zero gain; no-label queries are unavailable. Answer
+checks establish only citation membership and explicit fixture constraints,
+not semantic grounding. Distributed Python RAG is allowed only through the
+existing trusted pure-handler protocol; it does not add distributed
+recording/replay.
+
+### Consequences and limits
+Optional vector clients stay out of the core dependency set. Local Chroma and
+Qdrant tests need no external service. pgvector verification requires a real,
+isolated PostgreSQL instance with the extension. No server was available for
+that real local check, so M4.4 must not be marked complete on local evidence
+alone. The previous M4.4 policy/approval backlog is deferred and must be
+rescheduled explicitly rather than implied complete.
+
+### Milestone impact
+M4.4 is implemented locally but remains verification-incomplete until real
+pgvector and distributed worker acceptance pass. M4.5 observability and M4.6
+release hardening remain not started; hosted CI is not claimed.
+
+## ADR-031 — Temporary Chroma Advisory Exceptions (2026-10-24)
+
+The locked optional `chromadb` dependency is reported by the local Python
+dependency audit with four advisory IDs and no fixed versions. Two describe
+critical code-injection conditions in the Python server involving untrusted
+remote-code model loading; two describe high-severity authorization-scope
+problems. The default Agentrix adapter uses an ephemeral local client, but this
+does not prove every Chroma deployment path safe.
+
+### Decision
+
+Keep Chroma optional and retain the adapter required by M4.4. CI uses
+`--ignore-until-fixed` for exactly the four affected advisory IDs so unrelated
+dependency findings still fail the gate and upstream fixes restore normal
+scanning automatically. Document the residual risk, advise against exposing
+the Chroma Python server or enabling `trust_remote_code` for untrusted model
+repositories, and remove the exceptions when fixed releases exist.
+
+### Consequences
+
+The dependency audit is not clean and M4.4 is not release-complete. Consumers
+must consciously opt into the Chroma extra and evaluate their deployment mode.
+No exploitability test was performed; local ephemeral usage is not claimed as
+a general remediation.

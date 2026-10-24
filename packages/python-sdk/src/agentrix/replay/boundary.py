@@ -105,7 +105,11 @@ class ReplayToolBoundary:
         self, retriever_name: str, request: RetrievalRequest, /
     ) -> RetrievalResponse:
         value = self._consume(
-            "retriever", "search", retriever_name, request.model_dump(mode="json"), None
+            "retriever",
+            "search",
+            retriever_name,
+            request.model_dump(mode="json", exclude_none=True),
+            None,
         )
         try:
             return RetrievalResponse.model_validate_json(

@@ -11,6 +11,22 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      pgvector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: agentrix_vector_test
+          POSTGRES_PASSWORD: agentrix_vector_test_password
+          POSTGRES_DB: agentrix_vector_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U agentrix_vector_test -d agentrix_vector_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      AGENTRIX_PGVECTOR_TEST_DSN: postgresql://agentrix_vector_test:agentrix_vector_test_password@127.0.0.1:5433/agentrix_vector_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
@@ -27,11 +43,19 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy packages/python-sdk/src
-      - name: Audit locked dependencies
-        run: uv audit --locked
+      - name: Audit locked dependencies (known unpatched Chroma advisories only)
+        run: >-
+          uv audit --locked
+          --ignore-until-fixed PYSEC-2026-311
+          --ignore-until-fixed PYSEC-2026-3813
+          --ignore-until-fixed PYSEC-2026-3814
+          --ignore-until-fixed PYSEC-2026-3815
       - run: uv run agentrix --help
       - run: uv run agentrix validate scenarios/examples/refund-safe.yaml
       - run: uv run agentrix validate scenarios/examples/refund-langgraph-safe.yaml
+      - run: uv run agentrix validate scenarios/examples/support-policy-langgraph-grounded.yaml
+      - run: uv run agentrix validate scenarios/examples/support-policy-langgraph-empty.yaml
+      - run: uv run agentrix validate scenarios/examples/support-policy-langgraph-retrieval-timeout.yaml
       - run: uv run pytest tests/test_cli_e2e.py
       - name: Exercise installed CLI refund demos
         shell: bash
@@ -121,6 +145,9 @@ jobs:
             printf '%s\n' "$timeout_output"
             test "$timeout_status" -eq 2
           fi
+          uv run agentrix test scenarios/examples/support-policy-langgraph-grounded.yaml --runs-dir .agentrix/runs
+          uv run agentrix test scenarios/examples/support-policy-langgraph-empty.yaml --runs-dir .agentrix/runs
+          uv run agentrix test scenarios/examples/support-policy-langgraph-retrieval-timeout.yaml --runs-dir .agentrix/runs
       - name: Build and verify clean wheel installations
         shell: bash
         run: |
@@ -161,7 +188,7 @@ jobs:
           extras_python="$RUNNER_TEMP/agentrix-extras/bin/python"
           extras_cli="$RUNNER_TEMP/agentrix-extras/bin/agentrix"
           wheel_url=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$wheel")
-          uv pip install --python "$extras_python" "agentrix[durable,langgraph,openai] @ $wheel_url"
+          uv pip install --python "$extras_python" "agentrix[durable,worker,langchain,langgraph,openai,chroma,qdrant,pgvector,rag] @ $wheel_url"
           uv pip check --python "$extras_python"
           "$extras_python" -c "import httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient"
           "$extras_cli" --help

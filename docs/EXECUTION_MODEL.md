@@ -440,4 +440,69 @@ operations; it is not exactly-once execution. During cancellation, no further
 step is claimed, the running step's fence is invalidated, and its worker learns
 lease loss on heartbeat. Coordinator restarts preserve workflow state and
 worker registrations in PostgreSQL; workers retry/re-register using the M4.1
-protocol. No Redis, Python worker execution, or DAG scheduling is introduced.
+protocol. These guarantees also apply to M4.3 Python handlers using the
+additive `python_execution_v1` feature. Python workers use a bounded async
+runtime and a bounded thread pool for synchronous handlers; Python cancellation
+is cooperative and cannot forcibly stop a running synchronous function.
+
+## M4.3 distributed Python handlers
+
+The Python worker is an independent `agentrix worker` process, not a second
+workflow engine. It registers a locally constructed `WorkerRegistry`, claims
+one task at a time per available concurrency slot, renews the step lease, runs
+the matching local handler, and submits the existing fenced result envelope.
+PostgreSQL remains authoritative for status, attempts, retries, lease expiry,
+and result receipts. The worker has no database client.
+
+The coordinator only dispatches `python.*` handler IDs listed in
+`AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST` when the registration advertises
+runtime `python` and `python_execution_v1`. This server allowlist is
+independent of worker capability advertisements. The Python registry only
+accepts `HandlerSafety.PURE`; the handler package is trusted operator code,
+not a sandbox. No executable reference is read from workflow input.
+
+Each handler receives workflow, step, attempt, attempt number, fence, stable
+operation ID, worker ID, lease/deadline metadata, input-presence information,
+and a cooperative cancellation event. It does not receive the coordinator
+credential. Async handlers observe task cancellation; synchronous handlers
+run on a bounded thread pool and cannot be safely killed on timeout or worker
+shutdown. A crashed or timed-out handler may therefore continue only while its
+process remains alive; stale results are fenced out, but arbitrary in-process
+side effects cannot be rolled back.
+
+Optional LangGraph and LangChain adapters invoke locally compiled graphs or
+runnables. When managed simulated tools are provided, their in-memory state is
+isolated per attempt and is not durable coordinator effect evidence. An agent
+that directly calls a provider, database, filesystem, or network outside this
+boundary is not intercepted. M2 recordings are not automatically attached to
+distributed workflow attempts, and this milestone does not provide distributed
+strict replay or regression. Graph checkpoint persistence/isolation is not
+implemented; do not attach a shared external checkpointer to concurrent runs.
+## M4.4 managed vector retrieval and RAG evaluation
+Chroma, Qdrant, and pgvector adapters are optional implementations of the
+existing registered retrieval boundary. Each search is observed and may be
+faulted/recorded by the current managed session. No adapter is called during
+strict replay: the replay cursor returns the captured ordered retrieval
+response or fails on missing, mismatched, or unavailable capture data.
+
+Retrieval faults are declared on a managed retriever fault and scoped by
+1-based invocation occurrence. The session applies bounded deterministic
+transformations in configured order, seeded per fault. Fixture source objects
+are not mutated. Injected delay is cooperative async sleep; cancellation
+propagates. It is a test behavior, not transport-level fault simulation.
+Metadata omission, truncation, stale versions, duplicate IDs and ranking
+changes are present in the captured response as observed.
+
+Ranking metrics use explicit document relevance labels. Results are
+deduplicated by first occurrence; unjudged IDs receive zero relevance/gain,
+and a query with no judgments is unavailable. Precision@k uses k as its
+denominator even if fewer than k results were returned. nDCG uses graded
+non-negative gain with logarithmic rank discount. Answer evaluation checks
+literal fixture facts and citation membership only; semantic grounding,
+faithfulness and prompt-injection safety are not inferred.
+
+The support-policy LangGraph sample uses a deterministic fake model and local
+fixture retriever. It can be registered as a pure Python worker handler because
+it has no external effects, but the worker's attempt result is not attached to
+M2 recording artifacts. Distributed replay and vector-store network isolation
+are not provided.

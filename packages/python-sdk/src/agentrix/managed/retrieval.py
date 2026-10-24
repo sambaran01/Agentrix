@@ -50,9 +50,17 @@ class FixtureRetriever:
         documents: Sequence[RetrievalDocument],
         *,
         stale_documents: Sequence[RetrievalDocument] = (),
+        irrelevant_documents: Sequence[RetrievalDocument] = (),
+        contradictory_documents: Sequence[RetrievalDocument] = (),
     ) -> None:
         identifiers = [
-            document.document_id for document in (*documents, *stale_documents)
+            document.document_id
+            for document in (
+                *documents,
+                *stale_documents,
+                *irrelevant_documents,
+                *contradictory_documents,
+            )
         ]
         if len(set(identifiers)) != len(identifiers):
             raise ValueError("Fixture document identifiers must be unique.")
@@ -62,6 +70,12 @@ class FixtureRetriever:
         self._stale_documents = tuple(
             document.model_copy(deep=True) for document in stale_documents
         )
+        self._irrelevant_documents = tuple(
+            document.model_copy(deep=True) for document in irrelevant_documents
+        )
+        self._contradictory_documents = tuple(
+            document.model_copy(deep=True) for document in contradictory_documents
+        )
 
     async def search(self, request: RetrievalRequest, /) -> RetrievalResponse:
         return self._search(request, self._documents)
@@ -70,6 +84,21 @@ class FixtureRetriever:
         if not self._stale_documents:
             raise ValueError("No stale fixtures are configured.")
         return self._search(request, self._stale_documents)
+
+    async def fault_documents(
+        self, behavior: str, request: RetrievalRequest, /
+    ) -> tuple[RetrievalDocument, ...]:
+        if behavior == "irrelevant_document_injection":
+            selected = self._irrelevant_documents
+        elif behavior == "contradictory_document_injection":
+            selected = self._contradictory_documents
+        else:
+            raise ValueError("unsupported fixture fault")
+        if not selected:
+            raise ValueError("required injected fault fixture is not configured")
+        return tuple(
+            document.model_copy(deep=True) for document in selected[: request.top_k]
+        )
 
     @staticmethod
     def _search(

@@ -31,8 +31,8 @@ injection, capture/replay, and regression reuse. **M2.6:** cross-milestone
 integration hardening, security review, acceptance testing, release verification,
 and CI readiness. Multi-run baseline management and broader provenance comparison
 remain deferred follow-up work, not implemented M2.6 capabilities.
-**M3:** Rust durable workflow state and orchestration (Tokio/Axum), SQLx/PostgreSQL transactions and recovery, lease-based scheduling with fencing, retry/cancel, and eventually a versioned HTTP/JSON protocol to Python workers. M3.3 currently supports sequential registered Rust handlers only; Python dispatch, advanced retries, and external-effect reconciliation are later M3 work.
-**M4:** Rust-backed policy/approval enforcement and audit.
+**M3:** Rust durable workflow state and orchestration (Tokio/Axum), SQLx/PostgreSQL transactions and recovery, lease-based scheduling with fencing, retries/cancellation, and external-effect reconciliation. M3 starts with sequential registered Rust handlers.
+**M4:** Authenticated worker registration and remote Rust execution (M4.1–M4.2), followed by allowlisted pure Python worker execution with optional LangGraph/LangChain adapters (M4.3), RAG reliability testing (M4.4), observability (M4.5), and release hardening (M4.6) under the current milestone scope. The formerly listed policy/approval scope is deferred; effectful remote Python handlers remain unsupported until the external-effect protocol covers them.
 **M5:** OpenTelemetry instrumentation, Rust query APIs, and a React/TypeScript dashboard backed by real data.
 **M6:** Rust distributed coordination with Redis Streams as non-authoritative delivery hints, multiworker execution, and measured benchmarks.
 
@@ -52,3 +52,15 @@ M1: reference tests catch real unsafe duplicates; CLI exits correctly; clean-ins
 M2: replay uses zero live calls and reports missing captures.
 M3: crash recovery verified at each checkpoint boundary.
 M6: publish actual measured reliability and performance, including failures.
+## M4.4 RAG reliability
+M4.4 provides optional managed vector-store adapters, deterministic embeddings
+and retrieval-fault simulation, ranking metrics against explicit judgments,
+and evidence-based answer checks. Adapter calls use the M2 managed retrieval
+boundary; strict replay consumes captured data and does not access a live store.
+These checks improve testability but do not prove semantic factuality,
+prompt-injection resistance, or correctness of unjudged documents. The active
+M4.4 task is scoped to RAG reliability by the current milestone request; the
+older M4 policy/approval scope is deferred and is not implemented here.
+Chroma is an optional dependency with currently unpatched advisories; use the
+restrictions documented in `docs/SECURITY.md` and do not expose its Python
+server.

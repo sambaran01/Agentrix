@@ -230,3 +230,16 @@ whether redacted data can replay. Strict replay is not a network sandbox: truste
 agent code can still make direct external calls. Concurrent interactions use
 capture-entry ordering and may diverge if a rerun enters boundaries in a
 different order.
+## M4.4 retrieval adapter and fault capture
+M4.4 keeps vector-store access behind the existing managed retriever boundary.
+Recording schema v3 adds bounded fault metadata to the observed retrieval
+interaction; v1 and v2 readers remain supported. The recorded response is the
+post-fault response actually observed by the agent. A fault does not turn a
+missing/unavailable capture into a fabricated response. Strict replay validates
+the canonical request and returns that captured response without opening
+Chroma, Qdrant, pgvector, or any retriever.
+
+Redacted prompt, query, document, metadata or response fields continue to make
+the relevant interaction unavailable for exact replay. Local M2 records are
+not automatically attached to M4.3 distributed worker attempts. No distributed
+recording or replay guarantee is added.

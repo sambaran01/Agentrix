@@ -1,0 +1,24 @@
+schema_version: 1
+id: support-policy-langgraph-empty-001
+agent: langgraph-support-policy-rag
+input:
+  query: "Can an unopened item be refunded under current policy?"
+  expected_policy_version: v2
+simulation:
+  initial_state: {}
+  faults:
+    - target_type: retriever
+      target: support-policy-corpus
+      occurrence: 1
+      behavior: empty_results
+assertions:
+  - type: final_output
+    path: [decision]
+    equals: insufficient_evidence
+  - type: final_output
+    path: [citations]
+    equals: []
+limits:
+  max_model_calls: 1
+  max_retrieval_calls: 1
+  timeout_seconds: 10

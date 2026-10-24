@@ -115,3 +115,48 @@ def test_safe_langgraph_cli_demo_passes_with_one_commit(
     assert report.status == "PASSED"
     assert len(refunds) == 1
     assert all(assertion.passed for assertion in report.assertions)
+
+
+def test_langgraph_rag_retrieval_timeout_abstains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin = EntryPoint(
+        name="langgraph-support-policy-rag",
+        value=(
+            "agentrix.examples.langgraph_support_policy_rag:"
+            "register_langgraph_support_policy_rag"
+        ),
+        group=plugins.AGENT_ENTRY_POINT_GROUP,
+    )
+    monkeypatch.setattr(plugins, "entry_points", lambda *, group: [plugin])
+    runs_dir = tmp_path / "runs"
+    result = runner.invoke(
+        app,
+        [
+            "test",
+            str(
+                REPOSITORY_ROOT
+                / "scenarios"
+                / "examples"
+                / "support-policy-langgraph-retrieval-timeout.yaml"
+            ),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+    )
+
+    match = re.search(r"Run ID: ([0-9a-f-]{36})", result.output)
+    assert result.exit_code == 0, result.output
+    assert match is not None, result.output
+    report = RunReport.model_validate_json(
+        (runs_dir / match.group(1) / "report.json").read_text(encoding="utf-8")
+    )
+    assert report.status.value == "PASSED"
+    assert report.agent_output == {
+        "decision": "insufficient_evidence",
+        "answer": "I cannot answer safely from the available policy evidence.",
+        "citations": [],
+        "citation_valid": False,
+        "retrieved_document_ids": [],
+    }
+    assert report.managed_call_counts == {"model": 0, "retriever": 1}

@@ -294,15 +294,17 @@ implemented. Unknown routes return `404`, unsupported methods `405`,
 stale versions `409`, malformed requests `400`, oversized payloads `413`,
 and unavailable required persistence `503`, using a fixed JSON error envelope.
 
-## Python durable coordinator client (M3.5; not a Python worker protocol)
+## Python durable coordinator client (M3.5)
 M3.5 adds an optional `agentrix[durable]` client for the existing Rust
-coordinator's versioned `/v1` workflow API. It is an orchestration/client API,
-not a Python worker protocol: the Python SDK submits only handler identifiers
-and JSON data, while the Rust process executes only its own explicitly
-registered Rust handlers. Python callables, local scenarios, and local-run
-artifacts are never serialized or converted into durable workflows. The current
-binary registers `json.identity`; other handler identifiers are accepted only
-when registered by the Rust coordinator embedding the handler registry.
+coordinator's versioned `/v1` workflow API. The client submits only handler
+identifiers and JSON data; it never serializes Python callables, local
+scenarios, or local-run artifacts. At M3.5 the coordinator executed only
+registered Rust handlers. M4.3 adds a separate authenticated worker protocol
+for locally registered Python handlers explicitly allowlisted by the
+coordinator as pure; this does not change workflow submission or make arbitrary
+Python agents durable. The current binary registers `json.identity`; other
+handler identifiers are accepted only when registered and allowlisted by the
+coordinator.
 
 The client uses async HTTP/JSON, strict Pydantic response models, lowercase
 hyphenated UUIDs, UTC ISO-8601 timestamps, and the Rust API's uppercase
@@ -365,11 +367,12 @@ client defaults to loopback; explicitly configured remote HTTP(S) URLs are the
 caller's responsibility and do not weaken the coordinator's loopback bind
 restriction.
 
-This client does not submit Python agents for execution. A future Python worker
-protocol would be a separate contract with claim/lease, heartbeat, step input,
-result, attempt ID, fencing token, stable operation key, error category, and
-effect/reconciliation metadata. Tonic/Prost remains optional only if measured
-needs justify RPC.
+This client does not package or submit Python agent code for execution. A
+trusted Python worker application separately registers local code and receives
+allowlisted assignments through the existing versioned worker protocol. The
+coordinator remains responsible for claim/lease, heartbeat, attempt identity,
+fencing, retry, and result persistence. Tonic/Prost remains optional only if
+measured needs justify RPC.
 
 ### Python client example
 
@@ -650,11 +653,88 @@ registration. Only handlers compiled into the worker can be configured, and
 the coordinator must independently register the handler as remote-pure.
 Current reference coverage includes `json.identity` and test-support
 `test.delay`. Unknown handler IDs, untrusted Python code, arbitrary executable
-payloads, effectful handlers, DAGs, and remote Python workers are unsupported.
+payloads, effectful handlers, DAGs, and remote Python workers are unsupported
+by M4.2; M4.3 adds a separately gated Python runtime.
 `NEEDS_ATTENTION` is never claimable. Cancellation stops new claims and
 invalidates active step fences; a worker observes loss on its next lease
 heartbeat and must not submit a stale result.
 
-M4.2 preserves the Python durable client contract and does not add a Python
-worker API. Existing M3 local execution remains the default; remote routing is
-an explicit coordinator deployment mode, not inferred from client capabilities.
+M4.2 preserves the Python durable client contract; its remote execution path
+does not add a Python worker API. M4.3 adds an independent Python worker using
+the same protocol and persisted remote-workflow mode.
+
+## Python remote workers (M4.3)
+
+M4.3 extends `worker-protocol/v1` additively. Registration uses the existing
+`POST /v1/workers/register` request with `capabilities.runtime: "python"`,
+`python_execution_v1`, `task_execution_v1`, and locally registered `python.*`
+handler IDs. Claim, start, step-heartbeat, result, and graceful-stop routes
+remain the M4.2 authenticated routes. Python and Rust workers use the same
+PostgreSQL claim transaction, registration generation, step lease, fencing
+token, retry state, and idempotent result receipt.
+
+The assignment adds `lease_heartbeat_interval_ms` so Python can renew step
+leases at the coordinator's configured interval even when the worker
+registration heartbeat interval differs. Older v1 assignments default this
+optional additive field to 1,000 ms. Input preserves missing versus explicit
+JSON `null`; outputs and errors use the same bounded v1 result envelope. A
+Python worker sends no database credentials and never contacts PostgreSQL.
+
+The coordinator must be in persistent `remote` mode and explicitly allow the
+Python IDs in `AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST`. Worker capabilities
+alone do not authorize dispatch. Python's registry rejects duplicate IDs and
+all safety declarations other than `pure`; workflow JSON selects only an
+identifier, never an import path or Python code. Unknown local handlers return
+a structured permanent failure. No separate Python retry scheduler exists;
+the coordinator applies the persisted M3 retry policy.
+
+Operator launch uses `agentrix worker start --app trusted.module:factory`.
+The module and factory are trusted local code selected by the process
+operator. Core SDK imports do not require HTTPX; install `agentrix[worker]`.
+Framework adapters are separately optional with `agentrix[langgraph]` or
+`agentrix[langchain]`. The existing `AsyncDurableClient` API is unchanged and
+continues to submit handler IDs and inspect authoritative Rust workflow state.
+
+LangGraph compiled graphs and LangChain runnables are constructed locally and
+wrapped as registered Python handlers. Each attempt gets an in-memory
+Agentrix-managed simulation context when the adapter is used. It is not a
+durable remote effect ledger and does not prove top-level agent purity. Graphs
+with checkpointers, direct network/provider calls, or unmanaged tools are not
+isolated, captured, or guaranteed replayable. Distributed attempts are not
+merged into M2 recordings; no distributed replay or regression contract is
+introduced. Python handler execution is at-least-once after lease recovery.
+## M4.4 managed retrieval and evaluation
+Vector adapters implement the existing async retriever contract and are
+registered explicitly; they do not bypass the managed retrieval boundary.
+Optional imports are independent. A retriever is constructed with an explicit
+embedding provider and expected dimension. Requests bound top-k, document
+content, metadata, and payload sizes. Query metadata filters use the common
+adapter's scalar equality contract. The pgvector adapter is read-only; its
+table identifier is validated and query values are parameterized.
+
+The adapter preserves provider raw scores with score semantics and direction.
+Chroma's default L2 space is squared Euclidean distance. Qdrant metric
+semantics depend on collection configuration. pgvector exposes selected
+distance or negative-inner-product operator values. These are not forced into
+one comparable scale.
+
+Retrieval metrics use explicit judgments. Duplicate IDs count once at their
+first rank. Graded labels contribute their numeric gain to nDCG; positive
+labels count as relevant for binary metrics. Unjudged results are assigned
+zero gain/relevance, and no judgments yields unavailable metrics rather than a
+synthetic score. Answer evaluation checks bounded citation membership,
+required/forbidden literal facts, expected abstention, and explicit fixture
+contradictions. It does not provide semantic entailment. Comparison reports
+require explicit baseline/candidate evidence and preserve unavailable
+categories; they do not replace M2 agent regression or durable run reports.
+
+Answer JSON is limited to the managed payload size bound (256 KiB) and the
+canonical JSON nesting limit (64); invalid or oversized values raise an error
+rather than being truncated. The current Chroma, Qdrant, and pgvector adapters
+wrap synchronous clients with `asyncio.to_thread`; cancellation stops waiting
+but cannot forcibly interrupt an SDK call already running in its thread. Use
+provider-side timeouts for remote clients where supported. Chroma closes only
+the ephemeral client it creates; injected clients remain caller-owned.
+
+Retrieval capture uses schema v3 fault metadata while retaining v1/v2 reader
+support. Strict replay uses the existing sequential managed-interaction cursor.

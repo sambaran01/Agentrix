@@ -107,6 +107,542 @@ def test_python_client_submits_to_independent_remote_workers(tmp_path: Path) -> 
         server.stop()
 
 
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_independent_python_worker_executes_registered_handler(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+
+    token = "python-worker-process-acceptance-token-with-32-bytes"
+    worker_id = uuid4()
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "python-worker-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log = tmp_path / "python-worker.log"
+    worker_log_handle = worker_log.open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist="python.agent.echo",
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        assert executable.is_file(), "installed Agentrix console script is required"
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.python_worker:build_registry",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(worker_id),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_MAX_CONCURRENCY": "1",
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "10",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(server.base_url, token, [worker])
+        asyncio.run(_exercise_remote_python_handler(server))
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_independent_python_worker_executes_managed_langgraph_rag(
+    tmp_path: Path,
+) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langgraph.graph")
+
+    token = "python-rag-worker-process-acceptance-token-with-32-bytes"
+    handler_id = "python.langgraph.support-policy-rag"
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "python-rag-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log_handle = (tmp_path / "python-rag-worker.log").open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_id,
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.langgraph_support_policy_rag:"
+                "create_policy_rag_worker_registry",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "15",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(server.base_url, token, [worker])
+        asyncio.run(_exercise_managed_langgraph_rag(server))
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_python_langgraph_cancellation_blocks_stale_completion(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langgraph.graph")
+
+    token = "python-langgraph-cancel-acceptance-token-with-32-bytes"
+    allowlist = "python.agent.langgraph_cancel,python.agent.echo"
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "python-cancel-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log_handle = (tmp_path / "python-cancel-worker.log").open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=allowlist,
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.python_worker:build_cancellable_langgraph_registry",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "30",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(server.base_url, token, [worker])
+        workflow_id, first_step_id, next_step_id = asyncio.run(
+            _submit_cancellable_graph_workflow(server)
+        )
+        asyncio.run(
+            _cancel_cancellable_graph_workflow(
+                server, workflow_id, first_step_id, next_step_id
+            )
+        )
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_python_worker_crash_recovery_and_coordinator_restart(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+
+    token = "python-crash-recovery-acceptance-token-with-32-bytes"
+    handler_id = "python.agent.recover_after_crash"
+    app = "agentrix.examples.python_worker:build_crash_recovery_registry"
+    server = _CoordinatorProcess(
+        _coordinator_binary(),
+        DATABASE_URL,
+        tmp_path / "python-recovery-coordinator.log",
+    )
+    first_worker: subprocess.Popen[bytes] | None = None
+    second_worker: subprocess.Popen[bytes] | None = None
+    first_log = (tmp_path / "python-recovery-first.log").open("wb")
+    second_log = (tmp_path / "python-recovery-second.log").open("wb")
+
+    def start_worker(worker_id: UUID, log: object) -> subprocess.Popen[bytes]:
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        return subprocess.Popen(
+            [str(executable), "worker", "start", "--app", app],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(worker_id),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "30",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_id,
+        )
+        first_worker = start_worker(uuid4(), first_log)
+        _wait_for_remote_workers(server.base_url, token, [first_worker])
+        workflow_id, step_id = asyncio.run(
+            _submit_crash_recovery_workflow(server, handler_id)
+        )
+        first_worker.kill()
+        first_worker.wait(timeout=5)
+
+        second_worker = start_worker(uuid4(), second_log)
+        _wait_for_remote_workers(server.base_url, token, [second_worker])
+        asyncio.run(_verify_crash_recovery(server, workflow_id, step_id))
+
+        server.stop()
+        server.start(
+            migration_mode="verify",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_id,
+        )
+        _wait_for_remote_workers(server.base_url, token, [second_worker])
+        asyncio.run(_verify_python_worker_after_coordinator_restart(server, handler_id))
+    finally:
+        for worker in (first_worker, second_worker):
+            if worker is not None and worker.poll() is None:
+                worker.terminate()
+            if worker is not None:
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=5)
+        first_log.close()
+        second_log.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_mixed_rust_python_langgraph_workflow(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langgraph.graph")
+
+    token = "mixed-python-langgraph-acceptance-token-with-32-bytes"
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "mixed-coordinator.log"
+    )
+    python_worker: subprocess.Popen[bytes] | None = None
+    rust_worker: subprocess.Popen[bytes] | None = None
+    worker_log_handle = (tmp_path / "mixed-python-worker.log").open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=("python.agent.echo,python.agent.langgraph_echo"),
+        )
+        rust_worker = subprocess.Popen(
+            [str(_worker_binary())],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HANDLER_IDS": "json.identity",
+                "AGENTRIX_WORKER_EXECUTION_ENABLED": "true",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+                "RUST_LOG": "error",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        python_worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.python_worker:build_langgraph_registry",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "10",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(server.base_url, token, [rust_worker, python_worker])
+        asyncio.run(_exercise_mixed_langgraph_workflow(server))
+    finally:
+        for worker in (python_worker, rust_worker):
+            if worker is not None and worker.poll() is None:
+                worker.terminate()
+            if worker is not None:
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_independent_langchain_runnable_worker(tmp_path: Path) -> None:
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langchain_core.runnables")
+
+    token = "langchain-worker-process-acceptance-token-with-32-bytes"
+    handler_id = "python.agent.langchain_echo"
+    server = _CoordinatorProcess(
+        _coordinator_binary(), DATABASE_URL, tmp_path / "langchain-coordinator.log"
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log_handle = (tmp_path / "langchain-worker.log").open("wb")
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_id,
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.python_worker:build_langchain_registry",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(uuid4()),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "0.5",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "10",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=worker_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_remote_workers(server.base_url, token, [worker])
+        asyncio.run(_exercise_langchain_workflow(server, handler_id))
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        worker_log_handle.close()
+        server.stop()
+
+
+async def _exercise_remote_python_handler(server: _CoordinatorProcess) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="python-worker-echo",
+            input={"origin": "python-worker"},
+            steps=[
+                DurableStepInput(
+                    name="echo",
+                    handler_id="python.agent.echo",
+                    input={"message": "from Python process"},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=20, poll_interval=0.05
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        steps = await client.list_steps(workflow.id, limit=10)
+        results = await client.list_results(workflow.id, limit=10)
+        events = await client.list_events(workflow.id, limit=100)
+        assert steps[0].handler_id == "python.agent.echo"
+        assert results[0].output == {"echo": {"message": "from Python process"}}
+        assert [event.event_type for event in events].count("step.completed") == 1
+        attempts = await client.list_attempts(workflow.id, steps[0].id)
+        assert len(attempts) == 1
+        assert attempts[0].status.value == "SUCCEEDED"
+
+
+async def _exercise_managed_langgraph_rag(server: _CoordinatorProcess) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="managed-langgraph-rag",
+            input={"query": "Can an unopened item be refunded?"},
+            steps=[
+                DurableStepInput(
+                    name="retrieve-and-answer",
+                    handler_id="python.langgraph.support-policy-rag",
+                    input={
+                        "query": "Can an unopened item be refunded?",
+                        "expected_policy_version": "v2",
+                    },
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=30, poll_interval=0.1
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        steps = await client.list_steps(workflow.id, limit=10)
+        results = await client.list_results(workflow.id, limit=10)
+        attempts = await client.list_attempts(workflow.id, steps[0].id)
+        assert results[0].output["decision"] == "answered"
+        assert results[0].output["citation_valid"] is True
+        assert results[0].output["retrieved_document_ids"] == [
+            "refund-policy-current-v2"
+        ]
+        assert len(attempts) == 1
+        assert attempts[0].status.value == "SUCCEEDED"
+
+
 async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.errors import CoordinatorApiError
@@ -415,6 +951,252 @@ async def _exercise_remote_python_client(server: _CoordinatorProcess) -> None:
             assert attempts[0].worker_id is not None
 
 
+async def _submit_crash_recovery_workflow(
+    server: _CoordinatorProcess, handler_id: str
+) -> tuple[UUID, UUID]:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="python-worker-crash-recovery",
+            steps=[
+                DurableStepInput(
+                    name="crash-on-first-attempt",
+                    handler_id=handler_id,
+                    input={"wait_for_recovery": True},
+                    retry_policy=DurableRetryPolicy(
+                        max_attempts=3,
+                        handler_safety=HandlerRetrySafety.PURE,
+                    ),
+                )
+            ],
+        )
+        step = (await client.list_steps(workflow.id))[0]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            attempts = await client.list_attempts(workflow.id, step.id)
+            if attempts and attempts[0].handler_started_at is not None:
+                return workflow.id, step.id
+            await asyncio.sleep(0.05)
+        raise AssertionError("Python handler did not begin before crash injection")
+
+
+async def _verify_crash_recovery(
+    server: _CoordinatorProcess, workflow_id: UUID, step_id: UUID
+) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import AttemptStatus, WorkflowStatus
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.wait_for_workflow(
+            workflow_id, timeout=40, poll_interval=0.1
+        )
+        assert workflow.status is WorkflowStatus.COMPLETED
+        attempts = await client.list_attempts(workflow_id, step_id)
+        assert len(attempts) == 2
+        assert attempts[0].status is AttemptStatus.ABANDONED
+        assert attempts[1].status is AttemptStatus.SUCCEEDED
+        assert attempts[1].fencing_token > attempts[0].fencing_token
+        result = (await client.list_results(workflow_id))[0]
+        assert result.output == {
+            "attempt": 2,
+            "input": {"wait_for_recovery": True},
+        }
+
+
+async def _verify_python_worker_after_coordinator_restart(
+    server: _CoordinatorProcess, handler_id: str
+) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="python-worker-after-coordinator-restart",
+            steps=[
+                DurableStepInput(
+                    name="continues-after-restart",
+                    handler_id=handler_id,
+                    input={"complete_after_restart": True},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=20, poll_interval=0.1
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        result = (await client.list_results(workflow.id))[0]
+        assert result.output == {
+            "attempt": 1,
+            "input": {"complete_after_restart": True},
+        }
+
+
+async def _submit_cancellable_graph_workflow(
+    server: _CoordinatorProcess,
+) -> tuple[UUID, UUID, UUID]:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="cancel-running-langgraph-worker",
+            steps=[
+                DurableStepInput(
+                    name="waiting-graph",
+                    handler_id="python.agent.langgraph_cancel",
+                    input={"value": 42},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                ),
+                DurableStepInput(
+                    name="must-not-run",
+                    handler_id="python.agent.echo",
+                    input={"value": "not executed"},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                ),
+            ],
+        )
+        steps = await client.list_steps(workflow.id)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            attempts = await client.list_attempts(workflow.id, steps[0].id)
+            if attempts and attempts[0].handler_started_at is not None:
+                return workflow.id, steps[0].id, steps[1].id
+            await asyncio.sleep(0.05)
+        raise AssertionError("LangGraph worker handler did not start")
+
+
+async def _cancel_cancellable_graph_workflow(
+    server: _CoordinatorProcess,
+    workflow_id: UUID,
+    first_step_id: UUID,
+    next_step_id: UUID,
+) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import AttemptStatus, WorkflowStatus
+
+    async with AsyncDurableClient(server.base_url) as client:
+        cancelled = await client.cancel_workflow(workflow_id)
+        assert cancelled.status is WorkflowStatus.CANCELLED
+        first_attempts = await client.list_attempts(workflow_id, first_step_id)
+        assert first_attempts[0].status is AttemptStatus.CANCELLED
+        assert await client.list_attempts(workflow_id, next_step_id) == []
+        steps = await client.list_steps(workflow_id)
+        assert all(step.status.value == "CANCELLED" for step in steps)
+
+
+async def _exercise_mixed_langgraph_workflow(server: _CoordinatorProcess) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="mixed-rust-python-langgraph",
+            steps=[
+                DurableStepInput(
+                    name="rust",
+                    handler_id="json.identity",
+                    input={"origin": "rust"},
+                ),
+                DurableStepInput(
+                    name="python",
+                    handler_id="python.agent.echo",
+                    input={"origin": "python"},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                ),
+                DurableStepInput(
+                    name="langgraph",
+                    handler_id="python.agent.langgraph_echo",
+                    input={"value": 73},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                ),
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=30, poll_interval=0.05
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        steps = await client.list_steps(workflow.id)
+        results = await client.list_results(workflow.id)
+        assert [step.handler_id for step in steps] == [
+            "json.identity",
+            "python.agent.echo",
+            "python.agent.langgraph_echo",
+        ]
+        assert [result.output for result in results] == [
+            {"origin": "rust"},
+            {"echo": {"origin": "python"}},
+            {"result": 73},
+        ]
+        for step in steps:
+            attempts = await client.list_attempts(workflow.id, step.id)
+            assert len(attempts) == 1
+            assert attempts[0].status.value == "SUCCEEDED"
+
+
+async def _exercise_langchain_workflow(
+    server: _CoordinatorProcess, handler_id: str
+) -> None:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name="python-langchain-runnable",
+            steps=[
+                DurableStepInput(
+                    name="runnable",
+                    handler_id=handler_id,
+                    input={"value": "persisted from LangChain"},
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=20, poll_interval=0.05
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        result = (await client.list_results(workflow.id))[0]
+        assert result.output == {"value": "persisted from LangChain"}
+
+
 def _run_durable_cli(base_url: str, *arguments: str) -> str:
     name = "agentrix.exe" if os.name == "nt" else "agentrix"
     executable = Path(sys.executable).with_name(name)
@@ -454,6 +1236,7 @@ class _CoordinatorProcess:
         migration_mode: str,
         execution_mode: str = "enabled",
         worker_token: str | None = None,
+        python_handler_allowlist: str | None = None,
     ) -> None:
         import httpx
 
@@ -485,6 +1268,10 @@ class _CoordinatorProcess:
                     "AGENTRIX_WORKER_LEASE_SECS": "4",
                     "AGENTRIX_WORKER_EXPIRATION_SCAN_SECS": "1",
                 }
+            )
+        if python_handler_allowlist is not None:
+            environment["AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST"] = (
+                python_handler_allowlist
             )
         log_file = self.log_path.open("wb")
         self.process = subprocess.Popen(

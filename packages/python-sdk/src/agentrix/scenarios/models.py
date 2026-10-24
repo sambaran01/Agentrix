@@ -63,6 +63,19 @@ def _validate_json_object(value: object, path: str) -> None:
 
 
 type AgentReference = Annotated[str, StringConstraints(min_length=1)]
+type RetrievalFaultTransform = Literal[
+    "empty_results",
+    "partial_results",
+    "duplicate_documents",
+    "irrelevant_document_injection",
+    "contradictory_document_injection",
+    "score_perturbation",
+    "result_reordering",
+    "metadata_omission",
+    "missing_citation_identifiers",
+    "truncated_document_content",
+    "embedding_dimension_mismatch",
+]
 
 
 class Fault(ScenarioModel):
@@ -87,7 +100,23 @@ class Fault(ScenarioModel):
         "stale_document",
         "malformed_response",
         "backend_error",
+        "connection_failure",
+        "increased_latency",
+        "duplicate_documents",
+        "irrelevant_document_injection",
+        "contradictory_document_injection",
+        "score_perturbation",
+        "result_reordering",
+        "metadata_omission",
+        "missing_citation_identifiers",
+        "truncated_document_content",
+        "embedding_dimension_mismatch",
     ]
+    transforms: list[RetrievalFaultTransform] = Field(
+        default_factory=list, max_length=8
+    )
+    seed: int = Field(default=0, ge=-(2**63), le=2**63 - 1)
+    latency_ms: int = Field(default=100, ge=0, le=30_000)
 
     @field_validator("tool", "target")
     @classmethod
@@ -126,10 +155,33 @@ class Fault(ScenarioModel):
                 "stale_document",
                 "malformed_response",
                 "backend_error",
+                "connection_failure",
+                "increased_latency",
+                "duplicate_documents",
+                "irrelevant_document_injection",
+                "contradictory_document_injection",
+                "score_perturbation",
+                "result_reordering",
+                "metadata_omission",
+                "missing_citation_identifiers",
+                "truncated_document_content",
+                "embedding_dimension_mismatch",
             },
         }
         if self.behavior not in allowed[self.target_type]:
             raise ValueError("fault behavior is not supported for this target_type")
+        if (self.transforms or self.seed != 0 or self.latency_ms != 100) and (
+            self.target_type != "retriever"
+        ):
+            raise ValueError("retrieval fault options require target_type 'retriever'")
+        if self.transforms and self.behavior not in allowed["retriever"]:
+            raise ValueError("retrieval transformations require a retriever fault")
+        if len(set(self.transforms)) != len(self.transforms):
+            raise ValueError("retrieval fault transformations must be unique")
+        if self.behavior in self.transforms:
+            raise ValueError(
+                "retrieval fault behavior must not be repeated as a transformation"
+            )
         return self
 
     @property
@@ -154,11 +206,17 @@ class Simulation(ScenarioModel):
 
     @model_validator(mode="after")
     def fault_targets_must_not_conflict(self) -> "Simulation":
-        rules: dict[tuple[str, str, int], tuple[str, int]] = {}
+        rules: dict[tuple[str, str, int], tuple[object, int]] = {}
         for index, fault in enumerate(self.faults):
             target = (fault.target_type, fault.identifier, fault.occurrence)
+            definition = (
+                fault.behavior,
+                tuple(fault.transforms),
+                fault.seed,
+                fault.latency_ms,
+            )
             previous = rules.get(target)
-            if previous is not None and previous[0] != fault.behavior:
+            if previous is not None and previous[0] != definition:
                 raise ValueError(
                     "conflicting fault rules at "
                     f"simulation.faults[{previous[1]}] and "
@@ -166,7 +224,7 @@ class Simulation(ScenarioModel):
                     f"{fault.target_type} {fault.identifier!r} "
                     f"occurrence {fault.occurrence}"
                 )
-            rules[target] = (fault.behavior, index)
+            rules[target] = (definition, index)
         return self
 
 

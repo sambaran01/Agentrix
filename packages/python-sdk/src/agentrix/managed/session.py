@@ -1,6 +1,7 @@
 """Per-run model/retrieval boundary with isolated limits, faults, and capture."""
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol, TypeVar, cast
 from uuid import uuid4
@@ -21,6 +22,7 @@ from agentrix.managed.errors import (
 from agentrix.managed.models import (
     ModelRequest,
     ModelResponse,
+    RetrievalDocument,
     RetrievalRequest,
     RetrievalResponse,
 )
@@ -31,6 +33,23 @@ from agentrix.scenarios.models import Fault
 from agentrix.simulation.faults import FaultBehavior, FaultSchedule
 
 _ResultT = TypeVar("_ResultT", bound=BaseModel)
+_RETRIEVAL_SCHEMA_V3_FAULTS = frozenset(
+    {
+        "empty_results",
+        "partial_results",
+        "connection_failure",
+        "increased_latency",
+        "duplicate_documents",
+        "irrelevant_document_injection",
+        "contradictory_document_injection",
+        "score_perturbation",
+        "result_reordering",
+        "metadata_omission",
+        "missing_citation_identifiers",
+        "truncated_document_content",
+        "embedding_dimension_mismatch",
+    }
+)
 
 
 class InteractionCapture(Protocol):
@@ -57,6 +76,9 @@ class InteractionCapture(Protocol):
         unfinished: bool = False,
         outcome: RecordingOutcome | None = None,
         fault_behavior: str | None = None,
+        fault_metadata: Sequence[str] = (),
+        fault_seed: int | None = None,
+        fault_latency_ms: int | None = None,
     ) -> None: ...
 
 
@@ -121,7 +143,8 @@ class ManagedServicesSession:
         self._counts["model"] += 1
         invocation_number = self._counts["model"]
 
-        async def invoke(behavior: FaultBehavior | None) -> ModelResponse:
+        async def invoke(fault: Fault | None) -> ModelResponse:
+            behavior = None if fault is None else FaultBehavior(fault.behavior)
             if behavior is not None:
                 if behavior is FaultBehavior.PROVIDER_TIMEOUT:
                     raise ProviderTimeoutError()
@@ -163,17 +186,32 @@ class ManagedServicesSession:
         self._counts["retriever"] += 1
         invocation_number = self._counts["retriever"]
 
-        async def invoke(behavior: FaultBehavior | None) -> RetrievalResponse:
+        async def invoke(fault: Fault | None) -> RetrievalResponse:
             retriever = self._retrievers.get(retriever_name)
+            behavior = None if fault is None else FaultBehavior(fault.behavior)
             if behavior is FaultBehavior.RETRIEVAL_TIMEOUT:
                 raise RetrievalTimeoutError()
             if behavior is FaultBehavior.BACKEND_ERROR:
                 raise RetrievalError("retrieval_backend_error")
+            if behavior is FaultBehavior.CONNECTION_FAILURE:
+                raise RetrievalError(
+                    "retrieval_connection_failure",
+                    "A retrieval connection failure was injected.",
+                )
+            if behavior is FaultBehavior.INCREASED_LATENCY and fault is not None:
+                await asyncio.sleep(fault.latency_ms / 1000)
+            if behavior is FaultBehavior.EMBEDDING_DIMENSION_MISMATCH:
+                raise RetrievalError(
+                    "embedding_dimension_mismatch",
+                    "The injected query vector has an incompatible dimension.",
+                )
+            if behavior is FaultBehavior.MISSING_CITATION_IDENTIFIERS:
+                raise MalformedRetrievalResponseError()
             if behavior is FaultBehavior.MALFORMED_RESPONSE:
                 raise MalformedRetrievalResponseError()
             if behavior is FaultBehavior.EMPTY_RESULTS:
-                return RetrievalResponse(documents=())
-            if behavior is FaultBehavior.STALE_DOCUMENT:
+                response = RetrievalResponse(documents=())
+            elif behavior is FaultBehavior.STALE_DOCUMENT:
                 stale_search = getattr(retriever, "search_stale", None)
                 if not callable(stale_search):
                     raise RetrievalError(
@@ -195,17 +233,15 @@ class ManagedServicesSession:
                 validated = RetrievalResponse.model_validate(response, strict=True)
             except ValidationError:
                 raise MalformedRetrievalResponseError() from None
-            if behavior is FaultBehavior.PARTIAL_RESULTS:
-                validated = RetrievalResponse(
-                    documents=validated.documents[: len(validated.documents) // 2]
-                )
-            return validated
+            if validated.injected_faults:
+                raise MalformedRetrievalResponseError()
+            return await _apply_retrieval_faults(retriever, request, validated, fault)
 
         result = await self._invoke(
             boundary_type="retriever",
             identifier=retriever_name,
             operation="search",
-            request=request.model_dump(mode="json"),
+            request=request.model_dump(mode="json", exclude_none=True),
             invocation_number=invocation_number,
             invoke=invoke,
             validate=_validate_retrieval_response,
@@ -220,7 +256,7 @@ class ManagedServicesSession:
         operation: str,
         request: object,
         invocation_number: int,
-        invoke: Callable[[FaultBehavior | None], Awaitable[_ResultT]],
+        invoke: Callable[[Fault | None], Awaitable[_ResultT]],
         validate: Callable[[object], _ResultT],
     ) -> _ResultT:
         if self._closed:
@@ -254,11 +290,28 @@ class ManagedServicesSession:
             )
             raise limit_error
 
-        behavior = self._faults.begin_attempt(identifier, target_type=boundary_type)
+        fault = self._faults.begin_attempt_details(
+            identifier, target_type=boundary_type
+        )
+        fault_metadata = (
+            tuple(
+                item for item in fault.transforms if item in _RETRIEVAL_SCHEMA_V3_FAULTS
+            )
+            if boundary_type == "retriever" and fault is not None
+            else ()
+        )
+        fault_seed = (
+            fault.seed if boundary_type == "retriever" and fault is not None else None
+        )
+        fault_latency_ms = (
+            fault.latency_ms
+            if boundary_type == "retriever" and fault is not None
+            else None
+        )
         self._active[task] = invocation_id
         try:
             async with self._lock:
-                raw_result = await invoke(behavior)
+                raw_result = await invoke(fault)
                 result = validate(raw_result)
             if boundary_type == "retriever":
                 documents = cast(RetrievalResponse, result).documents
@@ -267,9 +320,12 @@ class ManagedServicesSession:
                 )
             self._finish_capture(
                 invocation_id,
-                response=result.model_dump(mode="json"),
+                response=result.model_dump(mode="json", exclude_none=True),
                 outcome=RecordingOutcome.SUCCESS_RESPONSE,
-                fault_behavior=None if behavior is None else behavior.value,
+                fault_behavior=None if fault is None else fault.behavior,
+                fault_metadata=fault_metadata,
+                fault_seed=fault_seed,
+                fault_latency_ms=fault_latency_ms,
             )
             return result
         except asyncio.CancelledError:
@@ -278,7 +334,10 @@ class ManagedServicesSession:
                 invocation_id,
                 error=error,
                 outcome=RecordingOutcome.CANCELLED,
-                fault_behavior=None if behavior is None else behavior.value,
+                fault_behavior=None if fault is None else fault.behavior,
+                fault_metadata=fault_metadata,
+                fault_seed=fault_seed,
+                fault_latency_ms=fault_latency_ms,
             )
             raise
         except ManagedCallError as managed_error:
@@ -286,7 +345,10 @@ class ManagedServicesSession:
                 invocation_id,
                 error=managed_error,
                 outcome=_recording_error_outcome(boundary_type, managed_error),
-                fault_behavior=None if behavior is None else behavior.value,
+                fault_behavior=None if fault is None else fault.behavior,
+                fault_metadata=fault_metadata,
+                fault_seed=fault_seed,
+                fault_latency_ms=fault_latency_ms,
             )
             raise
         except Exception as error:
@@ -299,7 +361,10 @@ class ManagedServicesSession:
                 invocation_id,
                 error=safe_error,
                 outcome=_recording_error_outcome(boundary_type, safe_error),
-                fault_behavior=None if behavior is None else behavior.value,
+                fault_behavior=None if fault is None else fault.behavior,
+                fault_metadata=fault_metadata,
+                fault_seed=fault_seed,
+                fault_latency_ms=fault_latency_ms,
             )
             raise safe_error from None
         finally:
@@ -354,6 +419,9 @@ class ManagedServicesSession:
         error: ManagedCallError | None = None,
         outcome: RecordingOutcome,
         fault_behavior: str | None = None,
+        fault_metadata: Sequence[str] = (),
+        fault_seed: int | None = None,
+        fault_latency_ms: int | None = None,
         unfinished: bool = False,
     ) -> None:
         if self._recording is not None:
@@ -365,6 +433,9 @@ class ManagedServicesSession:
                 effects=(),
                 outcome=outcome,
                 fault_behavior=fault_behavior,
+                fault_metadata=fault_metadata,
+                fault_seed=fault_seed,
+                fault_latency_ms=fault_latency_ms,
                 unfinished=unfinished,
             )
 
@@ -382,9 +453,100 @@ def _validate_retrieval_response(value: object) -> RetrievalResponse:
     except ValidationError:
         raise MalformedRetrievalResponseError() from None
     identifiers = [document.document_id for document in response.documents]
-    if len(set(identifiers)) != len(identifiers):
+    if len(set(identifiers)) != len(identifiers) and (
+        "duplicate_documents" not in response.injected_faults
+    ):
         raise MalformedRetrievalResponseError()
     return response
+
+
+async def _apply_retrieval_faults(
+    retriever: object,
+    request: RetrievalRequest,
+    response: RetrievalResponse,
+    fault: Fault | None,
+) -> RetrievalResponse:
+    if fault is None:
+        return response
+    behaviors = (fault.behavior, *fault.transforms)
+    documents = list(response.documents)
+    injected = list(response.injected_faults)
+    for behavior in behaviors:
+        if behavior == "empty_results":
+            documents = []
+        elif behavior == "partial_results":
+            documents = documents[: len(documents) // 2]
+        elif behavior == "stale_document":
+            pass
+        elif behavior in {
+            "irrelevant_document_injection",
+            "contradictory_document_injection",
+        }:
+            fixture = getattr(retriever, "fault_documents", None)
+            if not callable(fixture):
+                raise RetrievalError(
+                    "injected_fixture_unavailable",
+                    "The requested retrieval fault has no registered fixture.",
+                )
+            try:
+                added = await fixture(behavior, request)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise RetrievalError(
+                    "injected_fixture_unavailable",
+                    "The requested retrieval fault has no registered fixture.",
+                ) from None
+            documents.extend(added)
+        elif behavior == "duplicate_documents" and documents:
+            documents.insert(1, documents[0].model_copy(deep=True))
+        elif behavior == "score_perturbation":
+            perturbed: list[RetrievalDocument] = []
+            for index, document in enumerate(documents):
+                value = document.raw_score
+                if value is None:
+                    value = document.score
+                if value is None:
+                    perturbed.append(document)
+                    continue
+                digest = hashlib.sha256(
+                    f"{fault.seed}\0{document.document_id}\0{index}".encode()
+                ).digest()
+                unit = int.from_bytes(digest[:8], "big") / (2**64 - 1)
+                changed = value + (unit - 0.5) * 0.2
+                perturbed.append(
+                    document.model_copy(update={"score": changed, "raw_score": changed})
+                )
+            documents = perturbed
+        elif behavior == "result_reordering":
+            ordered_documents = sorted(
+                enumerate(documents),
+                key=lambda pair: hashlib.sha256(
+                    f"{fault.seed}\0{pair[1].document_id}\0{pair[0]}".encode()
+                ).digest(),
+            )
+            documents = [document for _, document in ordered_documents]
+        elif behavior == "metadata_omission":
+            documents = [
+                document.model_copy(update={"metadata": {}}) for document in documents
+            ]
+        elif behavior == "truncated_document_content":
+            documents = [
+                document.model_copy(update={"content": document.content[:128]})
+                for document in documents
+            ]
+        elif behavior == "missing_citation_identifiers":
+            raise MalformedRetrievalResponseError()
+        elif behavior == "embedding_dimension_mismatch":
+            raise RetrievalError(
+                "embedding_dimension_mismatch",
+                "The injected query vector has an incompatible dimension.",
+            )
+        if behavior not in injected:
+            injected.append(behavior)
+    return RetrievalResponse(
+        documents=tuple(documents[: request.top_k]), injected_faults=tuple(injected)
+    )
 
 
 def _recording_error_outcome(

@@ -46,13 +46,16 @@
 **Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency; the Python SDK submits and inspects supported Rust-handler workflows without claiming Python callable execution. Local M3.6 evidence, residual limitations, and release gates are in [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 
-## M4 — Distributed worker control plane, permissions, approvals, security [IN PROGRESS]
+## M4 — Distributed workers and RAG reliability [IN PROGRESS; M4.1–M4.3 COMPLETE LOCALLY; M4.4 IMPLEMENTED, VERIFICATION INCOMPLETE]
 **Tasks:**
 - [x] M4.1 Authenticated worker registration, capability advertisement, heartbeats, registration leases, expiry, and lifecycle inspection. Local Rust/PostgreSQL tests and real two-worker/coordinator process acceptance pass; hosted CI remains pending. No task claiming or remote execution is implemented.
 - [x] M4.2 Remote Rust task claiming, capability-aware dispatch, independent worker execution, fenced result submission, durable duplicate-result acknowledgements, and crash/restart recovery. Local PostgreSQL and multi-process acceptance passed; hosted CI remains unverified.
-- [ ] M4.3–M4.6: Rust-backed deny-by-default tool policy; per-tool authorization; approval wait/resume/reject/expire; audit events; budgets; explicit isolation threat model and enforcement. NOT STARTED.
-**Exit:** Unauthorized tool effects blocked in tests; approvals survive restart; denial and expiration tested.
-**Risks:** sandbox escape, policy bypass. **Deferred:** broad enterprise IAM.
+- [x] M4.3 Distributed Python workers for explicitly allowlisted pure handlers, with optional LangGraph/LangChain adapters. Local verification passed: Rust checks (138 passed, 2 ignored), Python suite (339 passed), seven real PostgreSQL/Python process E2E tests, and two Rust worker-process acceptance tests; hosted CI remains pending.
+- [ ] M4.4 RAG reliability, optional Chroma/Qdrant/pgvector adapters, deterministic retrieval faults, retrieval/answer evaluation, and RAG regressions. Implemented locally; Chroma/Qdrant local integration tests pass; real pgvector and full distributed acceptance remain unverified because no local disposable PostgreSQL/vector service is available. Hosted CI pending.
+- [ ] M4.5 Observability. NOT STARTED.
+- [ ] M4.6 Release hardening. NOT STARTED.
+**Exit:** Supported real adapters and offline RAG examples pass; retrieval faults and metrics are deterministic; required evidence is explicit; distributed worker RAG passes against isolated PostgreSQL; optional pgvector integration is verified or explicitly excluded from supported acceptance.
+**Risks:** retrieved text is untrusted; score meaning varies by provider; adapter integrations and worker execution do not provide network isolation or semantic truth guarantees; the optional locked Chroma dependency has four unpatched advisory IDs and is temporarily excepted from the CI audit. **Deferred:** policy/approval enforcement previously listed under M4.4–M4.5 is not implemented by the RAG milestone.
 
 ## M5 — Observability and developer studio [NOT STARTED]
 **Tasks:** OpenTelemetry instrumentation; Rust query APIs; React/TypeScript/Vite dashboard; timelines; DAG; event/effect inspection; replay diff; run metrics and cost estimates.

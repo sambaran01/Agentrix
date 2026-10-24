@@ -1,0 +1,158 @@
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import httpx
+
+from agentrix.worker.config import WorkerConfig
+from agentrix.worker.registry import (
+    HandlerSafety,
+    WorkerExecutionContext,
+    WorkerRegistry,
+)
+from agentrix.worker.runtime import Worker
+
+
+def test_worker_registers_claims_executes_and_submits_over_v1_protocol() -> None:
+    worker_id = UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19a4")
+    request_log: list[tuple[str, str, dict[str, object] | None]] = []
+    worker_ref: list[Worker] = []
+    now = datetime.now(UTC)
+    lease_expires_at = now + timedelta(seconds=1.5)
+    execution_deadline_at = now + timedelta(seconds=30)
+    assignment = {
+        "status": "assigned",
+        "task": {
+            "protocol_version": "worker-protocol/v1",
+            "worker_id": str(worker_id),
+            "registration_generation": 4,
+            "workflow_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a5",
+            "step_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a6",
+            "attempt_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a7",
+            "attempt_number": 1,
+            "handler_id": "python.agent.echo",
+            "input": {"message": "hello"},
+            "operation_id": "c0e5f34f-444f-4e85-b2b9-d31a433a19a8",
+            "fencing_token": 9,
+            "lease_expires_at": lease_expires_at.isoformat(),
+            "lease_heartbeat_interval_ms": 200,
+            "execution_deadline_at": execution_deadline_at.isoformat(),
+            "execution_timeout_ms": 30_000,
+            "retry_policy": {
+                "max_attempts": 3,
+                "initial_delay_ms": 1000,
+                "max_delay_ms": 60_000,
+                "backoff_multiplier_milli": 2000,
+                "jitter_percent": 0,
+                "retryable_error_categories": [],
+                "handler_safety": "PURE",
+            },
+        },
+    }
+    claim_count = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal claim_count
+        try:
+            payload = json.loads(request.content) if request.content else None
+        except json.JSONDecodeError:
+            payload = None
+        request_log.append((request.method, request.url.path, payload))
+        if request.url.path == "/v1/workers/register":
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 4,
+                    "heartbeat_interval_ms": 10_000,
+                    "lease_duration_ms": 30_000,
+                    "server_time": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "status": "REGISTERED",
+                },
+            )
+        if request.url.path.endswith("/tasks/claim"):
+            claim_count += 1
+            if claim_count == 1:
+                return httpx.Response(200, json=assignment)
+            worker_ref[0].stop()
+            return httpx.Response(
+                200,
+                json={"status": "no_work_available", "retry_after_ms": 20},
+            )
+        if request.url.path.endswith("/start"):
+            return httpx.Response(204)
+        if "/tasks/" in request.url.path and request.url.path.endswith("/heartbeat"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "renewed",
+                    "lease_expires_at": (now + timedelta(seconds=30)).isoformat(),
+                },
+            )
+        if request.url.path.endswith("/result"):
+            assert payload["outcome"] == {
+                "outcome": "succeeded",
+                "output": {"echo": {"message": "hello"}},
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "attempt_id": assignment["task"]["attempt_id"],
+                    "accepted": True,
+                    "duplicate": False,
+                    "retry_decision": None,
+                },
+            )
+        if request.url.path.endswith("/heartbeat"):
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 4,
+                    "sequence": payload["sequence"],
+                    "duplicate": False,
+                    "status": "STOPPED",
+                    "last_heartbeat_at": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "server_time": "2026-10-24T10:00:00Z",
+                },
+            )
+        raise AssertionError(f"unexpected request path: {request.url.path}")
+
+    registry = WorkerRegistry()
+
+    @registry.handler("python.agent.echo", safety=HandlerSafety.PURE)
+    async def echo(payload: object, context: WorkerExecutionContext) -> object:
+        assert context.fencing_token == 9
+        await asyncio.sleep(0.65)
+        return {"echo": payload}
+
+    config = WorkerConfig(
+        coordinator_url="http://127.0.0.1:8080",
+        auth_token="a" * 48,
+        worker_id=worker_id,
+        concurrency=1,
+    )
+    worker = Worker(
+        registry=registry,
+        config=config,
+        transport=httpx.MockTransport(handle),
+    )
+    worker_ref.append(worker)
+    asyncio.run(worker.run_async())
+
+    assert request_log[0][1] == "/v1/workers/register"
+    assert any(path.endswith("/tasks/claim") for _, path, _ in request_log)
+    assert any(path.endswith("/start") for _, path, _ in request_log)
+    assert any(
+        "/tasks/" in path and path.endswith("/heartbeat") for _, path, _ in request_log
+    )
+    assert any(path.endswith("/result") for _, path, _ in request_log)
+    assert request_log[-1][2]["status"] == "STOPPED"

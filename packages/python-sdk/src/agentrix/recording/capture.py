@@ -4,7 +4,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
 from agentrix.recording.canonical import (
@@ -70,6 +70,9 @@ class _ObservedInteraction:
     boundary_type: str | None
     operation: str | None
     fault_behavior: str | None
+    fault_metadata: tuple[str, ...] | None
+    fault_seed: int | None
+    fault_latency_ms: int | None
     invocation_id: str
     invocation_event_id: str
     request_arguments: CapturedPayload
@@ -147,6 +150,9 @@ class RecordingCapture:
                 boundary_type=boundary_type,
                 operation=operation,
                 fault_behavior=None,
+                fault_metadata=None,
+                fault_seed=None,
+                fault_latency_ms=None,
                 invocation_id=invocation_id,
                 invocation_event_id=invocation_event_id,
                 request_arguments=request,
@@ -169,6 +175,9 @@ class RecordingCapture:
         unfinished: bool = False,
         outcome: RecordingOutcome | None = None,
         fault_behavior: str | None = None,
+        fault_metadata: Sequence[str] = (),
+        fault_seed: int | None = None,
+        fault_latency_ms: int | None = None,
     ) -> None:
         interaction = self._interactions.get(invocation_id)
         if interaction is None or interaction.outcome is not None:
@@ -260,6 +269,9 @@ class RecordingCapture:
                 )
             interaction.outcome = outcome
             interaction.fault_behavior = fault_behavior
+            interaction.fault_metadata = tuple(fault_metadata) or None
+            interaction.fault_seed = fault_seed
+            interaction.fault_latency_ms = fault_latency_ms
             interaction.attempt_ids = tuple(
                 dict.fromkeys(
                     event.attempt_id
@@ -290,6 +302,12 @@ class RecordingCapture:
         duration_seconds: float,
     ) -> Recording:
         uses_extended_boundaries = self._uses_extended_boundaries()
+        uses_retrieval_fault_schema = any(
+            interaction.fault_metadata is not None
+            or interaction.fault_seed is not None
+            or interaction.fault_latency_ms is not None
+            for interaction in self._interactions.values()
+        )
         records: list[RecordingInteraction] = []
         ordered_interactions = sorted(
             self._interactions.values(), key=lambda item: item.sequence
@@ -330,6 +348,19 @@ class RecordingCapture:
                         and observed.fault_behavior is not None
                         else None
                     ),
+                    fault_metadata=(
+                        cast(Any, observed.fault_metadata)
+                        if uses_retrieval_fault_schema
+                        else None
+                    ),
+                    fault_seed=(
+                        observed.fault_seed if uses_retrieval_fault_schema else None
+                    ),
+                    fault_latency_ms=(
+                        observed.fault_latency_ms
+                        if uses_retrieval_fault_schema
+                        else None
+                    ),
                     invocation_id=observed.invocation_id,
                     invocation_event_id=observed.invocation_event_id,
                     attempt_ids=observed.attempt_ids,
@@ -353,7 +384,13 @@ class RecordingCapture:
             else RecordingCompleteness.COMPLETE
         )
         return Recording(
-            recording_schema_version=2 if uses_extended_boundaries else 1,
+            recording_schema_version=(
+                3
+                if uses_retrieval_fault_schema
+                else 2
+                if uses_extended_boundaries
+                else 1
+            ),
             recording_id=self.recording_id,
             source_run_id=self.source_run_id,
             scenario_identifier=self.scenario_identifier,

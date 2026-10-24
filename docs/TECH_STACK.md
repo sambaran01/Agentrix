@@ -20,9 +20,11 @@
 | Serde / serde_json | Rust serialization and JSON | M3.1 | Health/error JSON and future versioned HTTP/JSON contracts |
 | thiserror / anyhow | Rust domain/library and application-level errors | M3.1 | Explicit typed errors with application context |
 | tracing / tracing-subscriber | Rust structured logging | M3.1 | Request spans and service lifecycle diagnostics |
-| HTTP/JSON (versioned) | Python SDK ↔ Rust workflow API; Rust workers ↔ coordinator | M3.5 / M4.1–M4.2 | Explicit v1 workflow and authenticated registration/execution protocol; workers never connect to PostgreSQL |
-| `agentrix-protocol` | Shared Rust worker wire models (`worker-protocol/v1`, additive `task_execution_v1`) | M4.1–M4.2 | Avoid duplicated coordinator/worker contracts |
+| HTTP/JSON (versioned) | Python SDK and Python/Rust workers ↔ Rust coordinator | M3.5 / M4.1–M4.3 | Workflow API plus authenticated `worker-protocol/v1`; additive runtime feature negotiation; workers never connect to PostgreSQL |
+| `agentrix-protocol` | Shared Rust worker wire models (`worker-protocol/v1`, `task_execution_v1`, `python_execution_v1`) | M4.1–M4.3 | Shared coordinator/Rust worker contract and Python-compatible JSON fixtures |
 | `agentrix-worker` | Separate Rust registration, heartbeat, and opt-in pure-handler execution executable | M4.1–M4.2 | Independent process lifecycle and execution; PostgreSQL remains coordinator-only |
+| Python worker runtime | Optional `agentrix[worker]`, HTTPX, async runtime, bounded sync pool | M4.3 | Runs only locally registered trusted `python.*` pure handlers; uses Rust-owned claims, retries, leases, and results |
+| LangChain Core / LangGraph | Optional Python adapters (`langchain`, `langgraph` extras) | M2.4 / M4.3 | Existing local integrations plus trusted, locally constructed remote handler wrappers; no mandatory framework dependency |
 | tonic / Prost | Optional future Rust RPC | M3+ only if justified | Adopt only for demonstrated protocol requirements |
 | cargo test / cargo fmt / cargo clippy | Rust tests, formatting, linting | M3.1 | Rust quality gates begin with the Rust workspace |
 | OpenTelemetry | Python/Rust traces and metrics | M5 | Cross-component observability |
@@ -31,14 +33,21 @@
 | React Flow | DAG visualization | M5 | Workflow graph |
 | Redis Streams | Worker notifications/coordination | M6 | Horizontal scaling; never source of truth |
 | Docker Compose | Local multi-service setup | M3+ | Reproducible integration environment |
-| Qdrant | Optional RAG test target | M2+ | Integration, not a core requirement |
+| Chroma / Qdrant / pgvector | Optional managed retrieval adapters | M4.4 | Local Chroma, in-memory Qdrant, read-only pgvector; not coordinator storage |
 | GitHub Actions | CI | M1 | Automated verification |
 
 ## Deliberately deferred
 Kubernetes, service mesh, hosted auth, managed queues beyond the M6 Redis Streams coordination role, cloud billing. Introduce only with measurable need.
 
 ## Dependency boundaries
-Core Python `agentrix` package should import no optional agent framework or HTTP client. Use extras for integrations. M1/M2 local artifacts live under `.agentrix/runs/`; M3 PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend does not absorb Python AI-agent execution. M3.5's HTTPX-backed Python client submits Rust handler IDs and inspects durable state; M4.2 does not execute Python callables or introduce a Python worker protocol. Remote Rust handler dispatch is opt-in and currently restricted to coordinator-allowlisted pure handlers.
+Core Python `agentrix` imports no optional agent framework or HTTP client. Use extras for durable client, worker, and framework integrations. M1/M2 local artifacts live under `.agentrix/runs/`; PostgreSQL is authoritative for durable workflows. Never use Redis alone for persisted workflow truth. The Rust backend owns durable scheduling and state; M4.3 Python workers execute only trusted, explicitly registered pure handlers through the existing fenced protocol. Remote Rust and Python dispatch are opt-in and gated by coordinator allowlists. Neither runtime receives executable workflow payloads or direct database access.
 
 ## Decisions to revisit
 Consider tonic/Prost only if measured worker-protocol requirements justify RPC; object storage for large traces; dashboard deployment mode. Record implementation decisions without changing the defined system boundaries.
+## M4.4 optional retrieval dependencies
+The chroma extra contains the local Chroma client; qdrant contains the
+Qdrant client and supports its in-memory local mode; pgvector contains asyncpg
+for the read-only adapter and requires a caller-provisioned PostgreSQL vector
+extension. The rag extra contains the local fixture/evaluation surface and
+does not require a cloud model or vector service. None is a core dependency,
+and none replaces the Rust coordinator database.

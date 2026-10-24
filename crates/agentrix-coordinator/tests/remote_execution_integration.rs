@@ -281,6 +281,105 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 }
 
 #[tokio::test]
+async fn python_remote_claim_requires_server_allowlist_and_python_feature() {
+    let database = support::TestDatabase::migrated().await;
+    let config = AppConfig::from_pairs([
+        ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+        ("AGENTRIX_DATABASE_URL", database.connection_url().as_str()),
+        ("AGENTRIX_EXECUTION_MODE", "remote"),
+        ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+        ("AGENTRIX_WORKER_AUTH_TOKEN", TOKEN),
+        (
+            "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+            "python.agent.echo",
+        ),
+    ])
+    .unwrap();
+    let router = build_router_with_execution(
+        config,
+        Some(WorkflowRepository::new(database.repository.pool().clone())),
+        reference_handlers().unwrap(),
+        WorkerReadiness::default(),
+    );
+    let (create_status, workflow) = send_json(
+        &router,
+        authorized_post(
+            "/v1/workflows".to_owned(),
+            json!({
+                "name": "python-worker-remote",
+                "input": {},
+                "steps": [{
+                    "name": "python-echo",
+                    "handler_id": "python.agent.echo",
+                    "input": null
+                }]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "{workflow}");
+
+    let worker_id = WorkerId::new();
+    let instance_id = WorkerInstanceId::new();
+    let (register_status, registration) = send_json(
+        &router,
+        authorized_post(
+            "/v1/workers/register".to_owned(),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "worker_id": worker_id,
+                "instance_id": instance_id,
+                "runtime_version": "python-test",
+                "capabilities": {
+                    "runtime": "python",
+                    "handler_ids": ["python.agent.echo"],
+                    "protocol_features": [
+                        "registration_v1",
+                        "heartbeats_v1",
+                        "graceful_stop_v1",
+                        "task_execution_v1",
+                        "python_execution_v1"
+                    ],
+                    "max_concurrency": 1
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(register_status, StatusCode::OK, "{registration}");
+    let generation = registration["registration_generation"].as_u64().unwrap();
+    let (heartbeat_status, heartbeat) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/heartbeat"),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "instance_id": instance_id,
+                "registration_generation": generation,
+                "sequence": 1,
+                "status": "ACTIVE"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(heartbeat_status, StatusCode::OK, "{heartbeat}");
+
+    let (claim_status, claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(claim_status, StatusCode::OK, "{claim}");
+    assert_eq!(claim["status"], "assigned");
+    assert_eq!(claim["task"]["handler_id"], "python.agent.echo");
+    assert!(claim["task"].get("input").is_some());
+    assert!(claim["task"]["input"].is_null());
+}
+
+#[tokio::test]
 async fn remote_dispatch_requires_advertised_server_safe_capability() {
     let database = support::TestDatabase::migrated().await;
     let router = configured_router(&database);

@@ -1,5 +1,6 @@
 """Strict provider-neutral model and retrieval payloads."""
 
+import math
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import (
@@ -21,6 +22,7 @@ MAX_MANAGED_PAYLOAD_BYTES = 256 * 1024
 MAX_MODEL_MESSAGES = 128
 MAX_MODEL_TOOLS = 32
 MAX_RETRIEVAL_DOCUMENTS = 100
+MAX_EMBEDDING_DIMENSION = 65_536
 
 
 class ManagedModel(BaseModel):
@@ -108,8 +110,42 @@ class ModelResponse(ManagedModel):
 
 
 class RetrievalRequest(ManagedModel):
-    query: NonEmptyString
+    query: NonEmptyString = Field(max_length=MAX_MANAGED_PAYLOAD_BYTES)
     top_k: int = Field(default=5, gt=0, le=100)
+    query_embedding: tuple[float, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_EMBEDDING_DIMENSION
+    )
+    embedding_model: NonEmptyString | None = Field(default=None, max_length=256)
+    metadata_filter: JsonObject | None = None
+
+    @field_validator("query_embedding", mode="before")
+    @classmethod
+    def embedding_must_be_finite_numeric_sequence(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, (tuple, list)) or not value:
+            raise ValueError("query_embedding must be a non-empty numeric sequence")
+        if len(value) > MAX_EMBEDDING_DIMENSION:
+            raise ValueError("query_embedding exceeds the maximum dimension")
+        if any(type(item) not in (int, float) for item in value):
+            raise ValueError("query_embedding must contain finite numeric values")
+        if any(not math.isfinite(item) for item in value):
+            raise ValueError("query_embedding must contain finite numeric values")
+        return tuple(float(item) for item in value)
+
+    @field_validator("metadata_filter", mode="before")
+    @classmethod
+    def filter_must_be_bounded_json(cls, value: object) -> object:
+        if value is None:
+            return None
+        return _validate_bounded_json_object(value, "retrieval metadata filter")
+
+    @model_validator(mode="after")
+    def embedding_model_requires_vector(self) -> "RetrievalRequest":
+        if self.embedding_model is not None and self.query_embedding is None:
+            raise ValueError("embedding_model requires query_embedding")
+        _validate_bounded_json_value(self.model_dump(mode="json"), "retrieval request")
+        return self
 
 
 class RetrievalDocument(ManagedModel):
@@ -117,6 +153,20 @@ class RetrievalDocument(ManagedModel):
     content: str = Field(max_length=MAX_MANAGED_PAYLOAD_BYTES)
     metadata: JsonObject = Field(default_factory=dict)
     score: float | None = None
+    raw_score: float | None = None
+    score_semantics: Literal[
+        "unspecified",
+        "distance",
+        "cosine_distance",
+        "euclidean_distance",
+        "squared_euclidean_distance",
+        "similarity",
+        "cosine_similarity",
+        "dot_product",
+        "overlap",
+        "provider_native",
+    ] = "unspecified"
+    score_higher_is_better: bool | None = None
     version: str | None = None
 
     @field_validator("metadata", mode="before")
@@ -132,10 +182,16 @@ class RetrievalDocument(ManagedModel):
 
 class RetrievalResponse(ManagedModel):
     documents: tuple[RetrievalDocument, ...] = Field(max_length=MAX_RETRIEVAL_DOCUMENTS)
+    injected_faults: tuple[str, ...] = Field(default=(), max_length=16)
 
     @model_validator(mode="after")
     def response_must_be_bounded(self) -> "RetrievalResponse":
         _validate_bounded_json_value(self.model_dump(mode="json"), "retrieval response")
+        identifiers = [document.document_id for document in self.documents]
+        if len(set(identifiers)) != len(identifiers) and (
+            "duplicate_documents" not in self.injected_faults
+        ):
+            raise ValueError("retrieval response document IDs must be unique")
         return self
 
 

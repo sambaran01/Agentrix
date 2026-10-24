@@ -256,3 +256,51 @@ does not mock the HTTP service or PostgreSQL path.
 These checks demonstrate local crash/recovery behavior for pure handlers, not
 exactly-once invocation, external-effect recovery, secure remote deployment, or
 production-scale throughput. Hosted CI still requires an actual completed run.
+
+## M4.3 Python worker checks
+
+Python unit tests cover strict protocol parsing, handler registration and
+safety, bounded synchronous execution, async execution, cancellation, result
+retry, configuration, and optional LangGraph/LangChain adapters. The
+`tests/test_durable_e2e.py` acceptance cases run independent Python worker
+processes against the Rust coordinator and a disposable PostgreSQL database;
+they cover echo and framework handlers, lease recovery after an OS process
+kill, coordinator restart, and cancellation preventing stale completion.
+These cases are skipped unless `AGENTRIX_DURABLE_TEST_DATABASE_URL` names a
+loopback disposable database.
+
+```powershell
+$env:AGENTRIX_DURABLE_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+uv run pytest -q tests/test_durable_e2e.py -ra
+```
+
+Set the LangGraph/LangChain extras for framework cases. A local in-memory
+simulation tool call verifies managed-boundary wiring only; it is not persisted
+as a remote external effect. These tests do not establish Python sandboxing,
+exactly-once invocation, distributed M2 replay, arbitrary network isolation, or
+hosted CI success.
+## M4.4 RAG reliability checks
+Offline tests cover seeded local policy fixtures, deterministic embeddings,
+retrieval fault transforms, duplicate-aware ranking metrics, literal answer
+checks, versioned comparison reports, recording v3 and strict managed-boundary
+replay. Chroma and Qdrant tests use local/in-memory clients. pgvector tests
+require an explicitly configured isolated database with the vector extension
+and must fail rather than substitute mocks when that service is expected.
+
+The distributed RAG acceptance test starts the independent Python worker
+against the Rust coordinator and PostgreSQL, then verifies a persisted
+LangGraph output. Run it with:
+
+    $env:AGENTRIX_DURABLE_TEST_DATABASE_URL = "postgres://USER:PASSWORD@127.0.0.1:5432/agentrix_test"
+    uv run pytest -q tests/test_durable_e2e.py -k langgraph_rag
+
+It is skipped without the explicit disposable DSN; unit tests do not substitute
+for that acceptance path. Current local audit has no running Docker daemon or
+explicit pgvector test database, so those real database checks remain
+unverified. Hosted workflow results must be checked separately.
+
+The locked dependency audit reports unpatched advisories for the optional
+Chroma dependency. CI excludes only those four advisory IDs with
+`--ignore-until-fixed`; this exception remains until upstream publishes fixes.
+The audit must be re-run against the lockfile before release, and the exception
+must be removed when the advisories are resolved.

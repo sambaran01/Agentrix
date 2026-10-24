@@ -90,6 +90,18 @@ fn execution_feature_is_explicit_and_serialization_is_stable() {
 }
 
 #[test]
+fn python_runtime_and_execution_feature_are_explicit_protocol_values() {
+    let runtime: WorkerRuntime = serde_json::from_str("\"python\"").unwrap();
+    let feature: WorkerFeature = serde_json::from_str("\"python_execution_v1\"").unwrap();
+    assert_eq!(serde_json::to_string(&runtime).unwrap(), "\"python\"");
+    assert_eq!(
+        serde_json::to_string(&feature).unwrap(),
+        "\"python_execution_v1\""
+    );
+    assert!(serde_json::from_str::<WorkerRuntime>("\"javascript\"").is_err());
+}
+
+#[test]
 fn worker_instance_id_requires_canonical_hyphenated_uuid() {
     let uuid = Uuid::new_v4();
     let instance = WorkerInstanceId::from_uuid(uuid);

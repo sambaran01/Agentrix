@@ -7,8 +7,19 @@ dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7", "typer>=0.12,<1"]
 
 [project.optional-dependencies]
 durable = ["httpx>=0.28,<1"]
+worker = ["httpx>=0.28,<1"]
+langchain = ["langchain-core>=1.6,<2"]
 langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.6,<2"]
 openai = ["openai>=3.0,<4"]
+chroma = ["chromadb>=1.5,<2"]
+qdrant = ["qdrant-client>=1.19,<2"]
+pgvector = ["pgvector>=0.5,<1", "psycopg[binary]>=3.3,<4"]
+rag = [
+    "chromadb>=1.5,<2",
+    "qdrant-client>=1.19,<2",
+    "pgvector>=0.5,<1",
+    "psycopg[binary]>=3.3,<4",
+]
 
 [project.scripts]
 agentrix = "agentrix.cli:main"
@@ -19,6 +30,7 @@ safe-refund = "agentrix.examples.refund_agents:register_safe_refund"
 langgraph-unsafe-refund = "agentrix.examples.langgraph_refund:register_langgraph_unsafe_refund"
 langgraph-safe-refund = "agentrix.examples.langgraph_refund:register_langgraph_safe_refund"
 support-policy-rag = "agentrix.examples.support_policy_rag:register_support_policy_rag"
+langgraph-support-policy-rag = "agentrix.examples.langgraph_support_policy_rag:register_langgraph_support_policy_rag"
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14"]

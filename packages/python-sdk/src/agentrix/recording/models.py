@@ -120,6 +120,33 @@ type RecordingFaultBehavior = Literal[
     "stale_document",
     "malformed_response",
     "backend_error",
+    "connection_failure",
+    "increased_latency",
+    "duplicate_documents",
+    "irrelevant_document_injection",
+    "contradictory_document_injection",
+    "score_perturbation",
+    "result_reordering",
+    "metadata_omission",
+    "missing_citation_identifiers",
+    "truncated_document_content",
+    "embedding_dimension_mismatch",
+]
+
+type RecordingFaultMetadata = Literal[
+    "empty_results",
+    "partial_results",
+    "connection_failure",
+    "increased_latency",
+    "duplicate_documents",
+    "irrelevant_document_injection",
+    "contradictory_document_injection",
+    "score_perturbation",
+    "result_reordering",
+    "metadata_omission",
+    "missing_citation_identifiers",
+    "truncated_document_content",
+    "embedding_dimension_mismatch",
 ]
 
 
@@ -130,6 +157,9 @@ class RecordingInteraction(RecordingModel):
     boundary_type: Literal["tool", "model", "retriever"] | None = None
     operation: Literal["call", "generate", "search"] | None = None
     fault_behavior: RecordingFaultBehavior | None = None
+    fault_metadata: tuple[RecordingFaultMetadata, ...] | None = None
+    fault_seed: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1)
+    fault_latency_ms: int | None = Field(default=None, ge=0, le=30_000)
     invocation_id: str
     invocation_event_id: str
     attempt_ids: tuple[str, ...] = ()
@@ -195,7 +225,7 @@ class RecordingExecutionMetadata(RecordingModel):
 
 
 class Recording(RecordingModel):
-    recording_schema_version: Literal[1, 2] = 1
+    recording_schema_version: Literal[1, 2, 3] = 1
     canonicalization_version: str = Field(
         default="agentrix-json-v1", min_length=1, max_length=64
     )
@@ -231,7 +261,7 @@ class Recording(RecordingModel):
             for interaction in self.interactions
         ):
             raise ValueError("schema-v2 recordings require typed managed boundaries")
-        if self.recording_schema_version == 2:
+        if self.recording_schema_version in (2, 3):
             expected_operations = {
                 "tool": "call",
                 "model": "generate",
@@ -249,6 +279,39 @@ class Recording(RecordingModel):
                     raise ValueError(
                         "model and retrieval interactions cannot contain effects"
                     )
+        if self.recording_schema_version in (1, 2) and any(
+            interaction.fault_metadata is not None
+            or interaction.fault_seed is not None
+            or interaction.fault_latency_ms is not None
+            or interaction.fault_behavior
+            in {
+                "connection_failure",
+                "increased_latency",
+                "duplicate_documents",
+                "irrelevant_document_injection",
+                "contradictory_document_injection",
+                "score_perturbation",
+                "result_reordering",
+                "metadata_omission",
+                "missing_citation_identifiers",
+                "truncated_document_content",
+                "embedding_dimension_mismatch",
+            }
+            for interaction in self.interactions
+        ):
+            raise ValueError("retrieval fault metadata requires schema version 3")
+        if any(
+            interaction.boundary_type != "retriever"
+            and (
+                interaction.fault_metadata is not None
+                or interaction.fault_seed is not None
+                or interaction.fault_latency_ms is not None
+            )
+            for interaction in self.interactions
+        ):
+            raise ValueError(
+                "retrieval fault metadata requires a retriever interaction"
+            )
         if self.execution_metadata is not None and (
             self.execution_metadata.started_at.tzinfo is None
             or self.execution_metadata.ended_at.tzinfo is None

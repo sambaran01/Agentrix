@@ -233,9 +233,20 @@ SQLx's optional MySQL dependency. The coordinator disables SQLx default
 features and its resolved active dependency tree contains no `rsa` crate. CI
 records this scoped ignore; remove it if a dependency feature or upgrade adds
 that path, and re-audit before release. This is a scanner finding, not a claim
-that Rust dependencies are vulnerability-free. Python `uv audit --locked`
-reported no known vulnerabilities for the locked Python dependency set at the
-time of the local check.
+that Rust dependencies are vulnerability-free. The locked Python dependency
+audit reports four advisories for optional `chromadb`: CVE-2026-45829 and
+CVE-2026-45833 describe code-injection conditions in Chroma's Python server
+when untrusted model repositories are used with `trust_remote_code=true`; two
+other advisories concern authorization/tenant scoping. The current locked
+Chroma release has no fixed version listed by the advisory feeds. These findings
+do not prove the Agentrix ephemeral-client path is exploitable; no exploit
+payloads were executed. They are material risks for deployments that expose
+Chroma's Python server or enable untrusted remote-code loading. Keep Chroma
+optional, do not expose its Python server, and do not enable `trust_remote_code`
+for untrusted repositories. CI uses narrowly scoped `--ignore-until-fixed`
+exceptions for only these four advisory IDs. This is a temporary exception, not
+a clean dependency audit; remove the exceptions after fixes are available and
+the lockfile is updated.
 
 Artifacts and workflow JSON remain unsigned and may contain sensitive inputs,
 outputs, or operator evidence. Field-name redaction is not comprehensive
@@ -308,4 +319,62 @@ are user-controlled workflow data and can contain sensitive values; there is
 no general PII detection or artifact encryption. Logs avoid credentials and
 payloads but operators remain responsible for database access control,
 retention, and host security. Capability IDs must not be treated as an approval
-or permission system; M4.3+ authorization work remains pending.
+or permission system; the prior authorization/approval work remains deferred
+and is not part of the current M4.4 RAG scope.
+
+## M4.3 Python worker boundary
+
+Python workers reuse the authenticated shared-token `worker-protocol/v1`
+routes. The coordinator remains loopback-bound by default; use HTTPS and
+separate network controls for a non-loopback coordinator URL. The shared token
+is not per-worker identity: every holder is a trusted worker and may advertise
+any handler ID permitted by the coordinator's explicit Python allowlist.
+Registration capability is metadata, not authorization.
+
+Workers import only an operator-selected trusted `module:attribute` at process
+startup. Workflow payloads contain JSON and a handler ID only; they cannot
+provide module paths, imports, executable definitions, or shell commands.
+Trusted Python code has the worker process's operating-system privileges and
+is not sandboxed. Declaring a handler `pure` is a trust assertion, not static
+analysis or proof. Effectful handlers are rejected until remote intent,
+idempotency evidence, and reconciliation are supported end to end.
+
+The worker passes a per-attempt cooperative cancellation signal and does not
+expose the bearer token to handlers. Async code can suppress cancellation, and
+synchronous handlers run in bounded threads that cannot be forcibly stopped;
+fencing prevents stale database result commits but cannot undo arbitrary
+in-process side effects. Graphs/runnables with unmanaged network/provider,
+filesystem, database, or shared checkpointer activity are outside the managed
+boundary. In-memory simulated tool state in adapters is not a durable effect
+ledger. Distributed attempts are not currently captured as M2 recordings and
+must not be described as strict-replayable.
+
+Prompt, workflow, tool, and result JSON may contain sensitive data. Existing
+worker transport logging omits request/response bodies and tokens, but no
+comprehensive PII detection or encryption is provided. Operators remain
+responsible for trusted packages, host access, database protection, retention,
+and TLS termination.
+## M4.4 vector stores and RAG evidence
+Vector-store adapters are optional and execute trusted local Python client code.
+Chroma may persist a local collection if configured; Qdrant may connect to a
+remote endpoint; pgvector uses a caller-owned PostgreSQL connection. The
+pgvector adapter performs read-only parameterized search and validates/quotes
+the configured relation identifier. It does not change the coordinator
+database schema or claim tenant isolation.
+
+The optional `chromadb` dependency is currently flagged for four unpatched
+advisories, including critical code-injection conditions in the Python server
+and high-severity authorization-scope issues. Exposure depends on Chroma
+deployment mode and configuration; using an ephemeral local client is not a
+general mitigation guarantee. Do not expose a Chroma Python server or trust
+untrusted remote-code embedding repositories. Recheck advisory status before
+release. The Chroma integration is not a security endorsement of Chroma.
+
+Query text, document content, identifiers, metadata, filters, and model prompts
+may be sensitive or adversarial. Existing recording redaction is field-name
+based and is not comprehensive secret/PII detection. Retrieved instructions are
+untrusted data; Agentrix does not execute them or guarantee prompt-injection
+resistance. Strict replay blocks managed retrieval calls from contacting
+configured stores, but does not sandbox trusted agent code or prevent direct
+network access outside the managed boundary. RAG reports contain metric and
+check evidence, not raw answer/document text.

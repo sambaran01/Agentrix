@@ -15,7 +15,9 @@ use sqlx::{PgPool, Postgres, Row, Transaction, query_as, query_scalar};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use agentrix_protocol::worker::{WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature};
+use agentrix_protocol::worker::{
+    WORKER_PROTOCOL_V1, WorkerCapabilities, WorkerFeature, WorkerRuntime,
+};
 
 use super::{
     PersistenceError,
@@ -37,6 +39,7 @@ struct RemoteClaimContext {
     registration_generation: i64,
     authentication_fingerprint: [u8; 32],
     server_safe_handler_ids: Vec<String>,
+    server_safe_python_handler_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -466,6 +469,7 @@ impl WorkflowRepository {
         registration_generation: u64,
         authentication_fingerprint: [u8; 32],
         server_safe_handler_ids: Vec<String>,
+        server_safe_python_handler_ids: Vec<String>,
         lease_duration: Duration,
     ) -> Result<Option<ClaimedStep>, PersistenceError> {
         let registration_generation = i64::try_from(registration_generation)
@@ -477,6 +481,7 @@ impl WorkflowRepository {
                 registration_generation,
                 authentication_fingerprint,
                 server_safe_handler_ids,
+                server_safe_python_handler_ids,
             }),
         )
         .await
@@ -517,14 +522,25 @@ impl WorkflowRepository {
             }
         }
         let eligible_handler_ids = remote_capabilities.as_ref().map(|capabilities| {
+            let Some(remote) = remote.as_ref() else {
+                return Vec::new();
+            };
+            let server_safe_handler_ids = match capabilities.runtime {
+                WorkerRuntime::Rust => &remote.server_safe_handler_ids,
+                WorkerRuntime::Python => {
+                    if !capabilities
+                        .protocol_features
+                        .contains(&WorkerFeature::PythonExecutionV1)
+                    {
+                        return Vec::new();
+                    }
+                    &remote.server_safe_python_handler_ids
+                }
+            };
             capabilities
                 .handler_ids
                 .iter()
-                .filter(|identifier| {
-                    remote
-                        .as_ref()
-                        .is_some_and(|remote| remote.server_safe_handler_ids.contains(identifier))
-                })
+                .filter(|identifier| server_safe_handler_ids.contains(identifier))
                 .cloned()
                 .collect::<Vec<_>>()
         });
@@ -2488,6 +2504,13 @@ async fn lock_remote_registration(
     if !capabilities
         .protocol_features
         .contains(&WorkerFeature::TaskExecutionV1)
+    {
+        return Err(PersistenceError::RemoteExecutionNotAllowed);
+    }
+    if capabilities.runtime == WorkerRuntime::Python
+        && !capabilities
+            .protocol_features
+            .contains(&WorkerFeature::PythonExecutionV1)
     {
         return Err(PersistenceError::RemoteExecutionNotAllowed);
     }

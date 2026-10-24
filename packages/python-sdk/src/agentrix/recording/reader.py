@@ -63,10 +63,10 @@ def read_recording(
     if not isinstance(document, dict):
         raise RecordingReadError("Recording must contain a JSON object.")
     version = document.get("recording_schema_version")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise RecordingReadError(
             "Unsupported recording schema version; this reader supports versions "
-            "1 and 2."
+            "1, 2, and 3."
         )
     try:
         recording = Recording.model_validate_json(payload, strict=True)

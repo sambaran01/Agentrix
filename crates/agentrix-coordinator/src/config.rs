@@ -125,6 +125,7 @@ pub struct WorkerControlConfig {
     pub lease_duration: Duration,
     pub expiration_scan_interval: Duration,
     pub max_metadata_bytes: usize,
+    pub python_handler_allowlist: Vec<String>,
 }
 
 impl Default for WorkerControlConfig {
@@ -136,6 +137,7 @@ impl Default for WorkerControlConfig {
             lease_duration: Duration::from_secs(30),
             expiration_scan_interval: Duration::from_secs(2),
             max_metadata_bytes: 4_096,
+            python_handler_allowlist: Vec::new(),
         }
     }
 }
@@ -268,6 +270,7 @@ impl AppConfig {
         let mut worker_lease_seconds = 30;
         let mut worker_expiration_scan_seconds = 2;
         let mut worker_max_metadata_bytes = 4_096;
+        let mut python_handler_allowlist = Vec::new();
 
         for (key, value) in pairs {
             match key.as_str() {
@@ -400,6 +403,13 @@ impl AppConfig {
                         16_384,
                     )?;
                 }
+                "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST" => {
+                    python_handler_allowlist = value
+                        .split(',')
+                        .filter(|identifier| !identifier.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -449,6 +459,7 @@ impl AppConfig {
             lease_duration: Duration::from_secs(worker_lease_seconds),
             expiration_scan_interval: Duration::from_secs(worker_expiration_scan_seconds),
             max_metadata_bytes: worker_max_metadata_bytes as usize,
+            python_handler_allowlist,
         };
 
         match (
@@ -602,6 +613,32 @@ impl AppConfig {
                 "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
             ));
         }
+        let python_handlers = &self.worker_control.python_handler_allowlist;
+        if python_handlers.len() > 128
+            || python_handlers.iter().any(|identifier| {
+                !identifier.starts_with("python.") || !valid_handler_identifier(identifier)
+            })
+            || {
+                let mut sorted = python_handlers.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                sorted.len() != python_handlers.len()
+            }
+        {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+                "up to 128 unique python.* handler identifiers",
+            ));
+        }
+        if !python_handlers.is_empty()
+            && (self.execution_mode != WorkflowExecutionMode::Remote
+                || !self.worker_control.enabled)
+        {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+                "remote execution with the authenticated worker control plane enabled",
+            ));
+        }
         if !(1..=199).contains(&self.worker_control.heartbeat_interval.as_secs())
             || self.worker_control.heartbeat_interval.subsec_nanos() != 0
             || !(3..=600).contains(&self.worker_control.lease_duration.as_secs())
@@ -654,6 +691,19 @@ impl AppConfig {
         }
         Ok(())
     }
+}
+
+fn valid_handler_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier.len() <= 64
+        && identifier.is_ascii()
+        && identifier.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
+        && identifier
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 fn parse_bounded_integer(
@@ -800,5 +850,52 @@ mod persistence_tests {
         ])
         .unwrap_err();
         assert!(error.to_string().contains("AGENTRIX_WORKFLOW_LEASE_SECS"));
+    }
+
+    #[test]
+    fn python_worker_allowlist_is_explicit_and_remote_only() {
+        let config = AppConfig::from_pairs([
+            ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+            ("AGENTRIX_DATABASE_URL", "postgres://localhost/agentrix"),
+            ("AGENTRIX_EXECUTION_MODE", "remote"),
+            ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+            (
+                "AGENTRIX_WORKER_AUTH_TOKEN",
+                "a-long-worker-token-with-at-least-32-bytes",
+            ),
+            (
+                "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+                "python.agent.echo,python.agent.graph",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            config.worker_control.python_handler_allowlist,
+            vec!["python.agent.echo", "python.agent.graph"]
+        );
+        assert!(
+            AppConfig::from_pairs([(
+                "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+                "python.agent.echo",
+            )])
+            .is_err()
+        );
+        assert!(
+            AppConfig::from_pairs([
+                ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+                ("AGENTRIX_DATABASE_URL", "postgres://localhost/agentrix"),
+                ("AGENTRIX_EXECUTION_MODE", "remote"),
+                ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+                (
+                    "AGENTRIX_WORKER_AUTH_TOKEN",
+                    "a-long-worker-token-with-at-least-32-bytes",
+                ),
+                (
+                    "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST",
+                    "python.agent.echo,python.agent.echo",
+                ),
+            ])
+            .is_err()
+        );
     }
 }

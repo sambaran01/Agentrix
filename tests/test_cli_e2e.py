@@ -59,6 +59,10 @@ def test_reference_agents_are_declared_as_installable_entry_points() -> None:
         "support-policy-rag": (
             "agentrix.examples.support_policy_rag:register_support_policy_rag"
         ),
+        "langgraph-support-policy-rag": (
+            "agentrix.examples.langgraph_support_policy_rag:"
+            "register_langgraph_support_policy_rag"
+        ),
     }
 
 

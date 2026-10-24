@@ -25,9 +25,11 @@ flowchart TD
     Scheduler <--> PG
 
     subgraph Execution[Execution plane - Python]
-        Worker[Future Python workers - not part of M3.5]
+        Worker[Trusted Python worker - pure handlers, M4.3]
+        RustWorker[Remote Rust worker - pure handlers, M4.2]
     end
-    Scheduler <-->|Versioned HTTP/JSON - later M3| Worker
+    API <-->|Authenticated worker-protocol/v1 + python_execution_v1| Worker
+    API <-->|Authenticated worker-protocol/v1 + task_execution_v1| RustWorker
     Scheduler <-.->|Wake-up and delivery hints only - M6| Redis[(Redis Streams)]
 
     subgraph Observability[Observability plane - M5]
@@ -73,8 +75,8 @@ not network isolation.
 
 ## M3 control and execution planes
 - **Control plane (Rust):** stable Rust with Tokio for bounded asynchronous orchestration and scheduling; Axum for backend APIs; Tower/tower-http middleware; SQLx for PostgreSQL access and migrations; Serde/serde_json for versioned wire and stored formats. It owns workflow lifecycle/transitions, task dispatch, worker leases and fencing, retry/backoff, checkpoint persistence, crash recovery/resumption, cancellation/timeouts, durable action records and idempotency coordination, permissions/approval enforcement as M4 arrives, event persistence, and operational APIs.
-- **Execution plane:** Python owns AI-agent execution and integrations. Durable workflows execute only registered Rust handlers: in-process in M3 and, optionally, in separate `agentrix-worker` processes from M4.2. M4.2 permits only coordinator-allowlisted pure handlers; it does not run Python callables.
-- **Service boundary:** coordinator and workers communicate over versioned HTTP/JSON (`worker-protocol/v1`, with additive `task_execution_v1` negotiation). Workers do not connect directly to PostgreSQL. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
+- **Execution plane:** Python owns AI-agent execution and integrations. M3 executes registered Rust handlers in-process; M4.2 adds remote Rust handlers, and M4.3 adds explicitly registered pure Python handlers in a separate worker process. LangChain and LangGraph remain optional Python orchestration adapters. Neither worker runtime accepts executable code from workflow JSON.
+- **Service boundary:** coordinator and workers communicate over versioned HTTP/JSON (`worker-protocol/v1`, with additive `task_execution_v1` and `python_execution_v1` negotiation). Workers do not connect directly to PostgreSQL. Tonic/Prost is an optional future RPC choice only if measured needs justify it. Do not migrate the Python SDK or add PyO3/native bindings as part of this architecture decision.
 - **Persistence plane (PostgreSQL):** authoritative workflows, step states, leases, action records, event ordering, checkpoints, and audit. Rust uses transactional SQLx operations; recovery derives from committed database state.
 - **Coordination plane (Redis Streams, M6):** wake-up/delivery hints for distributed workers, never authoritative state. Every delivery must be reconciled against PostgreSQL state and fencing.
 - **Observability plane (M5):** Rust and Python emit OpenTelemetry signals; React/TypeScript dashboard reads actual run/workflow data through Rust query APIs. Telemetry and UI are not workflow truth.
@@ -97,8 +99,14 @@ and expiry for independent Rust worker processes. M4.2 adds opt-in remote
 claiming and execution of coordinator-approved pure Rust handlers, using the
 same PostgreSQL attempts, fencing, and retry state as local execution. Remote
 external-effect handlers remain disabled until their safety protocol is
-available. DAG scheduling remains future work. The Python local-run,
-recording, replay, and regression paths remain separate.
+available. M4.3 reuses those same authenticated claim, lease, and result routes
+for operator-registered pure Python handlers, including optional LangGraph and
+LangChain adapters. The coordinator allowlists Python handler IDs separately;
+workers execute locally constructed code and never access PostgreSQL. Python
+worker invocation is at-least-once after lease expiry, and no remote external
+effect protocol is provided. DAG scheduling remains future work. The Python
+local-run, recording, replay, and regression paths remain separate from durable
+distributed runs.
 
 ```mermaid
 flowchart LR
@@ -186,3 +194,18 @@ No generic drag-and-drop agent builder, no training foundation models, no built-
 
 ## M3 local release-readiness status
 M3.6 adds focused process-termination recovery coverage, Python-to-Rust-to-PostgreSQL acceptance, clean wheel installation checks, and a local PostgreSQL latency baseline. These results support continued local M4 development, not production deployment. PostgreSQL is still authoritative; registered Rust handlers are trusted code and may execute more than once after ambiguous failures. Hosted CI is pending. See [M3 release readiness](docs/M3_RELEASE_READINESS.md) for measured evidence, tested crash boundaries, security findings, and unresolved release gates.
+## M4.4 RAG reliability boundary
+The Python SDK adds optional read-only Chroma, Qdrant, and pgvector retrieval
+adapters behind the existing managed retrieval boundary. Agentrix validates
+and bounds requests and responses, applies run-local deterministic retrieval
+faults, and uses the existing recorder/replay boundary. Strict offline replay
+consumes captured retrieval and never calls an adapter. The vector store is
+not coordinator state and is not used for workflow durability. The pgvector
+adapter validates and quotes its configured relation identifier and
+parameterizes query values; it does not own coordinator tables.
+
+RAG ranking and answer checks use explicit fixture judgments and literal
+evidence. They do not establish semantic faithfulness. Distributed Python RAG
+is supported only as a locally registered pure handler using local fixtures;
+M4.3 distributed attempts do not produce M2 recording/replay artifacts, and
+unmanaged network access is not intercepted.

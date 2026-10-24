@@ -55,6 +55,7 @@ pub struct AppState {
     pub(crate) worker_auth: Option<WorkerCredential>,
     pub(crate) worker_page_size: i64,
     pub(crate) remote_execution_enabled: bool,
+    pub(crate) python_remote_handler_ids: Vec<String>,
     pub(crate) execution: ExecutionConfig,
 }
 
@@ -114,6 +115,7 @@ fn build_router_internal(
         worker_auth: config.worker_control.credential.clone(),
         worker_page_size: 100,
         remote_execution_enabled: config.execution_mode == WorkflowExecutionMode::Remote,
+        python_remote_handler_ids: config.worker_control.python_handler_allowlist.clone(),
         execution: config.execution.clone(),
     };
 
@@ -218,10 +220,17 @@ struct CreateStepRequest {
     name: String,
     #[serde(default)]
     handler_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_json")]
     input: Option<Value>,
     #[serde(default)]
     retry_policy: RetryPolicy,
+}
+
+fn deserialize_present_json<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -353,6 +362,7 @@ async fn claim_remote_task(
             request.registration_generation,
             registry.authentication_fingerprint(),
             handlers.remote_pure_identifiers(),
+            state.python_remote_handler_ids.clone(),
             state.execution.lease_duration,
         )
         .await
@@ -381,6 +391,10 @@ async fn claim_remote_task(
                     operation_id: claim.operation_key,
                     fencing_token: claim.fencing_token,
                     lease_expires_at: claim.lease_expires_at,
+                    lease_heartbeat_interval_ms: u64::try_from(
+                        state.execution.heartbeat_interval.as_millis(),
+                    )
+                    .map_err(|_| ApiError::internal())?,
                     execution_deadline_at: chrono::Utc::now() + state.execution.handler_timeout,
                     execution_timeout_ms: u64::try_from(
                         state.execution.handler_timeout.as_millis(),
@@ -662,7 +676,9 @@ async fn create_workflow(
             PersistenceError::ExecutionUnavailable,
         ))?;
         let available_handlers = if state.remote_execution_enabled {
-            handlers.remote_pure_identifiers()
+            let mut identifiers = handlers.remote_pure_identifiers();
+            identifiers.extend(state.python_remote_handler_ids.iter().cloned());
+            identifiers
         } else {
             handlers.identifiers()
         };
