@@ -7,7 +7,40 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from agentrix.examples.observability_worker import _rag_answer_passes
+from agentrix.durable import DurableWorkflowInput
+from agentrix.examples.observability_worker import (
+    _rag_answer_passes,
+    build_observability_benchmark_worker_registry,
+)
+
+fixture_steps = run_path(
+    str(
+        Path(__file__).resolve().parents[1]
+        / "benchmarks"
+        / "observability"
+        / "run_baseline.py"
+    )
+)["fixture_steps"]
+
+
+def test_observability_benchmark_registry_composes_shared_handlers() -> None:
+    registry = build_observability_benchmark_worker_registry()
+    identifiers = registry.identifiers()
+
+    assert "python.agent.echo" in identifiers
+    assert "python.agent.delay" in identifiers
+    assert "python.agent.wait_for_cancel" in identifiers
+    assert len(identifiers) == len(set(identifiers))
+
+
+@pytest.mark.parametrize("workload", ["simple", "agent", "rag"])
+def test_observability_benchmark_fixtures_match_durable_schema(
+    workload: str,
+) -> None:
+    DurableWorkflowInput(
+        name="benchmark-fixture",
+        steps=fixture_steps(workload, 0),
+    )
 
 
 def test_observability_rag_evaluation_checks_answer_and_abstention() -> None:

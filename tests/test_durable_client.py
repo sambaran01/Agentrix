@@ -117,14 +117,37 @@ def test_result_model_distinguishes_absent_output_from_json_null() -> None:
             }
         )
     )
+    absent_null = DurableStepResult.model_validate_json(
+        json.dumps(
+            {
+                "step_id": STEP_ID,
+                "status": "CANCELLED",
+                "has_output": False,
+                "output": None,
+            }
+        )
+    )
 
     assert absent.has_output is False
     assert present_null.has_output is True
     assert present_null.output is None
+    assert absent_null.has_output is False
+    assert absent_null.output is None
 
     with pytest.raises(ValidationError):
         DurableStepResult.model_validate_json(
             json.dumps({"step_id": STEP_ID, "status": "COMPLETED", "has_output": True})
+        )
+    with pytest.raises(ValidationError):
+        DurableStepResult.model_validate_json(
+            json.dumps(
+                {
+                    "step_id": STEP_ID,
+                    "status": "CANCELLED",
+                    "has_output": False,
+                    "output": {"stale": True},
+                }
+            )
         )
 
 

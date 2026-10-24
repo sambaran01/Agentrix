@@ -139,10 +139,12 @@ def _compose(*sources: WorkerRegistry) -> WorkerRegistry:
         await context.cancellation.wait()
         return {"cancelled": True, "input": payload}
 
-    registry.register("python.agent.delay", delay, safety=HandlerSafety.PURE)
-    registry.register(
-        "python.agent.wait_for_cancel", wait_for_cancel, safety=HandlerSafety.PURE
-    )
+    if "python.agent.delay" not in seen:
+        registry.register("python.agent.delay", delay, safety=HandlerSafety.PURE)
+    if "python.agent.wait_for_cancel" not in seen:
+        registry.register(
+            "python.agent.wait_for_cancel", wait_for_cancel, safety=HandlerSafety.PURE
+        )
     return registry
 
 

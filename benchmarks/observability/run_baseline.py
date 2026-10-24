@@ -31,6 +31,8 @@ from uuid import UUID, uuid4
 import httpx
 import psycopg
 
+from agentrix.durable import HandlerRetrySafety
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -239,8 +241,23 @@ def wait_for_workers(
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {token}"}
     while time.monotonic() < deadline:
-        if any(process.process.poll() is not None for process in processes):
-            raise RuntimeError("a worker exited before registration")
+        exited = [
+            process for process in processes if process.process.poll() is not None
+        ]
+        if exited:
+            details: list[str] = []
+            for process in exited:
+                process.stop()
+                output = process.log.path.read_text(encoding="utf-8", errors="replace")[
+                    -4000:
+                ]
+                details.append(
+                    f"{process.log.path.name} exited "
+                    f"with {process.process.returncode}: {output}"
+                )
+            raise RuntimeError(
+                "worker exited before registration:\n" + "\n".join(details)
+            )
         response = httpx.get(
             f"{base_url}/v1/workers?limit=100&offset=0",
             headers=headers,
@@ -344,7 +361,7 @@ def command_version(command: str, flag: str) -> str | None:
 def fixture_steps(workload: str, sample_index: int) -> list[dict[str, Any]]:
     rng = random.Random(SEED + sample_index)
     value = rng.randrange(1, 1_000_000)
-    retry = {"handler_safety": "PURE"}
+    retry = {"handler_safety": HandlerRetrySafety.PURE}
     if workload == "simple":
         return [
             {
@@ -468,7 +485,7 @@ async def run_workflow_sample(
         input={"fixture_seed": SEED, "sample_index": sample_index},
     )
     completed = await client.wait_for_workflow(
-        workflow.id, timeout=90, poll_interval=0.025
+        workflow.id, timeout=90, poll_interval=0.05
     )
     end_to_end_ms = (time.perf_counter_ns() - start_ns) / 1_000_000
     if completed.status is not WorkflowStatus.COMPLETED:
@@ -498,10 +515,10 @@ async def run_workflow_sample(
     )
 
     started = time.perf_counter_ns()
-    await client.get_workflow_timeline(workflow.id, limit=200)
+    await client.get_workflow_timeline(workflow.id, limit=100)
     timeline_query_ms = (time.perf_counter_ns() - started) / 1_000_000
     started = time.perf_counter_ns()
-    await client.get_workflow_trace(workflow.id, limit=200)
+    await client.get_workflow_trace(workflow.id, limit=100)
     trace_query_ms = (time.perf_counter_ns() - started) / 1_000_000
     return {
         "workflow_end_to_end_ms": end_to_end_ms,

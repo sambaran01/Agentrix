@@ -69,7 +69,7 @@ finally {
     }
 }
 
-Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "worker_process_acceptance", "--", "--ignored", "--test-threads=1")
+Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "worker_process_acceptance", "--features", "test-support", "--", "--ignored", "--test-threads=1")
 Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "remote_execution_integration", "--features", "test-support", "diagnostic_retention_deletes_only_expired_spans", "--", "--exact", "--test-threads=1")
 
 Invoke-Checked "uv" @("run", "ruff", "check", ".")

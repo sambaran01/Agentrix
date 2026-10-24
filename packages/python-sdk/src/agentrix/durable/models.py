@@ -168,7 +168,10 @@ class DurableStepResult(DurableModel):
 
     @model_validator(mode="after")
     def output_presence_matches_flag(self) -> "DurableStepResult":
-        if self.has_output != ("output" in self.model_fields_set):
+        output_field_present = "output" in self.model_fields_set
+        if self.has_output and not output_field_present:
+            raise ValueError("has_output requires an output field")
+        if not self.has_output and self.output is not None:
             raise ValueError("has_output must match whether output is present")
         return self
 

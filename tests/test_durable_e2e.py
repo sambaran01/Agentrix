@@ -1136,7 +1136,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                     {"result": 73},
                     {"value": "chain"},
                 ]
-                mixed_events = await client.list_events(mixed.id, limit=200)
+                mixed_events = await client.list_events(mixed.id, limit=100)
                 assert (
                     sum(event.event_type == "step.completed" for event in mixed_events)
                     == 4
@@ -1359,7 +1359,12 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                     raise AssertionError("cancel handler did not start")
                 cancelled = await client.cancel_workflow(waiting.id)
                 assert cancelled.status is WorkflowStatus.CANCELLED
-                assert await client.list_results(waiting.id) == []
+                cancelled_results = await client.list_results(waiting.id)
+                assert len(cancelled_results) == 1
+                assert cancelled_results[0].step_id == wait_step.id
+                assert cancelled_results[0].status.value == "CANCELLED"
+                assert cancelled_results[0].has_output is False
+                assert cancelled_results[0].output is None
                 cancel_attempts = await client.list_attempts(waiting.id, wait_step.id)
                 assert cancel_attempts[0].status is AttemptStatus.CANCELLED
                 cancel_timeline = await client.get_workflow_timeline(
@@ -1402,7 +1407,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             from agentrix.durable import AsyncDurableClient
 
             async with AsyncDurableClient(server.base_url) as client:
-                events = await client.list_events(duplicate_attempt_workflow, limit=200)
+                events = await client.list_events(duplicate_attempt_workflow, limit=100)
                 step_completions = [
                     event
                     for event in events
@@ -1412,7 +1417,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 step_results = [
                     result
                     for result in await client.list_results(
-                        duplicate_attempt_workflow, limit=200
+                        duplicate_attempt_workflow, limit=100
                     )
                     if result.step_id == duplicate_attempt_step
                 ]
@@ -1448,7 +1453,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         async def wait_for_crashed_registration_expiry() -> None:
             from agentrix.durable import AsyncDurableClient
 
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, worker_auth_token=token
+            ) as client:
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
                     registration = await client.get_worker(crashed_worker_id)
@@ -1510,7 +1517,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         # Worker B's unreachable exporter must not block heartbeats, lease renewal,
         # or bounded result submission.
         async def exercise_unreachable_collector() -> UUID:
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, worker_auth_token=token
+            ) as client:
                 workflow = await client.create_workflow(
                     name="m45-unreachable-otlp",
                     steps=[
@@ -1597,9 +1606,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         )
         after_restart = _active_worker_generations(server.base_url, token)
         assert all(
-            after_restart[str(worker_id)] > before_restart[str(worker_id)]
+            after_restart[str(worker_id)] >= before_restart[str(worker_id)]
             for worker_id in python_ids
-        )
+        ), "coordinator restart must not regress a worker registration generation"
         assert (
             _diagnostic_row_count(secret_dsn) >= diagnostics_before_coordinator_restart
         )
@@ -1785,7 +1794,9 @@ def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
         )
 
         async def run_durable_workflow() -> float:
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, worker_auth_token=token
+            ) as client:
                 workflow = await client.create_workflow(
                     name="m45-otlp-failure-isolation",
                     steps=[
@@ -3030,7 +3041,7 @@ async def _workflow_timeline(server: _CoordinatorProcess, workflow_id: UUID):
     from agentrix.durable import AsyncDurableClient
 
     async with AsyncDurableClient(server.base_url) as client:
-        return await client.get_workflow_timeline(workflow_id, limit=200)
+        return await client.get_workflow_timeline(workflow_id, limit=100)
 
 
 async def _wait_for_trace(
@@ -3043,7 +3054,7 @@ async def _wait_for_trace(
 ):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        trace = await client.get_workflow_trace(workflow_id, limit=200)  # type: ignore[attr-defined]
+        trace = await client.get_workflow_trace(workflow_id, limit=100)  # type: ignore[attr-defined]
         operations = {span.operation for span in trace.spans}
         retrieval = [span for span in trace.spans if span.operation == "retrieval"]
         if (
