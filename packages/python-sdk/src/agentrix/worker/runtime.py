@@ -367,6 +367,7 @@ class Worker:
             assignment,
             registration_generation=registration.registration_generation,
             telemetry=self._telemetry,
+            enabled=self.config.diagnostics_enabled,
         )
         if assignment.retry_policy.handler_safety != "PURE":
             diagnostics.add_attempt(

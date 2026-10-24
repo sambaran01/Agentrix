@@ -64,6 +64,27 @@ def test_otlp_configuration_is_opt_in_and_bounded() -> None:
         raise AssertionError("malformed endpoint was accepted")
 
 
+def test_otlp_queue_batch_and_timeout_limits_are_enforced() -> None:
+    TelemetryConfig(
+        exporter="otlp",
+        endpoint="http://127.0.0.1:4317",
+        max_queue_size=16,
+        max_batch_size=16,
+        timeout_seconds=30,
+    ).validate()
+    for config in (
+        TelemetryConfig(max_queue_size=15),
+        TelemetryConfig(max_queue_size=16_385),
+        TelemetryConfig(max_queue_size=16, max_batch_size=17),
+        TelemetryConfig(timeout_seconds=30.1),
+    ):
+        try:
+            config.validate()
+        except ValueError:
+            continue
+        raise AssertionError("an out-of-bounds telemetry resource limit was accepted")
+
+
 def test_exported_worker_spans_share_attempt_trace_and_safe_attributes() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()

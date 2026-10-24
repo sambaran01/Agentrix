@@ -60,6 +60,7 @@ struct WorkerConfig {
     retry_base_delay: Duration,
     retry_max_delay: Duration,
     execution_enabled: bool,
+    diagnostics_enabled: bool,
     handler_registry: WorkerHandlerRegistry,
 }
 
@@ -78,6 +79,7 @@ impl fmt::Debug for WorkerConfig {
             .field("retry_base_delay", &self.retry_base_delay)
             .field("retry_max_delay", &self.retry_max_delay)
             .field("execution_enabled", &self.execution_enabled)
+            .field("diagnostics_enabled", &self.diagnostics_enabled)
             .finish()
     }
 }
@@ -95,6 +97,7 @@ impl WorkerConfig {
             .context("AGENTRIX_WORKER_AUTH_TOKEN is required")?;
         validate_auth_token(&credential)?;
         let execution_enabled = parse_bool("AGENTRIX_WORKER_EXECUTION_ENABLED", false)?;
+        let diagnostics_enabled = parse_bool("AGENTRIX_DIAGNOSTICS_ENABLED", true)?;
         let handler_registry = WorkerHandlerRegistry::reference();
         let supported_handlers = handler_registry.identifiers();
         let configured_handler_ids = env::var("AGENTRIX_WORKER_HANDLER_IDS")
@@ -191,6 +194,7 @@ impl WorkerConfig {
             retry_base_delay,
             retry_max_delay,
             execution_enabled,
+            diagnostics_enabled,
             handler_registry,
         })
     }
@@ -716,6 +720,9 @@ async fn submit_attempt_diagnostic(
     duration_ms: u64,
     error_category: Option<&str>,
 ) {
+    if !config.diagnostics_enabled {
+        return;
+    }
     let Ok(url) = config
         .coordinator_url
         .join(&format!("/v1/workers/{}/diagnostics", config.worker_id))
@@ -1073,18 +1080,20 @@ fn backoff(round: u32, base: Duration, maximum: Duration) -> Duration {
 
 fn parse_bounded(name: &str, minimum: u64, maximum: u64, default: u64) -> anyhow::Result<u64> {
     match env::var(name) {
-        Ok(value) => {
-            let parsed = value
-                .parse::<u64>()
-                .with_context(|| format!("{name} must be an integer"))?;
-            if !(minimum..=maximum).contains(&parsed) {
-                bail!("{name} must be between {minimum} and {maximum}");
-            }
-            Ok(parsed)
-        }
+        Ok(value) => parse_bounded_value(name, &value, minimum, maximum),
         Err(env::VarError::NotPresent) => Ok(default),
         Err(error) => Err(error).with_context(|| format!("read {name}")),
     }
+}
+
+fn parse_bounded_value(name: &str, value: &str, minimum: u64, maximum: u64) -> anyhow::Result<u64> {
+    let parsed = value
+        .parse::<u64>()
+        .with_context(|| format!("{name} must be an integer"))?;
+    if !(minimum..=maximum).contains(&parsed) {
+        bail!("{name} must be between {minimum} and {maximum}");
+    }
+    Ok(parsed)
 }
 
 fn parse_bool(name: &str, default: bool) -> anyhow::Result<bool> {
@@ -1309,6 +1318,18 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "otel")]
+    #[test]
+    fn otlp_batch_resources_are_bounded() {
+        let queue = parse_bounded_value("queue", "64", 16, 16_384).unwrap();
+        let batch = parse_bounded_value("batch", "16", 1, queue).unwrap();
+        let timeout = parse_bounded_value("timeout", "2", 1, 30).unwrap();
+        assert_eq!((queue, batch, timeout), (64, 16, 2));
+        assert!(parse_bounded_value("batch", "65", 1, queue).is_err());
+        assert!(parse_bounded_value("queue", "15", 16, 16_384).is_err());
+        assert!(parse_bounded_value("timeout", "31", 1, 30).is_err());
+    }
+
     #[test]
     fn execution_opt_in_boolean_is_strict() {
         assert!(parse_bool_value("true").unwrap());
@@ -1337,6 +1358,7 @@ mod tests {
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             retry_max_delay: DEFAULT_RETRY_MAX_DELAY,
             execution_enabled: false,
+            diagnostics_enabled: true,
             handler_registry: WorkerHandlerRegistry::reference(),
         };
         let debug = format!("{config:?}");

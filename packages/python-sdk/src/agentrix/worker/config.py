@@ -35,6 +35,7 @@ class WorkerConfig:
     retry_max_delay: float = 5.0
     max_metadata_bytes: int = 4096
     runtime_version: str = "0.1.0"
+    diagnostics_enabled: bool = True
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> WorkerConfig:
@@ -82,6 +83,7 @@ class WorkerConfig:
                 values, "AGENTRIX_WORKER_MAX_METADATA_BYTES", 256, 16_384, 4096
             ),
             runtime_version=values.get("AGENTRIX_WORKER_RUNTIME_VERSION", "0.1.0"),
+            diagnostics_enabled=_boolean(values, "AGENTRIX_DIAGNOSTICS_ENABLED", True),
         )
 
     def validate(self) -> None:
@@ -174,3 +176,14 @@ def _number(
             f"{name} must be between {minimum} and {maximum}"
         )
     return parsed
+
+
+def _boolean(values: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = values.get(name)
+    if raw is None:
+        return default
+    if raw in {"true", "1"}:
+        return True
+    if raw in {"false", "0"}:
+        return False
+    raise WorkerConfigurationError(f"{name} must be true, false, 1, or 0")

@@ -9,22 +9,27 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import runpy
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, quote, urlparse, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import pytest
 
 DATABASE_URL = os.environ.get("AGENTRIX_DURABLE_TEST_DATABASE_URL")
+M45_ACCEPTANCE_REQUIRED = os.environ.get("AGENTRIX_M45_ACCEPTANCE_REQUIRED") == "1"
 
 
 @pytest.mark.skipif(
-    DATABASE_URL is None,
+    DATABASE_URL is None and not M45_ACCEPTANCE_REQUIRED,
     reason="requires an explicitly configured disposable PostgreSQL database",
 )
 def test_python_rust_postgres_durable_acceptance(tmp_path: Path) -> None:
@@ -865,6 +870,999 @@ def test_independent_langchain_runnable_worker(tmp_path: Path) -> None:
         server.stop()
 
 
+@pytest.mark.skipif(
+    DATABASE_URL is None,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
+    """Run the M4.5 acceptance flows against one coordinator and live workers."""
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    pytest.importorskip("langgraph.graph")
+    pytest.importorskip("langchain_core.runnables")
+    pytest.importorskip("grpc")
+    pytest.importorskip("opentelemetry.proto.collector.trace.v1")
+    psycopg = pytest.importorskip("psycopg")
+
+    import httpx
+
+    OtlpReceiver = runpy.run_path(
+        str(
+            Path(__file__).resolve().parents[1]
+            / "benchmarks"
+            / "observability"
+            / "otel_receiver.py"
+        )
+    )["OtlpReceiver"]
+
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        AttemptStatus,
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    token = "m45-combined-worker-token-with-more-than-32-bytes"
+    secret_marker = "M45_SYNTHETIC_SECRET_93c1387e4a4a4f67"
+    python_ids = (uuid4(), uuid4())
+    rust_id = uuid4()
+    handler_ids = ",".join(
+        (
+            "python.agent.echo",
+            "python.agent.langgraph_echo",
+            "python.agent.langchain_echo",
+            "python.langgraph.support-policy-rag",
+            "python.langgraph.support-policy-rag.timeout",
+            "python.agent.recover_after_crash",
+            "python.agent.delay",
+            "python.agent.otlp_delay",
+            "python.agent.wait_for_cancel",
+        )
+    )
+    schema_name = f"agentrix_test_m45_{uuid4().hex}"
+    isolated_database_url = _schema_database_url(DATABASE_URL, schema_name)
+    server = _CoordinatorProcess(
+        _otel_coordinator_binary(),
+        isolated_database_url,
+        tmp_path / "m45-coordinator.log",
+    )
+    worker_processes: list[subprocess.Popen[bytes]] = []
+    worker_logs: list[Path] = []
+    worker_log_handles: list[object] = []
+    proxy = _LostAcknowledgementProxy(server.base_url)
+    receiver = OtlpReceiver(sensitive_values=(secret_marker,))
+    secret_dsn = isolated_database_url
+    with psycopg.connect(DATABASE_URL) as connection:
+        connection.execute(f'CREATE SCHEMA "{schema_name}"')
+    try:
+        receiver.start()
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_ids,
+            extra_environment={
+                "AGENTRIX_DIAGNOSTIC_RETENTION_DAYS": "30",
+                "AGENTRIX_DIAGNOSTIC_RETENTION_INTERVAL_SECS": "10",
+                "AGENTRIX_DIAGNOSTIC_RETENTION_BATCH_SIZE": "500",
+                "AGENTRIX_OTEL_EXPORTER": "otlp",
+                "AGENTRIX_OTEL_ENDPOINT": receiver.http_endpoint,
+                "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "1",
+                "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
+                "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
+            },
+        )
+        worker_env_common = {
+            **os.environ,
+            "AGENTRIX_WORKER_AUTH_TOKEN": token,
+            "AGENTRIX_WORKER_HEARTBEAT_SECS": "1",
+            "AGENTRIX_WORKER_POLL_SECS": "0.05",
+            "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+            "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "60",
+            "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+            "AGENTRIX_OTEL_EXPORTER": "otlp",
+            "AGENTRIX_OTEL_ENDPOINT": receiver.http_endpoint,
+            "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "1",
+            "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
+            "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
+        }
+
+        rust_log = tmp_path / "m45-rust-worker.log"
+        worker_logs.append(rust_log)
+        rust_worker = subprocess.Popen(
+            [str(_otel_worker_binary())],
+            env={
+                **worker_env_common,
+                "AGENTRIX_WORKER_ID": str(rust_id),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_OTEL_ENDPOINT": receiver.http_endpoint,
+                "AGENTRIX_WORKER_HANDLER_IDS": "json.identity",
+                "AGENTRIX_WORKER_EXECUTION_ENABLED": "true",
+                "AGENTRIX_WORKER_MAX_CONCURRENCY": "1",
+                "RUST_LOG": "error",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert rust_worker.stdout is not None
+        worker_log_handles.append(
+            _SanitizedProcessLog(
+                rust_worker.stdout,
+                rust_log,
+                secrets=(DATABASE_URL, token, secret_marker),
+            )
+        )
+        worker_processes.append(rust_worker)
+
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        assert executable.is_file(), "installed Agentrix console script is required"
+        proxy.start()
+        for index, (worker_id, app) in enumerate(
+            zip(
+                python_ids,
+                (
+                    "agentrix.examples.observability_worker:build_observability_worker_a",
+                    "agentrix.examples.observability_worker:build_observability_worker_b",
+                ),
+                strict=True,
+            )
+        ):
+            log_path = tmp_path / f"m45-python-worker-{index}.log"
+            worker_logs.append(log_path)
+            worker = subprocess.Popen(
+                [str(executable), "worker", "start", "--app", app],
+                env={
+                    **worker_env_common,
+                    "AGENTRIX_WORKER_ID": str(worker_id),
+                    "AGENTRIX_COORDINATOR_URL": (
+                        proxy.base_url if index == 1 else server.base_url
+                    ),
+                    "AGENTRIX_DIAGNOSTICS_ENABLED": "true",
+                    "AGENTRIX_OTEL_ENDPOINT": (
+                        receiver.grpc_endpoint if index == 0 else "http://127.0.0.1:9"
+                    ),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            assert worker.stdout is not None
+            worker_log_handles.append(
+                _SanitizedProcessLog(
+                    worker.stdout,
+                    log_path,
+                    secrets=(DATABASE_URL, token, secret_marker),
+                )
+            )
+            worker_processes.append(worker)
+
+        # Do not submit work until every independent process is alive and registered.
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            worker_processes,
+            expected_worker_ids={rust_id, *python_ids},
+            log_paths=worker_logs,
+        )
+        assert server.process is not None and server.process.poll() is None
+        assert all(process.poll() is None for process in worker_processes)
+
+        python_apps = (
+            "agentrix.examples.observability_worker:build_observability_worker_a",
+            "agentrix.examples.observability_worker:build_observability_worker_b",
+        )
+
+        def restart_python_worker(index: int) -> subprocess.Popen[bytes]:
+            log_path = worker_logs[index + 1]
+            process = subprocess.Popen(
+                [str(executable), "worker", "start", "--app", python_apps[index]],
+                env={
+                    **worker_env_common,
+                    "AGENTRIX_WORKER_ID": str(python_ids[index]),
+                    "AGENTRIX_COORDINATOR_URL": (
+                        proxy.base_url if index == 1 else server.base_url
+                    ),
+                    "AGENTRIX_DIAGNOSTICS_ENABLED": "true",
+                    "AGENTRIX_OTEL_ENDPOINT": (
+                        receiver.grpc_endpoint if index == 0 else "http://127.0.0.1:9"
+                    ),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            assert process.stdout is not None
+            worker_log_handles.append(
+                _SanitizedProcessLog(
+                    process.stdout,
+                    log_path,
+                    secrets=(DATABASE_URL, token, secret_marker),
+                )
+            )
+            return process
+
+        async def run_flows() -> tuple[UUID, UUID, UUID, UUID]:
+            async with AsyncDurableClient(server.base_url) as client:
+                retry = DurableRetryPolicy(handler_safety=HandlerRetrySafety.PURE)
+                mixed = await client.create_workflow(
+                    name="m45-combined-mixed-language",
+                    steps=[
+                        DurableStepInput(
+                            name="rust-pure",
+                            handler_id="json.identity",
+                            input={"value": "rust"},
+                        ),
+                        DurableStepInput(
+                            name="python-pure",
+                            handler_id="python.agent.echo",
+                            input={"value": "python"},
+                            retry_policy=retry,
+                        ),
+                        DurableStepInput(
+                            name="langgraph",
+                            handler_id="python.agent.langgraph_echo",
+                            input={"value": 73},
+                            retry_policy=retry,
+                        ),
+                        DurableStepInput(
+                            name="langchain",
+                            handler_id="python.agent.langchain_echo",
+                            input={"value": "chain"},
+                            retry_policy=retry,
+                        ),
+                    ],
+                )
+                completed = await client.wait_for_workflow(
+                    mixed.id, timeout=45, poll_interval=0.05
+                )
+                assert completed.status is WorkflowStatus.COMPLETED
+                steps = await client.list_steps(mixed.id)
+                results = await client.list_results(mixed.id)
+                attempts_by_step = {
+                    step.id: await client.list_attempts(mixed.id, step.id)
+                    for step in steps
+                }
+                assert [result.output for result in results] == [
+                    {"value": "rust"},
+                    {"echo": {"value": "python"}},
+                    {"result": 73},
+                    {"value": "chain"},
+                ]
+                mixed_events = await client.list_events(mixed.id, limit=200)
+                assert (
+                    sum(event.event_type == "step.completed" for event in mixed_events)
+                    == 4
+                )
+                assert len(results) == 4
+                assert attempts_by_step[steps[0].id][0].worker_id == rust_id
+                assert attempts_by_step[steps[2].id][0].worker_id == python_ids[0]
+                assert attempts_by_step[steps[3].id][0].worker_id == python_ids[1]
+                trace = await _wait_for_trace(
+                    client, mixed.id, required_operations={"graph_node", "chain"}
+                )
+                assert trace.trace_id == mixed.id.hex
+                assert any(span.operation == "graph_node" for span in trace.spans)
+                assert any(span.operation == "chain" for span in trace.spans)
+                for attempt in (row[0] for row in attempts_by_step.values()):
+                    spans = [
+                        span for span in trace.spans if span.attempt_id == attempt.id
+                    ]
+                    assert spans
+                    assert all(span.worker_id == attempt.worker_id for span in spans)
+
+                rag = await client.create_workflow(
+                    name="m45-combined-rag-fault",
+                    steps=[
+                        DurableStepInput(
+                            name="healthy-rag",
+                            handler_id="python.langgraph.support-policy-rag",
+                            input={
+                                "query": (
+                                    f"{secret_marker} can an unopened item be refunded?"
+                                ),
+                                "expected_policy_version": "v2",
+                            },
+                            retry_policy=retry,
+                        ),
+                        DurableStepInput(
+                            name="timeout-rag",
+                            handler_id="python.langgraph.support-policy-rag.timeout",
+                            input={
+                                "query": "Can an unopened item be refunded?",
+                                "expected_policy_version": "v2",
+                            },
+                            retry_policy=retry,
+                        ),
+                    ],
+                )
+                assert (
+                    await client.wait_for_workflow(
+                        rag.id, timeout=45, poll_interval=0.05
+                    )
+                ).status is WorkflowStatus.COMPLETED
+                rag_steps = await client.list_steps(rag.id)
+                rag_results = await client.list_results(rag.id)
+                assert rag_results[0].output["citation_valid"] is True
+                assert rag_results[0].output["retrieved_document_ids"] == [
+                    "refund-policy-current-v2"
+                ]
+                assert rag_results[1].output["decision"] == "insufficient_evidence"
+                rag_attempts = [
+                    (await client.list_attempts(rag.id, step.id))[0]
+                    for step in rag_steps
+                ]
+                rag_trace = await _wait_for_trace(
+                    client,
+                    rag.id,
+                    required_operations={
+                        "graph_node",
+                        "retrieval",
+                        "evaluation",
+                    },
+                    minimum_retrieval_spans=2,
+                    require_fault=True,
+                )
+                retrieval = [
+                    span for span in rag_trace.spans if span.operation == "retrieval"
+                ]
+                assert len(retrieval) >= 2
+                assert all(
+                    span.attempt_id in {attempt.id for attempt in rag_attempts}
+                    for span in retrieval
+                )
+                assert any(span.fault_injected for span in retrieval)
+                rag_node_targets = {
+                    span.target
+                    for span in rag_trace.spans
+                    if span.operation == "graph_node"
+                }
+                assert {"evaluate_context", "validate_citations"} <= rag_node_targets
+                assert all(
+                    span.worker_id == rag_attempts[0].worker_id
+                    for span in rag_trace.spans
+                    if span.attempt_id == rag_attempts[0].id
+                )
+                evaluations = [
+                    span for span in rag_trace.spans if span.operation == "evaluation"
+                ]
+                assert len(evaluations) >= 2
+                assert all(span.target == "policy.answer" for span in evaluations)
+                assert {span.attempt_id for span in evaluations} == {
+                    attempt.id for attempt in rag_attempts
+                }
+
+                from agentrix.rag.datasets import POLICY_DOCUMENTS
+                from agentrix.rag.evaluation import (
+                    AnswerEvaluationSpec,
+                    evaluate_answer,
+                )
+
+                doc = next(
+                    item
+                    for item in POLICY_DOCUMENTS
+                    if item.document_id == "refund-policy-current-v2"
+                )
+                evaluation = evaluate_answer(
+                    rag_results[0].output,
+                    (doc,),
+                    AnswerEvaluationSpec(
+                        required_fields=("answer", "citations", "decision"),
+                        required_citations=True,
+                        expected_citation_ids=("refund-policy-current-v2",),
+                        required_facts=("30 days", "unopened"),
+                    ),
+                )
+                assert evaluation.passed
+
+                concurrent = await asyncio.gather(
+                    *(
+                        client.create_workflow(
+                            name=f"m45-concurrent-{index}",
+                            steps=[
+                                DurableStepInput(
+                                    name="delay",
+                                    handler_id="python.agent.delay",
+                                    input={"duration_ms": 2500, "value": index},
+                                    retry_policy=retry,
+                                )
+                            ],
+                        )
+                        for index in (1, 2)
+                    )
+                )
+                running_workers: dict[UUID, UUID] = {}
+                ownership_deadline = time.monotonic() + 10
+                while time.monotonic() < ownership_deadline:
+                    for workflow in concurrent:
+                        steps = await client.list_steps(workflow.id)
+                        attempts = await client.list_attempts(workflow.id, steps[0].id)
+                        active = [
+                            attempt
+                            for attempt in attempts
+                            if attempt.status is AttemptStatus.RUNNING
+                        ]
+                        assert len(active) <= 1
+                        if active:
+                            running_workers[workflow.id] = active[0].worker_id
+                    if (
+                        len(running_workers) == 2
+                        and len(set(running_workers.values())) == 2
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                assert set(running_workers.values()) == set(python_ids), (
+                    "concurrent active attempts must have distinct Python owners"
+                )
+                outcomes = await asyncio.gather(
+                    *(
+                        client.wait_for_workflow(
+                            workflow.id, timeout=20, poll_interval=0.05
+                        )
+                        for workflow in concurrent
+                    )
+                )
+                assert all(
+                    outcome.status is WorkflowStatus.COMPLETED for outcome in outcomes
+                )
+                concurrent_workers = set()
+                for workflow in concurrent:
+                    result = (await client.list_results(workflow.id))[0]
+                    concurrent_workers.add(UUID(str(result.output["worker_id"])))
+                assert concurrent_workers == set(python_ids), (
+                    "both Python worker processes must execute concurrent workflows"
+                )
+                for workflow in concurrent:
+                    workflow_steps = await client.list_steps(workflow.id)
+                    workflow_attempts = await client.list_attempts(
+                        workflow.id, workflow_steps[0].id
+                    )
+                    assert len(workflow_attempts) == 1
+                    workflow_trace = await _wait_for_trace(
+                        client, workflow.id, required_operations={"attempt"}
+                    )
+                    assert workflow_trace.spans
+                    assert all(
+                        span.worker_id == workflow_attempts[0].worker_id
+                        for span in workflow_trace.spans
+                    ), (
+                        "concurrent workflow diagnostics must stay with "
+                        "their owning worker"
+                    )
+
+                waiting = await client.create_workflow(
+                    name="m45-cooperative-cancel",
+                    steps=[
+                        DurableStepInput(
+                            name="wait",
+                            handler_id="python.agent.wait_for_cancel",
+                            input={"value": 1},
+                            retry_policy=retry,
+                        )
+                    ],
+                )
+                wait_step = (await client.list_steps(waiting.id))[0]
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    attempts = await client.list_attempts(waiting.id, wait_step.id)
+                    if attempts and attempts[0].handler_started_at is not None:
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError("cancel handler did not start")
+                cancelled = await client.cancel_workflow(waiting.id)
+                assert cancelled.status is WorkflowStatus.CANCELLED
+                assert await client.list_results(waiting.id) == []
+                cancel_attempts = await client.list_attempts(waiting.id, wait_step.id)
+                assert cancel_attempts[0].status is AttemptStatus.CANCELLED
+                cancel_timeline = await client.get_workflow_timeline(
+                    waiting.id, limit=100
+                )
+                assert any(
+                    entry.source == "workflow_event"
+                    and entry.event_type == "workflow.cancelled"
+                    for entry in cancel_timeline.entries
+                )
+                assert any(
+                    entry.source == "attempt_record"
+                    for entry in cancel_timeline.entries
+                )
+                explanation = await client.explain_workflow(waiting.id)
+                assert explanation.reason_code == "workflow_cancelled"
+                assert explanation.evidence_status == "sufficient"
+                return mixed.id, rag.id, concurrent[0].id, waiting.id
+
+        mixed_id, rag_id, concurrent_id, cancelled_id = asyncio.run(run_flows())
+        proxy_deadline = time.monotonic() + 10
+        while time.monotonic() < proxy_deadline:
+            if (
+                proxy.duplicate_diagnostic_batches
+                and proxy.duplicate_result_acknowledgements
+            ):
+                break
+            time.sleep(0.05)
+        assert proxy.lost_result_acknowledgements >= 1
+        assert proxy.duplicate_result_acknowledgements >= 1
+        assert proxy.lost_result_attempt_id is not None
+        assert proxy.duplicate_diagnostic_batches >= 1
+        assert proxy.duplicate_diagnostic_stored == 0
+
+        duplicate_attempt_workflow, duplicate_attempt_step = _attempt_workflow_identity(
+            secret_dsn, proxy.lost_result_attempt_id
+        )
+
+        async def verify_duplicate_result_is_authoritative_once() -> None:
+            from agentrix.durable import AsyncDurableClient
+
+            async with AsyncDurableClient(server.base_url) as client:
+                events = await client.list_events(duplicate_attempt_workflow, limit=200)
+                step_completions = [
+                    event
+                    for event in events
+                    if event.event_type == "step.completed"
+                    and event.step_id == duplicate_attempt_step
+                ]
+                step_results = [
+                    result
+                    for result in await client.list_results(
+                        duplicate_attempt_workflow, limit=200
+                    )
+                    if result.step_id == duplicate_attempt_step
+                ]
+                assert len(step_completions) == 1
+                assert len(step_results) == 1
+
+        asyncio.run(verify_duplicate_result_is_authoritative_once())
+
+        # Kill one Python process while its pure handler is running; the other
+        # Python worker must reclaim the attempt under a higher fencing token.
+        crash_workflow_id, crash_step_id = asyncio.run(
+            _submit_crash_recovery_workflow(server, "python.agent.recover_after_crash")
+        )
+        from agentrix.durable import AsyncDurableClient
+
+        async def crash_owner() -> tuple[object, int]:
+            async with AsyncDurableClient(server.base_url) as client:
+                attempts = await client.list_attempts(crash_workflow_id, crash_step_id)
+                assert len(attempts) == 1
+                return attempts[0], int(attempts[0].attempt_number)
+
+        crashed_attempt, _ = asyncio.run(crash_owner())
+        crashed_worker_id = UUID(str(crashed_attempt.worker_id))
+        crashed_index = python_ids.index(crashed_worker_id)
+        crashed_process = worker_processes[crashed_index + 1]
+        crashed_generation = _database_worker_generations(
+            secret_dsn, {crashed_worker_id}
+        )[str(crashed_worker_id)]
+        crashed_process.kill()
+        crashed_process.wait(timeout=5)
+        worker_log_handles[crashed_index + 1].close()
+
+        async def wait_for_crashed_registration_expiry() -> None:
+            from agentrix.durable import AsyncDurableClient
+
+            async with AsyncDurableClient(server.base_url) as client:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    registration = await client.get_worker(crashed_worker_id)
+                    if registration.status == "EXPIRED":
+                        assert (
+                            registration.registration_generation == crashed_generation
+                        )
+                        return
+                    await asyncio.sleep(0.1)
+                raise AssertionError("killed Python worker registration did not expire")
+
+        asyncio.run(wait_for_crashed_registration_expiry())
+        asyncio.run(_verify_crash_recovery(server, crash_workflow_id, crash_step_id))
+        recovered_attempts = asyncio.run(
+            _read_attempts(server, crash_workflow_id, crash_step_id)
+        )
+        assert len(recovered_attempts) == 2
+        assert recovered_attempts[1].worker_id != crashed_worker_id
+        assert recovered_attempts[1].fencing_token > recovered_attempts[0].fencing_token
+        assert recovered_attempts[0].lease_lost_at is not None
+
+        replacement = restart_python_worker(crashed_index)
+        worker_processes[crashed_index + 1] = replacement
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            worker_processes,
+            expected_worker_ids={rust_id, *python_ids},
+            log_paths=worker_logs,
+        )
+        stale_result = httpx.post(
+            f"{server.base_url}/v1/workers/{crashed_worker_id}/tasks/"
+            f"{recovered_attempts[0].id}/result",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "protocol_version": "worker-protocol/v1",
+                "registration_generation": crashed_generation,
+                "attempt_id": str(recovered_attempts[0].id),
+                "fencing_token": recovered_attempts[0].fencing_token,
+                "outcome": {
+                    "outcome": "succeeded",
+                    "output": {"attempt": 1, "input": {"wait_for_recovery": True}},
+                },
+            },
+            timeout=5,
+            trust_env=False,
+        )
+        assert stale_result.status_code == 409
+        crash_timeline = asyncio.run(_workflow_timeline(server, crash_workflow_id))
+        assert any(entry.source == "attempt_record" for entry in crash_timeline.entries)
+        persisted_events_before_restart = [
+            (entry.sequence, entry.event_type, entry.occurred_at)
+            for entry in crash_timeline.entries
+            if entry.source == "workflow_event"
+        ]
+        assert persisted_events_before_restart
+        assert all(event[2] is not None for event in persisted_events_before_restart)
+
+        # Worker B's unreachable exporter must not block heartbeats, lease renewal,
+        # or bounded result submission.
+        async def exercise_unreachable_collector() -> UUID:
+            async with AsyncDurableClient(server.base_url) as client:
+                workflow = await client.create_workflow(
+                    name="m45-unreachable-otlp",
+                    steps=[
+                        DurableStepInput(
+                            name="collector-unavailable",
+                            handler_id="python.agent.otlp_delay",
+                            input={"duration_ms": 5_000},
+                            retry_policy=DurableRetryPolicy(
+                                handler_safety=HandlerRetrySafety.PURE
+                            ),
+                        )
+                    ],
+                )
+                step = (await client.list_steps(workflow.id))[0]
+                deadline = time.monotonic() + 25
+                heartbeat_sequence_at_handler_start: int | None = None
+                while time.monotonic() < deadline:
+                    current_worker = await client.get_worker(python_ids[1])
+                    current_attempts = await client.list_attempts(workflow.id, step.id)
+                    if (
+                        current_attempts
+                        and current_attempts[0].handler_started_at is not None
+                        and heartbeat_sequence_at_handler_start is None
+                    ):
+                        heartbeat_sequence_at_handler_start = (
+                            current_worker.heartbeat_sequence
+                        )
+                    state = await client.get_workflow(workflow.id)
+                    if state.status is WorkflowStatus.COMPLETED:
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError(
+                        "workflow did not complete with the OTLP collector unavailable"
+                    )
+                attempts = await client.list_attempts(workflow.id, step.id)
+                assert heartbeat_sequence_at_handler_start is not None
+                assert (
+                    await client.get_worker(python_ids[1])
+                ).heartbeat_sequence > heartbeat_sequence_at_handler_start, (
+                    "worker heartbeats stopped during export failure"
+                )
+                assert len(attempts) == 1
+                assert attempts[0].status is AttemptStatus.SUCCEEDED
+                assert attempts[0].worker_id == python_ids[1]
+                assert attempts[0].heartbeat_at > attempts[0].started_at
+                return workflow.id
+
+        asyncio.run(exercise_unreachable_collector())
+
+        _exercise_retention(
+            secret_dsn,
+            mixed_id=mixed_id,
+            rag_id=rag_id,
+        )
+        diagnostics_before_coordinator_restart = _diagnostic_row_count(secret_dsn)
+
+        # Restart the coordinator without stopping either Python worker.
+        before_restart = _active_worker_generations(server.base_url, token)
+        assert set(before_restart) >= {str(worker_id) for worker_id in python_ids}
+        server.stop()
+        server.start(
+            migration_mode="verify",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist=handler_ids,
+            extra_environment={
+                "AGENTRIX_DIAGNOSTIC_RETENTION_DAYS": "30",
+                "AGENTRIX_DIAGNOSTIC_RETENTION_INTERVAL_SECS": "10",
+                "AGENTRIX_DIAGNOSTIC_RETENTION_BATCH_SIZE": "500",
+                "AGENTRIX_OTEL_EXPORTER": "otlp",
+                "AGENTRIX_OTEL_ENDPOINT": receiver.http_endpoint,
+                "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "1",
+                "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
+                "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
+            },
+        )
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            worker_processes,
+            expected_worker_ids={rust_id, *python_ids},
+            log_paths=worker_logs,
+        )
+        after_restart = _active_worker_generations(server.base_url, token)
+        assert all(
+            after_restart[str(worker_id)] > before_restart[str(worker_id)]
+            for worker_id in python_ids
+        )
+        assert (
+            _diagnostic_row_count(secret_dsn) >= diagnostics_before_coordinator_restart
+        )
+        asyncio.run(
+            _verify_python_worker_after_coordinator_restart(
+                server, "python.agent.recover_after_crash"
+            )
+        )
+        crash_timeline_after_restart = asyncio.run(
+            _workflow_timeline(server, crash_workflow_id)
+        )
+        persisted_events_after_restart = [
+            (entry.sequence, entry.event_type, entry.occurred_at)
+            for entry in crash_timeline_after_restart.entries
+            if entry.source == "workflow_event"
+        ]
+        assert persisted_events_after_restart == persisted_events_before_restart
+        assert all(
+            entry.occurred_at is None
+            for entry in crash_timeline_after_restart.entries
+            if entry.source == "diagnostic_span"
+        )
+
+        with psycopg.connect(secret_dsn) as connection:
+            diagnostics = connection.execute(
+                "SELECT row_to_json(spans)::text FROM workflow_diagnostic_spans spans"
+            ).fetchall()
+        assert all(secret_marker not in row[0] for row in diagnostics)
+        timeline = _run_durable_cli(server.base_url, "timeline", str(rag_id), "--json")
+        trace = _run_durable_cli(server.base_url, "trace", str(rag_id), "--json")
+        assert secret_marker not in timeline
+        assert secret_marker not in trace
+        for log_path in [*worker_logs, server.log_path]:
+            log = log_path.read_text(encoding="utf-8", errors="replace")
+            assert token not in log
+            assert secret_marker not in log
+
+        assert server.process is not None and server.process.poll() is None
+        assert all(process.poll() is None for process in worker_processes)
+        for worker in worker_processes:
+            if worker.poll() is None:
+                worker.terminate()
+            worker.wait(timeout=8)
+        worker_processes.clear()
+        for handle in worker_log_handles:
+            handle.close()
+        worker_log_handles.clear()
+        server.stop()
+        exporter_deadline = time.monotonic() + 8
+        while time.monotonic() < exporter_deadline:
+            if receiver.snapshot()["spans"] > 0:
+                break
+            time.sleep(0.05)
+        receiver_metrics = receiver.snapshot()
+        assert receiver_metrics["spans"] > 0
+        assert receiver_metrics["sensitive_payload_hits"] == 0
+        del mixed_id, concurrent_id, cancelled_id
+    finally:
+        try:
+            for worker in worker_processes:
+                if worker.poll() is None:
+                    worker.terminate()
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=5)
+            for handle in worker_log_handles:
+                handle.close()
+        finally:
+            try:
+                proxy.stop()
+            finally:
+                try:
+                    server.stop()
+                finally:
+                    try:
+                        receiver.stop()
+                    finally:
+                        with psycopg.connect(DATABASE_URL) as connection:
+                            connection.execute(
+                                f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'
+                            )
+
+
+@pytest.mark.skipif(
+    DATABASE_URL is None and not M45_ACCEPTANCE_REQUIRED,
+    reason="requires an explicitly configured disposable PostgreSQL database",
+)
+def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
+    """Verify an unreachable OTLP endpoint cannot hold durable worker progress."""
+    assert DATABASE_URL is not None
+    database = urlparse(DATABASE_URL)
+    database_name = database.path.lstrip("/").lower()
+    assert database.hostname in {"127.0.0.1", "localhost", "::1"}
+    assert "test" in database_name or "e2e" in database_name
+    psycopg = pytest.importorskip("psycopg")
+
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        AttemptStatus,
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    schema_name = f"agentrix_test_m45_otlp_{uuid4().hex}"
+    isolated_database_url = _schema_database_url(DATABASE_URL, schema_name)
+    token = "m45-otlp-failure-worker-token-with-more-than-32-bytes"
+    worker_id = uuid4()
+    collector_endpoint = f"http://127.0.0.1:{_free_port()}"
+    server = _CoordinatorProcess(
+        _otel_coordinator_binary(),
+        isolated_database_url,
+        tmp_path / "m45-otlp-failure-coordinator.log",
+    )
+    worker: subprocess.Popen[bytes] | None = None
+    worker_log: _SanitizedProcessLog | None = None
+
+    with psycopg.connect(DATABASE_URL) as connection:
+        connection.execute(f'CREATE SCHEMA "{schema_name}"')
+    try:
+        server.start(
+            migration_mode="apply",
+            execution_mode="remote",
+            worker_token=token,
+            python_handler_allowlist="python.agent.otlp_delay",
+            extra_environment={
+                "AGENTRIX_OTEL_EXPORTER": "otlp",
+                "AGENTRIX_OTEL_ENDPOINT": collector_endpoint,
+                "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "1",
+                "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
+                "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
+            },
+        )
+        executable = Path(sys.executable).with_name(
+            "agentrix.exe" if os.name == "nt" else "agentrix"
+        )
+        assert executable.is_file(), "installed Agentrix console script is required"
+        worker_log_path = tmp_path / "m45-otlp-failure-python-worker.log"
+        worker = subprocess.Popen(
+            [
+                str(executable),
+                "worker",
+                "start",
+                "--app",
+                "agentrix.examples.observability_worker:build_observability_worker_b",
+            ],
+            env={
+                **os.environ,
+                "AGENTRIX_WORKER_ID": str(worker_id),
+                "AGENTRIX_COORDINATOR_URL": server.base_url,
+                "AGENTRIX_WORKER_AUTH_TOKEN": token,
+                "AGENTRIX_WORKER_HEARTBEAT_SECS": "1",
+                "AGENTRIX_WORKER_POLL_SECS": "0.05",
+                "AGENTRIX_WORKER_REQUEST_TIMEOUT_SECS": "2",
+                "AGENTRIX_WORKER_EXECUTION_TIMEOUT_SECS": "30",
+                "AGENTRIX_WORKER_SHUTDOWN_TIMEOUT_SECS": "2",
+                "AGENTRIX_DIAGNOSTICS_ENABLED": "true",
+                "AGENTRIX_OTEL_EXPORTER": "otlp",
+                "AGENTRIX_OTEL_ENDPOINT": collector_endpoint,
+                "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "1",
+                "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
+                "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert worker.stdout is not None
+        worker_log = _SanitizedProcessLog(
+            worker.stdout,
+            worker_log_path,
+            secrets=(DATABASE_URL, isolated_database_url, token),
+        )
+        _wait_for_remote_workers(
+            server.base_url,
+            token,
+            [worker],
+            expected_worker_ids={worker_id},
+            log_paths=[worker_log_path],
+        )
+
+        async def run_durable_workflow() -> float:
+            async with AsyncDurableClient(server.base_url) as client:
+                workflow = await client.create_workflow(
+                    name="m45-otlp-failure-isolation",
+                    steps=[
+                        DurableStepInput(
+                            name="work-through-export-failure",
+                            handler_id="python.agent.otlp_delay",
+                            input={"duration_ms": 5_000},
+                            retry_policy=DurableRetryPolicy(
+                                handler_safety=HandlerRetrySafety.PURE
+                            ),
+                        )
+                    ],
+                )
+                step = (await client.list_steps(workflow.id))[0]
+                started = time.monotonic()
+                heartbeat_sequence_at_handler_start: int | None = None
+                deadline = started + 25
+                while time.monotonic() < deadline:
+                    current_worker = await client.get_worker(worker_id)
+                    current_attempts = await client.list_attempts(workflow.id, step.id)
+                    if (
+                        current_attempts
+                        and current_attempts[0].handler_started_at is not None
+                        and heartbeat_sequence_at_handler_start is None
+                    ):
+                        heartbeat_sequence_at_handler_start = (
+                            current_worker.heartbeat_sequence
+                        )
+                    status = await client.get_workflow(workflow.id)
+                    if status.status is WorkflowStatus.COMPLETED:
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError(
+                        "durable workflow did not complete with the OTLP "
+                        "collector unavailable"
+                    )
+                elapsed = time.monotonic() - started
+                attempts = await client.list_attempts(workflow.id, step.id)
+                results = await client.list_results(workflow.id)
+                events = await client.list_events(workflow.id, limit=100)
+                assert heartbeat_sequence_at_handler_start is not None
+                assert (
+                    await client.get_worker(worker_id)
+                ).heartbeat_sequence > heartbeat_sequence_at_handler_start, (
+                    "worker heartbeats stopped during export failure"
+                )
+                assert len(attempts) == 1
+                assert attempts[0].status is AttemptStatus.SUCCEEDED
+                assert attempts[0].worker_id == worker_id
+                assert attempts[0].heartbeat_at > attempts[0].started_at
+                assert len(results) == 1
+                assert (
+                    sum(event.event_type == "step.completed" for event in events) == 1
+                )
+                assert elapsed < 20, "export failure delayed durable result submission"
+                return elapsed
+
+        assert asyncio.run(run_durable_workflow()) < 20
+        assert worker.poll() is None
+        assert server.process is not None and server.process.poll() is None
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+        if worker is not None:
+            try:
+                worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait(timeout=5)
+        if worker_log is not None:
+            worker_log.close()
+        server.stop()
+        with psycopg.connect(DATABASE_URL) as connection:
+            connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+
+
 async def _exercise_remote_python_handler(server: _CoordinatorProcess) -> None:
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.models import (
@@ -1236,6 +2234,29 @@ def _worker_binary() -> Path:
     if not binary.is_file():
         raise AssertionError(
             "build the worker with `cargo build --locked --workspace` first"
+        )
+    return binary.resolve()
+
+
+def _otel_coordinator_binary() -> Path:
+    name = "agentrix-coordinator.exe" if os.name == "nt" else "agentrix-coordinator"
+    binary = Path("target") / "observability-otel" / "debug" / name
+    if not binary.is_file():
+        raise AssertionError(
+            "build the coordinator with `CARGO_TARGET_DIR=target/observability-otel "
+            "cargo build --locked -p agentrix-coordinator --features "
+            "test-support,otel` before this test"
+        )
+    return binary.resolve()
+
+
+def _otel_worker_binary() -> Path:
+    name = "agentrix-worker.exe" if os.name == "nt" else "agentrix-worker"
+    binary = Path("target") / "observability-otel" / "debug" / name
+    if not binary.is_file():
+        raise AssertionError(
+            "build the worker with `CARGO_TARGET_DIR=target/observability-otel "
+            "cargo build --locked -p agentrix-worker --features otel` before this test"
         )
     return binary.resolve()
 
@@ -1665,6 +2686,7 @@ class _CoordinatorProcess:
         execution_mode: str = "enabled",
         worker_token: str | None = None,
         python_handler_allowlist: str | None = None,
+        extra_environment: dict[str, str] | None = None,
     ) -> None:
         import httpx
 
@@ -1701,14 +2723,20 @@ class _CoordinatorProcess:
             environment["AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST"] = (
                 python_handler_allowlist
             )
-        log_file = self.log_path.open("wb")
+        if extra_environment is not None:
+            environment.update(extra_environment)
         self.process = subprocess.Popen(
             [str(self.binary)],
             env=environment,
-            stdout=log_file,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        self._log_handle = log_file
+        assert self.process.stdout is not None
+        self._log_handle = _SanitizedProcessLog(
+            self.process.stdout,
+            self.log_path,
+            secrets=(self.database_url, worker_token or ""),
+        )
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -1754,3 +2782,398 @@ def _free_port() -> int:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return int(listener.getsockname()[1])
+
+
+def _schema_database_url(database_url: str, schema: str) -> str:
+    parsed = urlsplit(database_url)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "options"
+    ]
+    query.append(("options", f"-c search_path={schema}"))
+    rendered_query = "&".join(
+        f"{quote(key, safe='')}={quote(value, safe='')}" for key, value in query
+    )
+    return urlunsplit(parsed._replace(query=rendered_query))
+
+
+class _SanitizedProcessLog:
+    """Drain a child process pipe and redact credentials before writing logs."""
+
+    def __init__(
+        self, pipe: object, path: Path, *, secrets: tuple[str, ...] = ()
+    ) -> None:
+        self.pipe = pipe
+        self.path = path
+        self.secrets = tuple(secret for secret in secrets if secret)
+        self._thread = threading.Thread(
+            target=self._drain,
+            name=f"sanitized-log-{path.stem}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _drain(self) -> None:
+        with self.path.open("ab") as output:
+            while True:
+                line = self.pipe.readline()  # type: ignore[attr-defined]
+                if not line:
+                    return
+                text = line.decode("utf-8", errors="replace")
+                for secret in self.secrets:
+                    text = text.replace(secret, "[REDACTED]")
+                text = re.sub(
+                    r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*",
+                    r"\1[REDACTED]",
+                    text,
+                )
+                text = re.sub(
+                    r"(?i)postgres(?:ql)?://[^\s\"']+", "[REDACTED_DSN]", text
+                )
+                text = re.sub(
+                    r"M45_SYNTHETIC_SECRET_[A-Za-z0-9_-]+", "[REDACTED]", text
+                )
+                output.write(text.encode("utf-8"))
+                output.flush()
+
+    def close(self) -> None:
+        self._thread.join(timeout=5)
+        close = getattr(self.pipe, "close", None)
+        if callable(close):
+            close()
+
+
+class _LostAcknowledgementProxy:
+    """Forward worker HTTP while injecting lost result and duplicate diag ACKs."""
+
+    def __init__(self, upstream: str) -> None:
+        self.upstream = upstream
+        self.port = _free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.lost_result_attempt_id: UUID | None = None
+        self.lost_result_acknowledgements = 0
+        self.duplicate_result_acknowledgements = 0
+        self.duplicate_diagnostic_batches = 0
+        self.duplicate_diagnostic_stored: int | None = None
+        self._lock = threading.Lock()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                self._forward()
+
+            def do_POST(self) -> None:
+                self._forward()
+
+            def _forward(self) -> None:
+                import httpx
+
+                length = int(self.headers.get("content-length", "0"))
+                if length > 2 * 1024 * 1024:
+                    self._respond(413, b"{}")
+                    return
+                payload = self.rfile.read(length) if length else b""
+                headers = {
+                    name: self.headers[name]
+                    for name in ("authorization", "content-type")
+                    if self.headers.get(name) is not None
+                }
+                try:
+                    response = httpx.request(
+                        self.command,
+                        proxy.upstream + self.path,
+                        content=payload,
+                        headers=headers,
+                        timeout=5,
+                        trust_env=False,
+                    )
+                    if (
+                        self.path.endswith("/diagnostics")
+                        and response.status_code == 200
+                    ):
+                        duplicate = httpx.post(
+                            proxy.upstream + self.path,
+                            content=payload,
+                            headers=headers,
+                            timeout=5,
+                            trust_env=False,
+                        )
+                        with proxy._lock:
+                            proxy.duplicate_diagnostic_batches += 1
+                            try:
+                                proxy.duplicate_diagnostic_stored = int(
+                                    duplicate.json()["stored"]
+                                )
+                            except (ValueError, KeyError, TypeError):
+                                proxy.duplicate_diagnostic_stored = None
+                        response = duplicate
+                    if self.path.endswith("/result") and response.status_code == 200:
+                        with proxy._lock:
+                            should_drop = proxy.lost_result_acknowledgements == 0
+                            if should_drop:
+                                proxy.lost_result_acknowledgements += 1
+                                attempt_id = self.path.rstrip("/").split("/")[-2]
+                                proxy.lost_result_attempt_id = UUID(attempt_id)
+                            elif response.json().get("duplicate") is True:
+                                proxy.duplicate_result_acknowledgements += 1
+                        if should_drop:
+                            self._respond(
+                                502, b'{"error":"synthetic lost acknowledgement"}'
+                            )
+                            return
+                    self._respond(response.status_code, response.content)
+                except (httpx.HTTPError, ValueError):
+                    self._respond(502, b"{}")
+
+            def _respond(self, status: int, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name="m45-worker-http-proxy",
+            daemon=True,
+        )
+        self._started = False
+        self._stopped = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._thread.start()
+        self._started = True
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        if self._started:
+            self._server.shutdown()
+        self._server.server_close()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)
+        self._stopped = True
+
+
+def _active_worker_generations(base_url: str, token: str) -> dict[str, int]:
+    import httpx
+
+    response = httpx.get(
+        f"{base_url}/v1/workers?limit=100&offset=0",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=5,
+        trust_env=False,
+    )
+    response.raise_for_status()
+    return {
+        item["worker_id"]: int(item["registration_generation"])
+        for item in response.json()["items"]
+        if item.get("registration_generation") is not None
+    }
+
+
+def _database_worker_generations(
+    database_url: str, worker_ids: set[UUID]
+) -> dict[str, int]:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(database_url) as connection:
+        rows = connection.execute(
+            "SELECT worker_id::text, registration_generation "
+            "FROM worker_registrations WHERE worker_id = ANY(%s)",
+            (list(worker_ids),),
+        ).fetchall()
+    return {str(worker_id): int(generation) for worker_id, generation in rows}
+
+
+def _attempt_workflow_identity(
+    database_url: str, attempt_id: UUID
+) -> tuple[UUID, UUID]:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(database_url) as connection:
+        workflow_id, step_id = connection.execute(
+            "SELECT step.workflow_run_id, step.id "
+            "FROM workflow_step_attempts AS attempt "
+            "JOIN workflow_steps AS step ON step.id = attempt.step_id "
+            "WHERE attempt.id = %s",
+            (attempt_id,),
+        ).fetchone()
+    return UUID(str(workflow_id)), UUID(str(step_id))
+
+
+def _diagnostic_row_count(database_url: str) -> int:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(database_url) as connection:
+        return int(
+            connection.execute(
+                "SELECT count(*) FROM workflow_diagnostic_spans"
+            ).fetchone()[0]
+        )
+
+
+async def _read_attempts(server: _CoordinatorProcess, workflow_id: UUID, step_id: UUID):
+    from agentrix.durable import AsyncDurableClient
+
+    async with AsyncDurableClient(server.base_url) as client:
+        return await client.list_attempts(workflow_id, step_id)
+
+
+async def _workflow_timeline(server: _CoordinatorProcess, workflow_id: UUID):
+    from agentrix.durable import AsyncDurableClient
+
+    async with AsyncDurableClient(server.base_url) as client:
+        return await client.get_workflow_timeline(workflow_id, limit=200)
+
+
+async def _wait_for_trace(
+    client: object,
+    workflow_id: UUID,
+    *,
+    required_operations: set[str],
+    minimum_retrieval_spans: int = 0,
+    require_fault: bool = False,
+):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        trace = await client.get_workflow_trace(workflow_id, limit=200)  # type: ignore[attr-defined]
+        operations = {span.operation for span in trace.spans}
+        retrieval = [span for span in trace.spans if span.operation == "retrieval"]
+        if (
+            required_operations <= operations
+            and len(retrieval) >= minimum_retrieval_spans
+            and (not require_fault or any(span.fault_injected for span in retrieval))
+        ):
+            return trace
+        await asyncio.sleep(0.05)
+    raise AssertionError("required correlated diagnostics were not persisted in time")
+
+
+async def _workflow_steps(server: _CoordinatorProcess, workflow_id: UUID):
+    from agentrix.durable import AsyncDurableClient
+
+    async with AsyncDurableClient(server.base_url) as client:
+        return await client.list_steps(workflow_id)
+
+
+async def _submit_and_wait(
+    server: _CoordinatorProcess,
+    *,
+    name: str,
+    handler_id: str,
+    payload: dict[str, object],
+) -> UUID:
+    from agentrix.durable import AsyncDurableClient
+    from agentrix.durable.models import (
+        DurableRetryPolicy,
+        DurableStepInput,
+        HandlerRetrySafety,
+        WorkflowStatus,
+    )
+
+    async with AsyncDurableClient(server.base_url) as client:
+        workflow = await client.create_workflow(
+            name=name,
+            steps=[
+                DurableStepInput(
+                    name="work",
+                    handler_id=handler_id,
+                    input=payload,
+                    retry_policy=DurableRetryPolicy(
+                        handler_safety=HandlerRetrySafety.PURE
+                    ),
+                )
+            ],
+        )
+        completed = await client.wait_for_workflow(
+            workflow.id, timeout=30, poll_interval=0.05
+        )
+        assert completed.status is WorkflowStatus.COMPLETED
+        return workflow.id
+
+
+def _exercise_retention(database_url: str, *, mixed_id: UUID, rag_id: UUID) -> None:
+    """Wait for the real coordinator janitor to remove an expired span only."""
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg.types.json import Jsonb
+
+    with psycopg.connect(database_url) as connection:
+        deadline = time.monotonic() + 20
+        diagnostic_rows = []
+        while time.monotonic() < deadline:
+            diagnostic_rows = connection.execute(
+                "SELECT event_id FROM workflow_diagnostic_spans "
+                "WHERE workflow_run_id = %s ORDER BY recorded_at, event_id",
+                (rag_id,),
+            ).fetchall()
+            if len(diagnostic_rows) >= 2:
+                break
+            time.sleep(0.05)
+        assert len(diagnostic_rows) >= 2
+        expired_event_id = diagnostic_rows[0][0]
+        current_event_id = diagnostic_rows[-1][0]
+        step_id, attempt_id = connection.execute(
+            "SELECT step.id, attempt.id FROM workflow_steps AS step "
+            "JOIN workflow_step_attempts AS attempt ON attempt.step_id = step.id "
+            "WHERE step.workflow_run_id = %s ORDER BY step.ordinal LIMIT 1",
+            (mixed_id,),
+        ).fetchone()
+        event_count = connection.execute(
+            "SELECT count(*) FROM workflow_events WHERE workflow_run_id = %s",
+            (rag_id,),
+        ).fetchone()[0]
+        connection.execute(
+            "UPDATE workflow_diagnostic_spans SET recorded_at = "
+            "clock_timestamp() - INTERVAL '60 days' WHERE event_id = %s",
+            (expired_event_id,),
+        )
+        connection.execute(
+            "INSERT INTO workflow_external_operations "
+            "(workflow_run_id, step_id, operation_key, status, declared_attempt_id, "
+            "last_attempt_id, evidence) VALUES (%s, %s, %s, 'UNKNOWN', %s, %s, %s)",
+            (
+                mixed_id,
+                step_id,
+                uuid4(),
+                attempt_id,
+                attempt_id,
+                Jsonb({"retention_acceptance_fixture": True}),
+            ),
+        )
+        connection.commit()
+
+        deadline = time.monotonic() + 25
+        removed = False
+        while time.monotonic() < deadline:
+            expired_count = connection.execute(
+                "SELECT count(*) FROM workflow_diagnostic_spans WHERE event_id = %s",
+                (expired_event_id,),
+            ).fetchone()[0]
+            current_count = connection.execute(
+                "SELECT count(*) FROM workflow_diagnostic_spans WHERE event_id = %s",
+                (current_event_id,),
+            ).fetchone()[0]
+            external_count = connection.execute(
+                "SELECT count(*) FROM workflow_external_operations WHERE step_id = %s "
+                "AND evidence @> '{\"retention_acceptance_fixture\":true}'::jsonb",
+                (step_id,),
+            ).fetchone()[0]
+            after_event_count = connection.execute(
+                "SELECT count(*) FROM workflow_events WHERE workflow_run_id = %s",
+                (rag_id,),
+            ).fetchone()[0]
+            if expired_count == 0:
+                removed = True
+                assert current_count == 1
+                assert external_count == 1
+                assert after_event_count == event_count
+                break
+            time.sleep(0.25)
+        assert removed, "diagnostic retention did not remove the expired row in time"

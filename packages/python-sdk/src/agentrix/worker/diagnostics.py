@@ -28,7 +28,9 @@ class DiagnosticRecorder:
         *,
         registration_generation: int,
         telemetry: Any | None = None,
+        enabled: bool = True,
     ) -> None:
+        self._enabled = enabled
         self._assignment = assignment
         self._registration_generation = registration_generation
         self._attempt_span_id = assignment.effective_attempt_span_id
@@ -38,7 +40,7 @@ class DiagnosticRecorder:
         self._telemetry = telemetry
         self._span_ids: dict[str, str] = {}
         self._attempt_span = None
-        if telemetry is not None:
+        if enabled and telemetry is not None:
             started = telemetry.start_attempt(
                 trace_id=assignment.effective_trace_id,
                 parent_span_id=self._attempt_span_id,
@@ -54,6 +56,8 @@ class DiagnosticRecorder:
         return self._dropped
 
     def mark_incomplete(self) -> None:
+        if not self._enabled:
+            return
         self._dropped = min(self._dropped + 1, 10_000)
 
     def record(
@@ -71,6 +75,8 @@ class DiagnosticRecorder:
         parent_span_id: str | None = None,
         cancelled: bool = False,
     ) -> None:
+        if not self._enabled:
+            return
         if self._sequence >= _MAX_SPANS - 1:
             self._dropped += 1
             return
@@ -147,6 +153,8 @@ class DiagnosticRecorder:
         error_category: str | None,
         cancelled: bool = False,
     ) -> None:
+        if not self._enabled:
+            return
         attempt_span_id = self._span_ids.get(
             self._attempt_span_id, self._attempt_span_id
         )
@@ -191,7 +199,7 @@ class DiagnosticRecorder:
             self._dropped += 1
 
     def batch(self) -> DiagnosticSpanBatch | None:
-        if not self._spans:
+        if not self._enabled or not self._spans:
             return None
         spans = tuple(sorted(self._spans, key=lambda span: span.sequence))
         return DiagnosticSpanBatch(

@@ -21,6 +21,25 @@ def test_worker_config_loads_and_validates_environment() -> None:
     assert "a" * 40 not in repr(config)
 
 
+def test_worker_diagnostics_can_be_disabled_for_a_baseline() -> None:
+    values = {
+        "AGENTRIX_WORKER_ID": "c0e5f34f-444f-4e85-b2b9-d31a433a19a4",
+        "AGENTRIX_WORKER_AUTH_TOKEN": "a" * 40,
+        "AGENTRIX_DIAGNOSTICS_ENABLED": "false",
+    }
+
+    assert WorkerConfig.from_env(values).diagnostics_enabled is False
+    assert (
+        WorkerConfig.from_env(
+            {**values, "AGENTRIX_DIAGNOSTICS_ENABLED": "true"}
+        ).diagnostics_enabled
+        is True
+    )
+
+    with pytest.raises(WorkerConfigurationError, match="AGENTRIX_DIAGNOSTICS_ENABLED"):
+        WorkerConfig.from_env({**values, "AGENTRIX_DIAGNOSTICS_ENABLED": "sometimes"})
+
+
 @pytest.mark.parametrize(
     ("url", "token"),
     [

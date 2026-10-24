@@ -330,3 +330,27 @@ evidence from independent-process coverage. The required full mixed-worker
 matrix, real OTLP outage process run, and performance measurements remain
 blockers; they are not treated as implicit passes. Exact commands and current
 results are recorded in `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+
+`tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance` runs one
+coordinator with a Rust worker and two independent Python worker processes. It
+waits for all worker registrations before submitting workflows, then exercises
+mixed Rust/Python/LangGraph/LangChain execution, deterministic RAG and evaluation
+spans, simultaneous Python ownership, crash/reclaim/fencing, coordinator restart,
+lost result acknowledgment, cancellation, OTLP outage, sensitive-data checks,
+and real diagnostic retention. The separate
+`test_m45_otlp_failure_isolation` focuses on a Python worker with an unreachable
+collector while it renews leases and submits a durable result. Both require
+`AGENTRIX_DURABLE_TEST_DATABASE_URL` and fail when explicitly requested without
+it.
+
+`benchmarks/observability/run_baseline.py` runs the same fixed fixtures and
+worker counts in diagnostics-disabled, local-persistence, and local-OTLP modes.
+Warmups are excluded from the sample statistics. The harness reports measured
+latencies, diagnostic-table storage growth, local receiver counts, and worker
+CPU/RSS when available; it labels queue depth, dropped-span counts, and missing
+timestamps as unavailable. Run all final local checks with
+`pwsh -ExecutionPolicy Bypass -File scripts/run_m45_local_acceptance.ps1` after
+configuring an isolated loopback `agentrix_test[_suffix]` database. It creates
+and removes temporary schemas; it does not start or alter the host database
+service. A run without that DSN cannot count as multi-process or benchmark
+acceptance evidence.

@@ -72,3 +72,13 @@ def test_diagnostic_batch_is_bounded_and_reports_drops() -> None:
     assert batch is not None
     assert len(batch.spans) <= 128
     assert batch.dropped_count > 0
+
+
+def test_disabled_diagnostics_do_not_collect_or_submit_spans() -> None:
+    recorder = DiagnosticRecorder(
+        _assignment(), registration_generation=2, enabled=False
+    )
+    recorder.record("retrieval", "fixture.search", success=True, duration_ms=1)
+    recorder.add_attempt(success=True, duration_ms=1, error_category=None)
+
+    assert recorder.batch() is None

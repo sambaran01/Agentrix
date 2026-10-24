@@ -5,6 +5,115 @@ implementation and verification without claiming production readiness. M4.4
 release security remains blocked by the four unresolved Chroma advisories in
 `docs/M4_RAG_ACCEPTANCE.md` and ADR-031. No risk acceptance is granted here.
 
+## M4.5.2 final local attempt (2026-10-24)
+
+The combined suite, standalone OTLP-outage process test, and three-mode benchmark
+are now implemented, but this final run could not execute the PostgreSQL-backed
+acceptance. No `AGENTRIX_DURABLE_TEST_DATABASE_URL` or
+`AGENTRIX_TEST_DATABASE_URL` was configured. The task-owned disposable PostgreSQL
+cluster could not bind to loopback, and Docker was unavailable. The host
+PostgreSQL service was left untouched. Therefore the new process matrix and
+benchmark have **no measured acceptance result** in this run, and M4.5 remains
+technically unaccepted locally.
+
+Two task-created temporary PostgreSQL password files were identified by their
+task-specific names and ownership, then removed without reading their contents.
+No unrelated credentials were touched. The pre-existing untracked `.agentrix/`
+and `docs/superpowers/` directories remain intact.
+
+The reproducible entry point is
+`pwsh -ExecutionPolicy Bypass -File scripts/run_m45_local_acceptance.ps1`.
+It refuses non-loopback or non-test-named databases, uses isolated schemas,
+builds default and OTLP-enabled binaries separately, runs the required Python
+and Rust checks, runs the named process tests, and writes benchmark JSON under
+`target/`. The relevant individual entries are:
+
+```text
+cargo test --locked -p agentrix-coordinator --test worker_process_acceptance -- --ignored --test-threads=1
+cargo test --locked -p agentrix-coordinator --test remote_execution_integration --features test-support diagnostic_retention_deletes_only_expired_spans -- --exact --test-threads=1
+uv run pytest tests/test_durable_e2e.py -q
+uv run pytest tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance -q
+uv run pytest tests/test_durable_e2e.py::test_m45_otlp_failure_isolation -q
+uv run python benchmarks/observability/run_baseline.py --samples 30 --warmups 3 --concurrency 2 --output target/observability-baseline.json
+```
+
+These commands require an already-running disposable loopback PostgreSQL
+database named `agentrix_test` or `agentrix_test_*` (the Rust test support
+enforces that prefix).
+The combined acceptance creates one temporary schema and starts one coordinator,
+one Rust worker, and two independent Python worker processes. It waits until all
+three registrations are active before submitting any workflow. Each process log
+is drained through a redactor before it is written.
+
+| Requirement | Required evidence | M4.5.2 result |
+|---|---|---|
+| Mixed Rust/Python workers | Concurrent coordinator, Rust worker, two Python workers; persisted results | Implemented in the combined test; not run because no disposable database was available. |
+| LangGraph node spans | Persisted node spans correlated to the attempt and worker | Combined test asserts persisted node spans and ownership; not run. |
+| LangChain callback spans | Persisted callback spans correlated to the attempt and worker | Combined test asserts persisted callback spans and ownership; not run. |
+| RAG diagnostics | Distributed retrieval/fault spans, citation validation, persisted evaluation spans and attempt identity | Combined test has deterministic fixtures and checks `evaluate_context`, `validate_citations`, and `evaluation`; not run. |
+| Worker crash/recovery | Attempt history, lease loss, reclaim, increased fence, stale result rejection and timeline | Combined test implements these checks; not run. |
+| Coordinator restart | Live workers reconnect with a newer registration generation; durable timeline/diagnostics persist | Combined test implements these checks; not run. |
+| OTLP failure isolation | Unreachable collector while heartbeats, step lease and durable result progress | `test_m45_otlp_failure_isolation` and a combined-suite stage; not run. |
+| Sensitive-data protection | PostgreSQL rows, timeline/trace API, CLI, process logs and OTLP payload | Combined test checks synthetic-marker absence; not run. |
+| Retention | Real PostgreSQL janitor removes expired spans while events/current spans/effect evidence remain | Rust integration test and combined test added; neither run in this final attempt. |
+| Benchmark | Same fixtures, processes, worker count, concurrency and samples in disabled/local/OTLP modes | Harness added; no latency or database-growth values were measured. |
+| Dependency audit | Exact locked audit result | `uv audit --locked` exited 1: eight ChromaDB records across four distinct advisories; no fix versions. |
+
+Telemetry configuration bounds were verified locally by code-level tests:
+Python queue 16–16,384, batch 1–queue, export timeout 0.1–30 seconds; Rust
+queue 16–16,384, batch 1–queue, export timeout 1–30 seconds. Defaults are
+queue 2,048, batch 512, and a 3-second exporter timeout. The SDK batch queues
+are finite and drop spans on saturation; failed exports do not create a retry
+backlog outside those queues. Queue-depth and dropped-span counters are not
+exposed by the configured SDKs. The OTLP receiver in the tests counts accepted
+and rejected requests, but exporter-side failure counters remain unavailable.
+End-to-end shutdown behavior against a live or unavailable collector was not
+measured in this attempt.
+
+The benchmark reports warmups separately, descriptive sample count, p50, p95,
+mean, standard deviation and coefficient of variation. It includes total
+workflow latency, per-handler execution, persisted attempt-start-to-commit
+latency, timeline and trace query latency, diagnostic-table storage growth,
+receiver export counts, and worker CPU/RSS where `psutil` is installed. It
+does not claim statistical significance. Diagnostic-ingestion latency is
+unavailable because no persisted timestamp separates submission start from
+database receipt. No benchmark sample was collected, so all latency percentiles,
+database growth and export counts remain unavailable. The attempted host was
+Windows 11 Home build 26300, 12th Gen Intel Core i5-1235U (12 logical processors,
+7.7 GiB visible RAM), Python 3.12.10, uv 0.13.5, Rust/Cargo 1.99.0. PostgreSQL
+version is unavailable because no disposable database connection was possible.
+
+Current verification in this attempt:
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | PASS |
+| `cargo build --locked --workspace` | PASS |
+| OTLP-enabled coordinator and worker builds | PASS. |
+| Rust coordinator OTLP resource-bound unit test | PASS: 1 passed. |
+| Rust worker OTLP resource-bound unit test | PASS: 1 passed. |
+| Focused Python observability/configuration tests | PASS: 14 passed, including local OTLP HTTP/gRPC receiver accounting and deterministic RAG evaluation checks. |
+| `uv run ruff check .` and `uv run ruff format --check .` | PASS. |
+| `uv run mypy packages/python-sdk/src` | PASS: 95 source files. |
+| `uv sync --locked --all-packages --all-extras` | PASS: 124 resolved, 121 checked. |
+| `uv run pytest` | PASS: 379 passed, 12 skipped; the database-backed durable process tests were skipped. |
+| `cargo test --locked --workspace` | BLOCKED: 18 coordinator unit tests passed; the first PostgreSQL integration binary had 15 failures because `AGENTRIX_TEST_DATABASE_URL` was unset. Remaining binaries did not run. |
+| Explicit Rust worker process acceptance | BLOCKED: 2 process tests failed before startup because `AGENTRIX_TEST_DATABASE_URL` was unset. |
+| Explicit diagnostic retention integration test | BLOCKED: 1 test failed before setup because `AGENTRIX_TEST_DATABASE_URL` was unset. |
+| `tests/test_durable_e2e.py` | 11 skipped because `AGENTRIX_DURABLE_TEST_DATABASE_URL` was unset. |
+| Combined multi-worker and standalone OTLP failure tests | Each skipped for the missing durable test database; neither ran a process. |
+| Observability benchmark | NOT RUN; no accessible disposable PostgreSQL, so no p50/p95, database growth, CPU/RSS, or export counts exist. |
+| `git diff --check` | PASS. |
+| `uv audit --locked` | EXIT 1: eight records, four distinct Chroma advisories; no exception or risk acceptance. |
+| Hosted CI | NOT VERIFIED. |
+
+`uv audit --locked` reported these four unique advisories twice each:
+`PYSEC-2026-311` / `CVE-2026-45829`, `PYSEC-2026-3813` / `CVE-2026-45830`,
+`PYSEC-2026-3814` / `CVE-2026-45833`, and `PYSEC-2026-3815` /
+`CVE-2026-45831`. The audit status is a release-security blocker and is separate
+from M4.5 technical acceptance.
+
 ## Gap-to-code mapping
 
 | Gap | Implementation | Evidence / remaining limit |
@@ -16,8 +125,8 @@ release security remains blocked by the four unresolved Chroma advisories in
 | Retention | Additive migration `0007_diagnostic_retention.sql`, bounded janitor | PostgreSQL tests verify old diagnostics removed while authoritative workflow events remain. No database-wide quota is provided. |
 | Worker inspection | Authenticated worker APIs + durable SDK/CLI | Registration identity, capabilities, lease and active-attempt count available. Drain/resume withheld: no durable claim-pause state exists. |
 | Metrics and explanations | Workflow metrics query and evidence-based explain service | DB-backed route tests and SDK tests; unavailable timing remains null; global time-windowed metrics are not implemented. |
-| Mixed worker acceptance | Rust process tests and Python process E2E | Rust + Python coordinator execution and Python LangGraph are independently exercised. The full requirement of two Python workers plus Rust worker, crash/restart, OTLP outage, RAG and drain matrix has not been run as one acceptance suite. |
-| Performance baseline | None | Required disabled/local/OTLP comparison and p50/p95 measurements remain outstanding. |
+| Mixed worker acceptance | `test_m45_combined_multi_worker_acceptance` | The complete three-worker process suite is implemented; its PostgreSQL-backed execution remains unverified in the final local attempt. |
+| Performance baseline | `benchmarks/observability/run_baseline.py` | Disabled/local/OTLP workloads and measurements are implemented; no final benchmark values have been collected. |
 | Locked dependency installation | `uv.lock`, Rust `Cargo.lock` | Locked sync, Rust locked build/tests, and clean core/OTEL wheel installs pass. Security audit status is tracked separately. |
 
 ## Data and trace semantics
@@ -87,16 +196,17 @@ security. Export is disabled by default.
 ## Metric and explanation semantics
 
 Per-workflow metrics report durable status, attempt and scheduled-retry counts,
-lease-loss count, and means derived from persisted attempt timestamps. Claim
-latency uses `handler_started_at - started_at`; execution duration uses
+lease-loss count, and means derived from persisted attempt timestamps. The
+`handler_started_at - started_at` interval describes attempt startup; it does
+not measure time waiting in the workflow queue. Execution duration uses
 `completed_at - handler_started_at`. Managed operation counts, failures, and
 mean durations derive from retained diagnostic spans and can decrease after
-retention. Queue-wait and result-submission latencies remain null because the
-current schema has no trustworthy timestamps for those boundaries. Workflow
-completion/failure rates over a window and global operational rates are not
-implemented. Explanations select only reason codes backed by persisted
-attempt/event/diagnostic evidence; otherwise the API returns
-`insufficient_evidence`.
+retention. Queue-wait duration, result-submission latency, and diagnostic
+ingestion latency remain unavailable because the schema has no unambiguous
+timestamps for those boundaries. Workflow completion/failure rates over a
+window and global operational rates are not implemented. Explanations select
+only reason codes backed by persisted attempt/event/diagnostic evidence;
+otherwise the API returns `insufficient_evidence`.
 
 ## Verification matrix
 
@@ -116,7 +226,11 @@ attempt/event/diagnostic evidence; otherwise the API returns
 | Dependency audit | RELEASE SECURITY BLOCKED | `uv audit --locked` exit 1: `PYSEC-2026-311`, `PYSEC-2026-3813`, `PYSEC-2026-3814`, and `PYSEC-2026-3815` (8 records due duplicate entries); no fix versions. Not accepted or ignored here. |
 | Hosted CI | NOT VERIFIED | No hosted GitHub Actions run was inspected. |
 
-## Local verification record
+## Prior local verification record (historical)
+
+The following evidence was recorded in an earlier local run with disposable
+Docker PostgreSQL. It predates M4.5.2 and does not include the new combined suite
+or performance benchmark.
 
 Environment: Windows 11, Python 3.12, uv 0.13.5, Cargo/Rust 1.99.0,
 disposable Docker PostgreSQL 16.15 at `127.0.0.1:55433`. The task-created

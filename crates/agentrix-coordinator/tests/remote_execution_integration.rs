@@ -499,6 +499,122 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 }
 
 #[tokio::test]
+async fn diagnostic_retention_deletes_only_expired_spans() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let workflow_id = submit_identity_workflow(&router).await;
+    let worker_id = WorkerId::new();
+    let (instance_id, generation) =
+        register_worker(&router, worker_id, vec!["json.identity"]).await;
+    activate_worker(&router, worker_id, instance_id, generation).await;
+    let (claim_status, claim) = send_json(
+        &router,
+        authorized_post(
+            format!("/v1/workers/{worker_id}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(claim_status, StatusCode::OK);
+    let task = &claim["task"];
+    let run_id = RunId::from_uuid(uuid::Uuid::parse_str(&workflow_id).unwrap());
+    let step_id =
+        StepId::from_uuid(uuid::Uuid::parse_str(task["step_id"].as_str().unwrap()).unwrap());
+    let attempt_id = uuid::Uuid::parse_str(task["attempt_id"].as_str().unwrap()).unwrap();
+    let fencing_token = task["fencing_token"].as_i64().unwrap();
+    let span_ids = ["f0e5f34f444f4e85", "f0e5f34f444f4e86"];
+    let event_ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+
+    for (sequence, (event_id, span_id)) in event_ids.iter().zip(span_ids).enumerate() {
+        sqlx::query(
+            "INSERT INTO workflow_diagnostic_spans (event_id, workflow_run_id, step_id, attempt_id, operation_fingerprint, worker_id, registration_generation, fencing_token, trace_id, span_id, span_sequence, operation, status, dropped_count, payload_fingerprint, capture_complete) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'attempt', 'ok', 0, $12, TRUE)",
+        )
+        .bind(*event_id)
+        .bind(run_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(attempt_id)
+        .bind(vec![0_u8; 32])
+        .bind(worker_id.as_uuid())
+        .bind(generation as i64)
+        .bind(fencing_token)
+        .bind(run_id.as_uuid().simple().to_string())
+        .bind(span_id)
+        .bind((sequence + 1) as i16)
+        .bind(vec![1_u8; 32])
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO workflow_external_operations (workflow_run_id, step_id, operation_key, status, declared_attempt_id, last_attempt_id, evidence) VALUES ($1, $2, $3, 'UNKNOWN', $4, $4, '{\"retention_fixture\":true}'::jsonb)",
+    )
+    .bind(run_id.as_uuid())
+    .bind(step_id.as_uuid())
+    .bind(uuid::Uuid::new_v4())
+    .bind(attempt_id)
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+
+    let event_count = database
+        .repository
+        .list_events(run_id, 100, None)
+        .await
+        .unwrap()
+        .len();
+    sqlx::query("UPDATE workflow_diagnostic_spans SET recorded_at = clock_timestamp() - INTERVAL '60 days' WHERE event_id = $1")
+        .bind(event_ids[0])
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    assert_eq!(
+        database
+            .repository
+            .delete_diagnostic_spans_before(cutoff, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    let retained = database
+        .repository
+        .list_diagnostic_spans(run_id, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].event_id, event_ids[1]);
+    assert_eq!(
+        database
+            .repository
+            .delete_diagnostic_spans_before(cutoff, 10)
+            .await
+            .unwrap(),
+        0
+    );
+    let external_evidence: (String, Value) = sqlx::query_as(
+        "SELECT status, evidence FROM workflow_external_operations WHERE step_id = $1",
+    )
+    .bind(step_id.as_uuid())
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(external_evidence.0, "UNKNOWN");
+    assert_eq!(external_evidence.1["retention_fixture"], true);
+    assert_eq!(
+        database
+            .repository
+            .list_events(run_id, 100, None)
+            .await
+            .unwrap()
+            .len(),
+        event_count
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn python_remote_claim_requires_server_allowlist_and_python_feature() {
     let database = support::TestDatabase::migrated().await;
     let config = AppConfig::from_pairs([

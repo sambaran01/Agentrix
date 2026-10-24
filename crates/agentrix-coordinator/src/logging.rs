@@ -119,12 +119,27 @@ fn bounded_env(
     minimum: usize,
     maximum: usize,
 ) -> anyhow::Result<usize> {
-    let value = match env::var(name) {
-        Ok(raw) => raw
+    let raw = match env::var(name) {
+        Ok(raw) => Some(raw),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).with_context(|| format!("read {name}")),
+    };
+    bounded_value(name, raw.as_deref(), default, minimum, maximum)
+}
+
+#[cfg(feature = "otel")]
+fn bounded_value(
+    name: &str,
+    raw: Option<&str>,
+    default: usize,
+    minimum: usize,
+    maximum: usize,
+) -> anyhow::Result<usize> {
+    let value = match raw {
+        Some(raw) => raw
             .parse::<usize>()
             .with_context(|| format!("{name} must be an integer"))?,
-        Err(env::VarError::NotPresent) => default,
-        Err(error) => return Err(error).with_context(|| format!("read {name}")),
+        None => default,
     };
     if !(minimum..=maximum).contains(&value) {
         anyhow::bail!("{name} must be between {minimum} and {maximum}");
@@ -134,7 +149,7 @@ fn bounded_env(
 
 #[cfg(all(test, feature = "otel"))]
 mod tests {
-    use super::valid_otlp_endpoint;
+    use super::{bounded_value, valid_otlp_endpoint};
 
     #[test]
     fn otlp_endpoints_reject_credentials_and_malformed_hosts() {
@@ -153,5 +168,16 @@ mod tests {
         assert!(!valid_otlp_endpoint(
             "http://collector.example/v1/traces#fragment"
         ));
+    }
+
+    #[test]
+    fn otlp_batch_resources_are_bounded() {
+        let queue = bounded_value("queue", Some("64"), 2048, 16, 16_384).unwrap();
+        let batch = bounded_value("batch", Some("16"), 512, 1, queue).unwrap();
+        let timeout = bounded_value("timeout", Some("2"), 3, 1, 30).unwrap();
+        assert_eq!((queue, batch, timeout), (64, 16, 2));
+        assert!(bounded_value("batch", Some("65"), 512, 1, queue).is_err());
+        assert!(bounded_value("queue", Some("15"), 2048, 16, 16_384).is_err());
+        assert!(bounded_value("timeout", Some("31"), 3, 1, 30).is_err());
     }
 }
