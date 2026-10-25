@@ -45,6 +45,7 @@ from agentrix.durable.models import (
     DurableWorkerPage,
     DurableWorkflow,
     DurableWorkflowExplanation,
+    DurableWorkflowGraph,
     DurableWorkflowInput,
     DurableWorkflowMetricsResponse,
     WorkflowStatus,
@@ -165,6 +166,14 @@ class AsyncDurableClient:
         return _parse_model(
             await self._request("GET", f"/v1/workflows/{_uuid_path(workflow_id)}"),
             DurableWorkflow,
+        )
+
+    async def get_workflow_graph(self, workflow_id: UUID | str) -> DurableWorkflowGraph:
+        return _parse_model(
+            await self._request(
+                "GET", f"/v1/workflows/{_uuid_path(workflow_id)}/graph"
+            ),
+            DurableWorkflowGraph,
         )
 
     async def list_steps(

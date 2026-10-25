@@ -141,6 +141,250 @@ fn claim_request(generation: u64) -> Value {
     })
 }
 
+async fn submit_graph(
+    router: &axum::Router,
+    dependencies: &[(usize, usize)],
+) -> (String, Vec<StepId>) {
+    let ids: Vec<_> = (0..3).map(|_| StepId::new()).collect();
+    let steps: Vec<_> = (0..3)
+        .map(|ordinal| {
+            let depends_on: Vec<_> = dependencies
+                .iter()
+                .filter(|(child, _)| *child == ordinal)
+                .map(|(_, prerequisite)| ids[*prerequisite])
+                .collect();
+            json!({
+                "id": ids[ordinal],
+                "name": format!("node-{ordinal}"),
+                "handler_id": "json.identity",
+                "input": {"ordinal": ordinal},
+                "depends_on": depends_on,
+                "retry_policy": RetryPolicy {
+                    max_attempts: 2,
+                    initial_delay_ms: 60_000,
+                    max_delay_ms: 60_000,
+                    jitter_percent: 0,
+                    retryable_error_categories: vec![ExecutionErrorCategory::Unavailable],
+                    handler_safety: HandlerRetrySafety::Pure,
+                    ..Default::default()
+                }
+            })
+        })
+        .collect();
+    let (status, workflow) = send_json(
+        router,
+        authorized_post(
+            "/v1/workflows".to_owned(),
+            json!({"name": "remote-graph", "input": {}, "steps": steps}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{workflow}");
+    (workflow["id"].as_str().unwrap().to_owned(), ids)
+}
+
+async fn claim_graph_node(router: &axum::Router, worker: WorkerId, generation: u64) -> Value {
+    let (status, response) = send_json(
+        router,
+        authorized_post(
+            format!("/v1/workers/{worker}/tasks/claim"),
+            claim_request(generation),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response
+}
+
+async fn submit_graph_result(
+    router: &axum::Router,
+    worker: WorkerId,
+    generation: u64,
+    task: &Value,
+    outcome: Value,
+) -> (StatusCode, Value) {
+    send_json(
+        router,
+        authorized_post(
+            format!(
+                "/v1/workers/{worker}/tasks/{}/result",
+                task["attempt_id"].as_str().unwrap()
+            ),
+            json!({
+                "protocol_version": WORKER_PROTOCOL_V1,
+                "registration_generation": generation,
+                "attempt_id": task["attempt_id"],
+                "fencing_token": task["fencing_token"],
+                "outcome": outcome
+            }),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn dag_remote_join_orders_ready_roots_serially_and_reclaims_with_fencing() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let (workflow_id, ids) = submit_graph(&router, &[(0, 1), (0, 2)]).await;
+    let worker_a = WorkerId::new();
+    let worker_b = WorkerId::new();
+    let (instance_a, generation_a) =
+        register_worker(&router, worker_a, vec!["json.identity"]).await;
+    let (instance_b, generation_b) =
+        register_worker(&router, worker_b, vec!["json.identity"]).await;
+    activate_worker(&router, worker_a, instance_a, generation_a).await;
+    activate_worker(&router, worker_b, instance_b, generation_b).await;
+
+    let (left, right) = tokio::join!(
+        claim_graph_node(&router, worker_a, generation_a),
+        claim_graph_node(&router, worker_b, generation_b)
+    );
+    let mut assigned: Vec<_> = [
+        (worker_a, generation_a, left),
+        (worker_b, generation_b, right),
+    ]
+    .into_iter()
+    .filter(|(_, _, response)| response["status"] == "assigned")
+    .collect();
+    assert_eq!(
+        assigned.len(),
+        1,
+        "independent ready roots still allow one active step"
+    );
+    let (owner, generation, first) = assigned.remove(0);
+    let first_task = &first["task"];
+    assert_eq!(first_task["step_id"], ids[1].to_string());
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(ids[1].as_uuid()).execute(database.repository.pool()).await.unwrap();
+    let replacement = claim_graph_node(&router, owner, generation).await;
+    assert_eq!(replacement["task"]["step_id"], ids[1].to_string());
+    assert_eq!(replacement["task"]["attempt_number"], 2);
+    assert!(
+        replacement["task"]["fencing_token"].as_i64().unwrap()
+            > first_task["fencing_token"].as_i64().unwrap()
+    );
+    let (stale_status, _) = submit_graph_result(
+        &router,
+        owner,
+        generation,
+        first_task,
+        json!({"outcome": "succeeded", "output": {"stale": true}}),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+    let (status, ack) = submit_graph_result(
+        &router,
+        owner,
+        generation,
+        &replacement["task"],
+        json!({"outcome": "succeeded", "output": {"root": 1}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert!(
+        database
+            .repository
+            .list_attempts(workflow_id.parse().unwrap(), ids[0], 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for ordinal in [2, 0] {
+        let claim = claim_graph_node(&router, worker_a, generation_a).await;
+        assert_eq!(claim["status"], "assigned");
+        assert_eq!(claim["task"]["step_id"], ids[ordinal].to_string());
+        assert_eq!(claim["task"]["input"], json!({"ordinal": ordinal}));
+        let blocked = claim_graph_node(&router, worker_b, generation_b).await;
+        assert_eq!(blocked["status"], "no_work_available");
+        let (status, ack) = submit_graph_result(
+            &router,
+            worker_a,
+            generation_a,
+            &claim["task"],
+            json!({"outcome": "succeeded", "output": {"node": ordinal}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+    }
+    let (_, workflow) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(workflow["status"], "COMPLETED");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn dag_remote_retry_keeps_child_blocked_while_an_independent_root_can_run() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let (workflow_id, ids) = submit_graph(&router, &[(0, 1)]).await;
+    let worker = WorkerId::new();
+    let (instance, generation) = register_worker(&router, worker, vec!["json.identity"]).await;
+    activate_worker(&router, worker, instance, generation).await;
+    let first = claim_graph_node(&router, worker, generation).await;
+    assert_eq!(first["task"]["step_id"], ids[1].to_string());
+    let (status, ack) = submit_graph_result(&router, worker, generation, &first["task"], json!({"outcome": "failed", "error_code": "upstream_unavailable", "category": "UNAVAILABLE"})).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["retry_decision"], "SCHEDULED");
+    let independent = claim_graph_node(&router, worker, generation).await;
+    assert_eq!(independent["task"]["step_id"], ids[2].to_string());
+    let (status, ack) = submit_graph_result(
+        &router,
+        worker,
+        generation,
+        &independent["task"],
+        json!({"outcome": "succeeded", "output": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let blocked = claim_graph_node(&router, worker, generation).await;
+    assert_eq!(blocked["status"], "no_work_available");
+    assert!(
+        database
+            .repository
+            .list_attempts(workflow_id.parse().unwrap(), ids[0], 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("UPDATE workflow_steps SET next_eligible_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(ids[1].as_uuid()).execute(database.repository.pool()).await.unwrap();
+    let retry = claim_graph_node(&router, worker, generation).await;
+    assert_eq!(retry["task"]["step_id"], ids[1].to_string());
+    assert_eq!(retry["task"]["attempt_number"], 2);
+    assert_eq!(retry["task"]["operation_id"], first["task"]["operation_id"]);
+    assert!(
+        retry["task"]["fencing_token"].as_i64().unwrap()
+            > first["task"]["fencing_token"].as_i64().unwrap()
+    );
+    let (status, ack) = submit_graph_result(
+        &router,
+        worker,
+        generation,
+        &retry["task"],
+        json!({"outcome": "succeeded", "output": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let child = claim_graph_node(&router, worker, generation).await;
+    assert_eq!(child["task"]["step_id"], ids[0].to_string());
+    let (status, ack) = submit_graph_result(
+        &router,
+        worker,
+        generation,
+        &child["task"],
+        json!({"outcome": "succeeded", "output": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    database.cleanup().await;
+}
+
 #[tokio::test]
 async fn remote_claim_and_result_are_fenced_and_idempotent() {
     let database = support::TestDatabase::migrated().await;
@@ -233,6 +477,42 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
                 "status": "ok",
                 "duration_ms": 2,
                 "fault_injected": false
+            },
+            {
+                "event_id": "f0e5f34f-444f-4e85-b2b9-d31a433a19a7",
+                "workflow_id": workflow_id,
+                "step_id": task["step_id"],
+                "attempt_id": attempt_id,
+                "operation_id": task["operation_id"],
+                "registration_generation": generation,
+                "fencing_token": fencing_token,
+                "trace_id": trace_id,
+                "span_id": "e0e5f34f444f4e87",
+                "parent_span_id": attempt_span_id,
+                "sequence": 3,
+                "operation": "model",
+                "target": "model.fixture",
+                "status": "ok",
+                "duration_ms": 3,
+                "fault_injected": false
+            },
+            {
+                "event_id": "f0e5f34f-444f-4e85-b2b9-d31a433a19a8",
+                "workflow_id": workflow_id,
+                "step_id": task["step_id"],
+                "attempt_id": attempt_id,
+                "operation_id": task["operation_id"],
+                "registration_generation": generation,
+                "fencing_token": fencing_token,
+                "trace_id": trace_id,
+                "span_id": "e0e5f34f444f4e88",
+                "parent_span_id": attempt_span_id,
+                "sequence": 4,
+                "operation": "retrieval",
+                "target": "retriever.fixture",
+                "status": "error",
+                "duration_ms": 5,
+                "fault_injected": false
             }
         ]
     });
@@ -259,7 +539,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
     )
     .await;
     assert_eq!(diagnostic_status, StatusCode::OK);
-    assert_eq!(diagnostic_ack["stored"], 2);
+    assert_eq!(diagnostic_ack["stored"], 4);
     let (duplicate_diagnostic_status, duplicate_diagnostic_ack) = send_json(
         &router,
         authorized_post(diagnostic_path.clone(), diagnostic_batch.clone()),
@@ -311,7 +591,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
             .unwrap()
             .contains(&json!("otel_exporter_health_not_persisted"))
     );
-    assert_eq!(trace["spans"].as_array().unwrap().len(), 2);
+    assert_eq!(trace["spans"].as_array().unwrap().len(), 4);
     assert_eq!(
         trace["spans"][0]["operation_ref"].as_str().unwrap().len(),
         64
@@ -335,21 +615,6 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
         timeline["entries"].as_array().unwrap().iter().any(|entry| {
             entry["source"] == "diagnostic_span" && entry["occurred_at"].is_null()
         })
-    );
-
-    let (metrics_status, metrics) = send_json(
-        &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/metrics"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(metrics_status, StatusCode::OK);
-    assert_eq!(metrics["metrics"]["tool_count"], 1);
-    assert_eq!(metrics["metrics"]["mean_queue_wait_ms"], Value::Null);
-    assert_eq!(
-        metrics["metrics"]["mean_result_submission_latency_ms"],
-        Value::Null
     );
 
     let (at_capacity_status, at_capacity) = send_json(
@@ -424,6 +689,45 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
     .await;
     assert_eq!(workflow_status, StatusCode::OK);
     assert_eq!(record["status"], "COMPLETED");
+
+    let attempt_uuid = uuid::Uuid::parse_str(attempt_id).unwrap();
+    sqlx::query(
+        "UPDATE workflow_step_attempts SET started_at = TIMESTAMPTZ '2025-01-01 00:00:00+00', handler_started_at = TIMESTAMPTZ '2025-01-01 00:00:00.400+00', completed_at = TIMESTAMPTZ '2025-01-01 00:00:02.400+00' WHERE id = $1",
+    )
+    .bind(attempt_uuid)
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+
+    let (metrics_status, metrics) = send_json(
+        &router,
+        Request::get(format!("/v1/workflows/{workflow_id}/metrics"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(metrics_status, StatusCode::OK);
+    assert_eq!(metrics["aggregation_scope"], "one_workflow");
+    assert_eq!(metrics["metrics"]["attempt_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_attempt_duration_ms"], 2400.0);
+    assert_eq!(metrics["metrics"]["mean_claim_latency_ms"], 400.0);
+    assert_eq!(
+        metrics["metrics"]["mean_step_execution_duration_ms"],
+        2000.0
+    );
+    assert_eq!(metrics["metrics"]["tool_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_tool_duration_ms"], 2.0);
+    assert_eq!(metrics["metrics"]["model_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_model_duration_ms"], 3.0);
+    assert_eq!(metrics["metrics"]["retrieval_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_retrieval_duration_ms"], 5.0);
+    assert_eq!(metrics["metrics"]["retrieval_failure_count"], 1);
+    assert_eq!(metrics["metrics"]["mean_queue_wait_ms"], Value::Null);
+    assert_eq!(
+        metrics["metrics"]["mean_result_submission_latency_ms"],
+        Value::Null
+    );
+
     let (events_status, events) = send_json(
         &router,
         Request::get(format!("/v1/workflows/{workflow_id}/events"))
@@ -484,7 +788,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
             .await
             .unwrap()
             .len(),
-        1
+        3
     );
     assert_eq!(
         database
@@ -493,6 +797,15 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
             .await
             .unwrap(),
         1
+    );
+    assert_eq!(
+        database
+            .repository
+            .list_diagnostic_spans(run_id, 100, 0)
+            .await
+            .unwrap()
+            .len(),
+        2
     );
     assert_eq!(
         database

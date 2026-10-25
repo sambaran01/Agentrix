@@ -418,3 +418,138 @@ and do not claim a platform-wide throughput limit. See
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for raw artifact paths and
 unavailable metrics. M4.6 is technically accepted locally; release security,
 hosted CI, and production readiness remain separate gates.
+
+## M5.1 control-plane acceptance
+
+The local dashboard checks use the existing coordinator API and a disposable
+PostgreSQL/pgvector container. From Windows PowerShell, run the complete
+database-gated Rust/Python acceptance and console API tests with:
+
+```powershell
+.\scripts\run_m46_distributed_stress.ps1 `
+  -RunFullAcceptance -RunM51ConsoleApiTests -SkipStress
+```
+
+The runner uses PostgreSQL 18.6 with pgvector 0.8.7, applies migrations to its
+own database, and deletes its task-owned container and temporary credential in
+`finally`. In the 2026-10-25 run, Rust formatting, Clippy, workspace tests,
+release build, explicit Rust worker-process acceptance, PostgreSQL integration
+and resilience tests, and console API tests passed. The Rust workspace had
+158 passing tests and 10 explicitly ignored fault/process tests; the two
+required Rust worker-process tests were then run explicitly and passed 2/2.
+The Python suite passed 420/420 with the disposable database configured; the
+four focused durable E2E cases and the full 12-test durable E2E group passed.
+
+Frontend gates from `web/` are:
+
+```powershell
+npm run typecheck
+npm run lint
+npm test -- --run
+npm run build
+```
+
+The 2026-10-25 frontend run passed typecheck, lint, 45 tests across 14 files,
+and production build. The JavaScript bundle was 374.21 kB (109.91 kB gzip).
+The separate real-browser entry point is:
+
+```powershell
+uv run python web/e2e/launch_browser_acceptance.py `
+  --manual-restart-controls --wait-minutes 10
+```
+
+It starts one coordinator, one Rust worker, two Python workers, Vite, and
+disposable PostgreSQL; seeds completed, failed, mixed-language, RAG, and live
+workflows; and serves the browser only on loopback. During the manual window,
+`disconnect` and `reconnect` exercise a coordinator process outage without
+restarting workers, database, or frontend. The reconnect check requires all
+three worker heartbeats to advance without registration-generation regression
+and a new Python workflow to persist and complete. The 2026-10-25 real-browser
+run visibly checked ready → unavailable → ready and inspected the completed
+post-restart workflow, mixed LangGraph/LangChain trace, worker registry, RAG
+fault/evaluation evidence, and evidence-based failure explanation. The
+launcher preserves sanitized logs under ignored `target/` and removes its
+container and credentials on normal exit or failure.
+
+The local dependency command `uv audit --locked` exited 1 on 2026-10-25 with
+eight vulnerability records representing four unique Chroma advisory IDs and
+no fix versions. That is a release-security blocker, not a clean audit. Hosted
+CI was not verified; local tests do not satisfy that gate. See
+`docs/M5_CONTROL_PLANE_ACCEPTANCE.md` for per-requirement evidence and known
+unavailable fields.
+
+## M5.2 developer studio acceptance
+
+M5.2 follows the checked-in roadmap: workflow DAG authoring, local M2 replay
+comparison inspection, and persisted per-workflow metric evidence. The
+simulation Testing Workbench is a separate scope. The M5.2 entry point and
+current results are in `docs/M5_STUDIO_ACCEPTANCE.md`.
+
+Graph validation tests cover duplicate/missing/self dependencies, duplicate
+edges, cycles, explicit roots, and the legacy all-omitted chain. PostgreSQL
+tests cover the legacy-chain migration, same-workflow foreign keys, and
+dependency-gated claims. HTTP tests cover invalid payloads before persistence,
+bounded handler and graph projections, and executable handler allowlisting.
+Local and remote execution tests check stable ordinal selection among ready
+nodes, one active attempt per workflow, retry blocking, fencing, and fail-fast
+cancellation. The Python durable-client tests check that an unset dependency
+field is omitted on the wire, whereas `depends_on=[]` selects graph mode.
+
+Run the database-backed Rust suite against an isolated migrated PostgreSQL
+database with pgvector; set `AGENTRIX_TEST_DATABASE_URL` to that disposable
+database's DSN. Keep the Python durable E2E and pgvector suites on the same
+isolated infrastructure only when tests are scheduled serially, using the
+repository's `AGENTRIX_DURABLE_TEST_DATABASE_URL` and
+`AGENTRIX_PGVECTOR_TEST_DSN` variables. Do not point any of them at a host or
+production database. Before the Python durable E2E process test, explicitly
+build the coordinator with test handlers:
+
+```powershell
+cargo build --locked -p agentrix-coordinator --features test-support
+```
+
+The E2E runner starts a coordinator executable; a passing test depends on the
+binary containing the registered `test.*` handlers. Do not infer binary
+provenance from a prior workspace build. The full gates are:
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --locked --workspace --release
+uv sync --locked --all-packages --all-extras
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy packages/python-sdk/src
+uv run pytest
+uv audit --locked
+npm --prefix web run typecheck
+npm --prefix web run lint
+npm --prefix web test -- --run --pool=forks --maxWorkers=1
+npm --prefix web run build
+git diff --check
+```
+
+The real-browser entry point remains:
+
+```powershell
+uv run python web/e2e/launch_browser_acceptance.py `
+  --manual-restart-controls --wait-minutes 10
+```
+
+It starts disposable
+PostgreSQL/pgvector, a coordinator, independent Rust and Python workers, and
+the Vite console on loopback. Browser acceptance must create an explicit DAG,
+observe persisted dependencies and step states after reload, inspect timeline
+and trace attribution, import real `agentrix regress --save-artifact` outputs
+for `MATCH`, `REGRESSION`, and `UNAVAILABLE`, and exercise coordinator
+disconnect/reconnect. Browser-import tests must reject malformed, oversized,
+unsupported-version, and unexpected raw-value fields. Import itself neither
+executes replay nor uploads the artifact.
+
+Metric integration tests create controlled persisted attempts and diagnostic
+spans and verify exact per-workflow aggregates. They assert `null` for queue
+wait and result-submission latency; zero or a guessed duration is incorrect.
+The UI must not display a cost estimate without persisted token usage and a
+versioned price source. The Chroma advisories remain a separate release
+security blocker even when the functional tests pass.

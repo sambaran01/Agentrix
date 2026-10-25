@@ -1168,3 +1168,97 @@ request/response deduplication and does not alter attempt fencing or workflow
 authority. Liveness artifacts and test commands are recorded in
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`; worker drain/resume remains
 deferred, and no M5 work is included.
+
+## ADR-037 — M5.1 Local Developer Control Plane (2026-10-25)
+
+### Status
+
+Accepted for local M5.1 technical acceptance. Hosted CI, release security, and
+production readiness remain separate gates; M5.2 has not started.
+
+### Context
+
+M4.5 exposes durable workflow, attempt, timeline, trace, explanation, worker,
+and diagnostic evidence through Rust APIs. Developers need a usable browser
+surface for that evidence without creating another workflow store, exposing
+worker credentials, or changing the coordinator's local trust boundary.
+
+### Decision
+
+Build the local console as React/TypeScript/Vite with React Router, TanStack
+Query, and Vitest. Use a same-origin `/api` proxy to the existing coordinator,
+allow only credential-free loopback targets, bind Vite to loopback, and omit
+browser credentials. Keep workflow inspection read-only and PostgreSQL
+authoritative. Add only bounded workflow-list, overview, safe worker projection,
+and persisted diagnostic activity endpoints. Do not expose raw prompts,
+retrieved documents, tool arguments, arbitrary worker metadata, or administrative
+worker controls by default.
+
+The timeline must preserve persisted event/attempt times and distinguish them
+from diagnostic database receipt times. Trace completeness remains scoped to
+instrumented APIs. RAG score cards may show a numeric value only when stored
+evidence supports it; the current distributed path does not persist ranking
+scores, so they display “Not recorded.”
+
+### Consequences and evidence
+
+The console supports local single-developer inspection only. The underlying
+coordinator inspection APIs remain unauthenticated on loopback; this is not a
+hosted or multi-user security boundary. Browser acceptance with disposable
+PostgreSQL verified workflow listing/detail, mixed LangGraph/LangChain spans,
+RAG fault/evaluation evidence, worker projections, failure explanation, and
+coordinator outage/recovery. A harness defect that changed the coordinator's
+loopback port on restart was found by this test and fixed by preserving the
+published port; after recovery, all worker heartbeats resumed and a new durable
+Python workflow completed. Full evidence is in
+`docs/M5_CONTROL_PLANE_ACCEPTANCE.md`.
+
+M5.1 does not add workflow DAG editing, replay diff, global runtime metrics,
+persisted ranking scores, hosted authentication, or production-readiness
+claims. The locked Chroma audit remains a release-security blocker; hosted CI
+is unverified.
+
+## ADR-038 — M5.2 Dependency Graphs and Local Regression Comparison (2026-10-25)
+
+### Status
+
+Implemented locally; final M5.2 technical acceptance is recorded separately.
+This decision does not approve release security, hosted CI, or production
+readiness.
+
+### Context
+
+The repository roadmap defines M5.2 as workflow graph/DAG editing, replay
+comparison, and persisted run metrics or cost estimates. The existing durable
+scheduler is serial, PostgreSQL is authoritative, and M2 strict replay belongs
+to the Python SDK. The durable metrics schema does not persist queue eligibility,
+result-submission timing, model token usage, or pricing.
+
+### Decision
+
+Extend workflow creation with explicit same-workflow prerequisites. Keep legacy
+requests as ordinal chains; require every graph-mode step to include an ID and
+dependency list, where an empty list identifies a root. Reject mixed-presence,
+invalid references, self/duplicate edges, cycles, and oversized graphs before
+writing. Persist graph edges transactionally and backfill existing definitions
+as ordinal chains. Dependencies control readiness only: select ready work by
+ordinal and retain at most one active step per workflow. Submitted definitions
+remain immutable and outputs do not flow implicitly across edges.
+
+Generate a bounded, schema-versioned local regression artifact from the typed
+Python SDK result. Import it in the browser as evidence only; do not execute
+Python or persist it in PostgreSQL/browser storage. Keep M2 replay results
+separate from durable event and trace timelines. Continue to show unavailable
+metrics explicitly; do not derive queue-wait, result-submission latency, or
+cost from unrelated timestamps, durations, model names, or call counts.
+
+### Consequences
+
+The workflow API remains unauthenticated and safe only under the documented
+loopback/local-user trust boundary. The graph inspector projects no input or
+output values. The M2 artifact is unsigned and may be edited; strict validation
+does not establish provenance or confidential storage. Trusted Python agent
+code is not OS-sandboxed and may make direct network calls during replay.
+Queue-wait, result-submission latency, and cost remain unavailable. See
+`docs/M5_STUDIO_ACCEPTANCE.md` for verified behavior and separate security,
+CI, and production-readiness verdicts.

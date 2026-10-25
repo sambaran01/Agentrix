@@ -12,7 +12,7 @@ use agentrix_coordinator::execution::{
     ExecutionConfig, HandlerError, WorkerPool, WorkerReadiness, reference_handlers,
 };
 use agentrix_coordinator::persistence::{
-    PersistenceError, StepCreate, WorkflowCreate, WorkflowRepository,
+    PersistenceError, StepCreate, WorkflowCreate, WorkflowGraphCreate, WorkflowRepository,
 };
 use agentrix_coordinator::{
     app::{build_router_with_execution, build_router_with_repository},
@@ -20,7 +20,10 @@ use agentrix_coordinator::{
 };
 use agentrix_core::{
     RunId, StepId, WorkerId,
-    retry::{AttemptOutcomeCategory, HandlerRetrySafety},
+    retry::{
+        AttemptOutcomeCategory, ExecutionErrorCategory, HandlerRetrySafety, RetryDecision,
+        RetryPolicy,
+    },
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
 };
 use axum::{
@@ -59,6 +62,430 @@ async fn create_workflow(repository: &WorkflowRepository, count: usize) -> (RunI
         .await
         .unwrap();
     (run_id, step_ids)
+}
+
+async fn create_graph(
+    repository: &WorkflowRepository,
+    count: usize,
+    dependencies: &[(usize, usize)],
+) -> (RunId, Vec<StepId>) {
+    let run_id = RunId::new();
+    let steps: Vec<_> = (0..count)
+        .map(|ordinal| StepCreate {
+            id: StepId::new(),
+            name: format!("node-{ordinal}"),
+            handler_id: Some("json.identity".to_owned()),
+            input: Some(json!({"ordinal": ordinal})),
+            retry_policy: RetryPolicy {
+                max_attempts: 2,
+                initial_delay_ms: 60_000,
+                max_delay_ms: 60_000,
+                jitter_percent: 0,
+                retryable_error_categories: vec![ExecutionErrorCategory::Unavailable],
+                handler_safety: HandlerRetrySafety::Pure,
+                ..Default::default()
+            },
+        })
+        .collect();
+    let ids: Vec<_> = steps.iter().map(|step| step.id).collect();
+    let edges = dependencies
+        .iter()
+        .map(|(child, prerequisite)| (ids[*child], ids[*prerequisite]))
+        .collect();
+    repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                WorkflowCreate {
+                    id: run_id,
+                    name: format!("graph-{run_id}"),
+                    input: json!({}),
+                    steps,
+                },
+                edges,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    (run_id, ids)
+}
+
+#[tokio::test]
+async fn dag_two_root_join_waits_for_both_roots_and_uses_ordinal_for_ready_nodes() {
+    let database = support::TestDatabase::migrated().await;
+    // Presentation order is deliberately not topological: the join is first.
+    let (run_id, ids) = create_graph(&database.repository, 3, &[(0, 1), (0, 2)]).await;
+    for ordinal in [1, 2, 0] {
+        let claim = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .expect("a ready graph node is dispatched");
+        assert_eq!(claim.step_id, ids[ordinal]);
+        assert_eq!(claim.input, Some(json!({"ordinal": ordinal})));
+        assert!(
+            database
+                .repository
+                .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        database
+            .repository
+            .complete_step(&claim, json!({"done": ordinal}))
+            .await
+            .unwrap();
+        if ordinal != 0 {
+            assert!(
+                database
+                    .repository
+                    .list_attempts(run_id, ids[0], 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                database
+                    .repository
+                    .get_workflow(run_id)
+                    .await
+                    .unwrap()
+                    .status,
+                WorkflowStatus::Running
+            );
+        }
+    }
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn dag_retrying_prerequisite_blocks_child_but_allows_an_independent_root() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, ids) = create_graph(&database.repository, 3, &[(0, 1)]).await;
+    let first = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.step_id, ids[1]);
+    assert_eq!(
+        database
+            .repository
+            .fail_step_with_retry(
+                &first,
+                AttemptStatus::Failed,
+                "upstream_unavailable",
+                ExecutionErrorCategory::Unavailable,
+                AttemptOutcomeCategory::KnownNoEffect,
+                true
+            )
+            .await
+            .unwrap(),
+        RetryDecision::Scheduled
+    );
+
+    let independent = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("retry backoff does not block unrelated roots");
+    assert_eq!(independent.step_id, ids[2]);
+    database
+        .repository
+        .complete_step(&independent, json!({}))
+        .await
+        .unwrap();
+    assert!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .repository
+            .list_attempts(run_id, ids[0], 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE workflow_steps SET next_eligible_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(ids[1].as_uuid()).execute(database.repository.pool()).await.unwrap();
+    let retry = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.step_id, ids[1]);
+    assert_eq!(retry.attempt_number, 2);
+    assert_eq!(retry.operation_key, first.operation_key);
+    assert!(retry.fencing_token > first.fencing_token);
+    assert!(matches!(
+        database
+            .repository
+            .complete_step(&first, json!({"stale": true}))
+            .await,
+        Err(PersistenceError::LeaseLost)
+    ));
+    database
+        .repository
+        .complete_step(&retry, json!({}))
+        .await
+        .unwrap();
+    let child = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.step_id, ids[0]);
+    database
+        .repository
+        .complete_step(&child, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        database
+            .repository
+            .get_workflow(run_id)
+            .await
+            .unwrap()
+            .status,
+        WorkflowStatus::Completed
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn dag_concurrent_claims_keep_one_active_step_across_independent_roots_and_reclaim() {
+    let database = support::TestDatabase::migrated().await;
+    let (run_id, ids) = create_graph(&database.repository, 3, &[]).await;
+    let (left, right) = tokio::join!(
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30)),
+        database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30)),
+    );
+    let claims = [left.unwrap(), right.unwrap()];
+    assert_eq!(claims.iter().flatten().count(), 1);
+    let first = claims.into_iter().flatten().next().unwrap();
+    assert_eq!(first.step_id, ids[0]);
+    sqlx::query("UPDATE workflow_steps SET lease_expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1")
+        .bind(first.step_id.as_uuid()).execute(database.repository.pool()).await.unwrap();
+    let reclaimed = database
+        .repository
+        .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.step_id, first.step_id);
+    assert_eq!(reclaimed.attempt_number, 2);
+    assert!(reclaimed.fencing_token > first.fencing_token);
+    assert!(matches!(
+        database.repository.complete_step(&first, json!({})).await,
+        Err(PersistenceError::LeaseLost)
+    ));
+    database
+        .repository
+        .complete_step(&reclaimed, json!({}))
+        .await
+        .unwrap();
+    for ordinal in [1, 2] {
+        let claim = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.step_id, ids[ordinal]);
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM workflow_steps WHERE workflow_run_id = $1 AND status = 'RUNNING'",
+        )
+        .bind(run_id.as_uuid())
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+        assert_eq!(running, 1);
+        database
+            .repository
+            .complete_step(&claim, json!({}))
+            .await
+            .unwrap();
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn dag_terminal_failure_cancels_retry_wait_sibling_and_records_its_previous_status() {
+    for use_retry_failure in [false, true] {
+        let database = support::TestDatabase::migrated().await;
+        let (run_id, ids) = create_graph(&database.repository, 3, &[(0, 1)]).await;
+        let retrying = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retrying.step_id, ids[1]);
+        assert_eq!(
+            database
+                .repository
+                .fail_step_with_retry(
+                    &retrying,
+                    AttemptStatus::Failed,
+                    "upstream_unavailable",
+                    ExecutionErrorCategory::Unavailable,
+                    AttemptOutcomeCategory::KnownNoEffect,
+                    true,
+                )
+                .await
+                .unwrap(),
+            RetryDecision::Scheduled
+        );
+        let scheduled = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+        assert_eq!(scheduled[1].status, StepStatus::RetryWait);
+        assert!(scheduled[1].next_eligible_at.is_some());
+
+        let independent = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(independent.step_id, ids[2]);
+        if use_retry_failure {
+            assert_eq!(
+                database
+                    .repository
+                    .fail_step_with_retry(
+                        &independent,
+                        AttemptStatus::Failed,
+                        "handler_failed",
+                        ExecutionErrorCategory::Permanent,
+                        AttemptOutcomeCategory::KnownNoEffect,
+                        true,
+                    )
+                    .await
+                    .unwrap(),
+                RetryDecision::NotRetryable
+            );
+        } else {
+            database
+                .repository
+                .fail_step(&independent, AttemptStatus::Failed, "handler_failed")
+                .await
+                .unwrap();
+        }
+
+        let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+        let workflow = database.repository.get_workflow(run_id).await.unwrap();
+        let events = database
+            .repository
+            .list_events(run_id, 100, None)
+            .await
+            .unwrap();
+        let attempts = database
+            .repository
+            .list_attempts(run_id, ids[1], 10)
+            .await
+            .unwrap();
+        let next = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap();
+        database.cleanup().await;
+
+        assert_eq!(workflow.status, WorkflowStatus::Failed);
+        assert_eq!(steps[0].status, StepStatus::Cancelled);
+        assert_eq!(steps[1].status, StepStatus::Cancelled);
+        assert!(steps[1].next_eligible_at.is_none());
+        assert_eq!(steps[2].status, StepStatus::Failed);
+        let cancellations: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "step.cancelled" && event.step_id == Some(ids[1]))
+            .collect();
+        assert_eq!(cancellations.len(), 1);
+        assert_eq!(
+            cancellations[0].previous_status.as_deref(),
+            Some("RETRY_WAIT")
+        );
+        assert_eq!(cancellations[0].new_status.as_deref(), Some("CANCELLED"));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, AttemptStatus::Failed);
+        assert_eq!(attempts[0].retry_decision, Some(RetryDecision::Scheduled));
+        assert!(next.is_none());
+    }
+}
+
+#[tokio::test]
+async fn dag_failure_and_cancellation_stop_unstarted_roots_and_children() {
+    for cancel in [false, true] {
+        let database = support::TestDatabase::migrated().await;
+        let (run_id, ids) = create_graph(&database.repository, 3, &[(0, 1)]).await;
+        let claim = database
+            .repository
+            .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.step_id, ids[1]);
+        let expected = if cancel {
+            database.repository.cancel_workflow(run_id).await.unwrap();
+            WorkflowStatus::Cancelled
+        } else {
+            database
+                .repository
+                .fail_step(&claim, AttemptStatus::Failed, "handler_failed")
+                .await
+                .unwrap();
+            WorkflowStatus::Failed
+        };
+        let steps = database.repository.list_steps(run_id, 10, 0).await.unwrap();
+        assert_eq!(steps[0].status, StepStatus::Cancelled);
+        assert_eq!(steps[2].status, StepStatus::Cancelled);
+        assert_eq!(
+            database
+                .repository
+                .get_workflow(run_id)
+                .await
+                .unwrap()
+                .status,
+            expected
+        );
+        assert!(
+            database
+                .repository
+                .claim_next_step(WorkerId::new(), Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            database.repository.complete_step(&claim, json!({})).await,
+            Err(PersistenceError::LeaseLost)
+        ));
+        database.cleanup().await;
+    }
 }
 
 #[tokio::test]

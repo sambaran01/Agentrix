@@ -34,12 +34,32 @@ flowchart TD
 
     subgraph Observability[Observability plane - M4.5]
         Telemetry[Attempt-bound diagnostic summaries - partial]
-        Dashboard[React and TypeScript developer dashboard]
+        Dashboard[Loopback React and TypeScript developer console - M5.1-M5.2]
     end
     Scheduler --> Telemetry
     Worker --> Telemetry
-    Dashboard -->|Read-only query APIs - M5| API
+    Dashboard -->|Inspection and immutable graph creation APIs - M5.1-M5.2| API
+    Regression -->|User-selected local comparison artifact| Dashboard
 ```
+
+## M5.2 developer studio
+
+M5.2 extends the loopback console with immutable durable-workflow graph
+authoring and a local M2 regression-artifact viewer. PostgreSQL remains the
+authority for durable workflow definitions, dependency edges, execution state,
+and metrics. The Python SDK remains the authority for strict local recording,
+replay, and regression. The browser only imports a bounded, versioned,
+value-free regression result file; it does not execute Python or send the file
+to the coordinator.
+
+Workflow dependencies determine readiness, but execution remains serial with a
+stable ordinal tie-break and at most one active step per workflow. A submitted
+workflow is immutable. Existing workflows are backfilled as ordinal chains so
+their prior execution order remains unchanged. The M2 replay comparison stays
+separate from PostgreSQL workflow events and distributed trace spans. Metrics
+remain per-workflow aggregates over persisted attempts and retained spans;
+queue-wait, result-submission latency, and cost remain unavailable where their
+source evidence is not persisted.
 
 ## M1 target data flow
 M1.6 implements the local SDK path: it invokes registered callables through explicit in-memory simulated tools, applies per-run fault rules and invocation limits, evaluates assertions against actual state/effect evidence, and writes a redacted versioned JSON report. M1.7 exposes this path through `agentrix test` and `agentrix report`, with installed-agent entry points and offline refund demonstrations.
@@ -223,7 +243,7 @@ diagnostics use database receipt timestamps rather than fabricated occurrence
 times. These records do not make distributed attempts M2-replayable. M4.5
 technical acceptance passed locally; see `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
 
-### M4.6 reliability evidence boundary
+### M4.6 reliability evidence boundary (locally accepted)
 
 Local load profiles used a disposable PostgreSQL/pgvector instance and one
 coordinator with two Rust and two Python worker processes. The profiles passed
@@ -231,8 +251,32 @@ at requested concurrency 10, 50, and 100, and during a 10-minute sustained
 run. They are workload-specific measurements, not a supported capacity claim.
 Handler-crash reclaim, coordinator restart, duplicate result acknowledgment,
 cancellation, OTLP outage, and PostgreSQL restart recovery have process-level
-evidence. The full registration/lease/upload/database-pressure fault matrix
-does not yet have evidence, so M4.6 technical acceptance remains open. See
+evidence. M4.6 technical acceptance passed locally; see
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for the verified scope and
 remaining gaps. Release security, hosted CI, and production readiness are
 separate gates.
+
+### M5.1 local control-plane boundary
+
+The developer console is a standalone React/TypeScript/Vite application. It
+uses TanStack Query for bounded polling and React Router for shareable workflow
+and worker detail URLs. Browser requests use a same-origin `/api` proxy to the
+Rust coordinator; the proxy accepts only credential-free loopback targets and
+the browser client omits credentials. The dashboard is read-only and has no
+worker administration, SQL access, or second workflow database. PostgreSQL
+remains authoritative.
+
+Workflow listing and overview data use bounded Rust queries. The console worker
+API is a safe projection separate from worker-protocol inspection and omits
+arbitrary worker metadata. RAG pages use persisted diagnostic spans; ranking
+scores are shown as unavailable because distributed evaluation scores are not
+persisted by the current execution path. Timeline rows preserve authoritative
+event/attempt ordering and separate those timestamps from diagnostic receipt
+times. Trace completeness remains scoped to instrumented spans; it is not a
+complete record of unmanaged work.
+
+The web app binds to loopback by default. The coordinator's inspection routes
+remain unauthenticated within the existing local-user trust boundary; the
+console is not a multi-user or hosted deployment. M5.1 is technically accepted
+locally. The Chroma release-security blocker, hosted CI verification, and
+production-readiness decision remain separate.

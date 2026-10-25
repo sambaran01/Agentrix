@@ -22,6 +22,10 @@ from agentrix import (
 from agentrix.durable.cli import durable_app
 from agentrix.plugins import AgentPluginError, register_installed_agent
 from agentrix.recording.errors import RecordingReadError
+from agentrix.regression.artifacts import (
+    RegressionArtifactWriteError,
+    write_regression_artifact,
+)
 from agentrix.reports import ReportReadError, RunReport, read_run_report
 from agentrix.runner.models import ExecutionResult
 from agentrix.scenarios.loader import ScenarioValidationError, load_scenario
@@ -220,6 +224,13 @@ def regress(
         bool,
         typer.Option("--json", help="Print the typed regression result as JSON."),
     ] = False,
+    save_artifact: Annotated[
+        bool,
+        typer.Option(
+            "--save-artifact",
+            help="Save the typed result under .agentrix/regressions.",
+        ),
+    ] = False,
 ) -> None:
     """Compare a trusted agent's strict replay with its source run evidence."""
     try:
@@ -245,6 +256,13 @@ def regress(
     except Exception:
         typer.echo("Regression failed; internal details are omitted.", err=True)
         raise typer.Exit(code=2) from None
+
+    if save_artifact:
+        try:
+            write_regression_artifact(result)
+        except RegressionArtifactWriteError:
+            typer.echo("Regression artifact could not be saved safely.", err=True)
+            raise typer.Exit(code=2) from None
 
     _display_regression_result(result, json_output=json_output)
     if result.status is ComparisonStatus.MATCH:

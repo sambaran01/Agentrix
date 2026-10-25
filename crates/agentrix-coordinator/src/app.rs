@@ -12,6 +12,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
@@ -21,12 +22,14 @@ use tracing::{Level, Span, field};
 use agentrix_core::{
     RunId, StepId, WorkerId,
     retry::{ExternalOperationStatus, RetryPolicy},
+    workflow::WorkflowStatus,
 };
 use agentrix_protocol::worker::{
     DiagnosticSpanBatch, StepLeaseHeartbeatRequest, StepLeaseHeartbeatResponse, TaskAssignment,
     TaskClaimRequest, TaskClaimResponse, TaskResultAcknowledgement, TaskResultOutcome,
-    TaskResultSubmission, WorkerHeartbeatRequest, WorkerHeartbeatResponse, WorkerLifecycleEvent,
-    WorkerProtocolVersion, WorkerRecord, WorkerRegisterRequest, WorkerRegistrationResponse,
+    TaskResultSubmission, WorkerCapabilities, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    WorkerLifecycleEvent, WorkerLifecycleStatus, WorkerProtocolVersion, WorkerRecord,
+    WorkerRegisterRequest, WorkerRegistrationResponse,
 };
 
 use crate::{
@@ -35,9 +38,10 @@ use crate::{
     execution::{ExecutionConfig, StepHandlerRegistry, WorkerReadiness},
     health,
     persistence::{
-        DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError, RemoteTaskContext,
-        StepCreate, StepRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
-        WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository,
+        ConsoleEvaluationActivity, DiagnosticActivitySummary, DiagnosticSpanRecord,
+        ExternalOperationRecord, PersistenceError, RemoteTaskContext, StepCreate, StepRecord,
+        TimelineRecord, WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowListItem,
+        WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository, WorkflowStateCounts,
     },
     worker_auth::WorkerCredential,
     worker_registry::{WorkerRegistry, WorkerRegistryError},
@@ -124,8 +128,10 @@ fn build_router_internal(
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/version", get(health::version))
-        .route("/v1/workflows", post(create_workflow))
+        .route("/v1/workflows", get(list_workflows).post(create_workflow))
+        .route("/v1/workflow-handlers", get(list_workflow_handlers))
         .route("/v1/workflows/{id}", get(get_workflow))
+        .route("/v1/workflows/{id}/graph", get(get_workflow_graph))
         .route("/v1/workflows/{id}/cancel", post(cancel_workflow))
         .route("/v1/workflows/{id}/steps", get(list_steps))
         .route("/v1/workflows/{id}/results", get(list_results))
@@ -145,7 +151,11 @@ fn build_router_internal(
         .route("/v1/workflows/{id}/timeline", get(workflow_timeline))
         .route("/v1/workflows/{id}/trace", get(workflow_trace))
         .route("/v1/workflows/{id}/metrics", get(workflow_metrics))
-        .route("/v1/workflows/{id}/explain", get(explain_workflow));
+        .route("/v1/workflows/{id}/explain", get(explain_workflow))
+        .route("/v1/console/overview", get(console_overview))
+        .route("/v1/console/workers", get(list_console_workers))
+        .route("/v1/console/workers/{id}", get(get_console_worker))
+        .route("/v1/console/evaluations", get(list_console_evaluations));
 
     if let Some(credential) = state.worker_auth.clone() {
         let worker_routes = Router::new()
@@ -223,6 +233,8 @@ struct CreateWorkflowRequest {
 #[serde(deny_unknown_fields)]
 struct CreateStepRequest {
     id: Option<StepId>,
+    #[serde(default, deserialize_with = "deserialize_dependencies")]
+    depends_on: Option<Vec<StepId>>,
     name: String,
     #[serde(default)]
     handler_id: Option<String>,
@@ -230,6 +242,14 @@ struct CreateStepRequest {
     input: Option<Value>,
     #[serde(default)]
     retry_policy: RetryPolicy,
+}
+
+fn deserialize_dependencies<'de, D>(deserializer: D) -> Result<Option<Vec<StepId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Missing is legacy mode; an explicit null must not silently become missing.
+    Vec::<StepId>::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_present_json<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -254,12 +274,100 @@ struct WorkerPageQuery {
     offset: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowListQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+    status: Option<String>,
+    created_after: Option<DateTime<Utc>>,
+    created_before: Option<DateTime<Utc>>,
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleOverviewQuery {
+    window_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleEvaluationQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+    operation: Option<String>,
+    status: Option<String>,
+    fault_injected: Option<bool>,
+}
+
 #[derive(Serialize)]
 struct WorkerPage<T> {
     items: Vec<T>,
     limit: i64,
     offset: i64,
 }
+
+#[derive(Serialize)]
+struct WorkflowListPage {
+    items: Vec<WorkflowListItem>,
+    limit: i64,
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConsoleOverview {
+    as_of: DateTime<Utc>,
+    window_seconds: i64,
+    window_start: DateTime<Utc>,
+    workflow_counts: WorkflowStateCounts,
+    recent_workflows: Vec<WorkflowListItem>,
+    recent_failures: Vec<WorkflowListItem>,
+    worker_counts: Option<crate::worker_registry::WorkerRegistryCounts>,
+    diagnostics: DiagnosticActivitySummary,
+}
+
+#[derive(Serialize)]
+struct ConsoleWorkerSummary {
+    worker_id: WorkerId,
+    runtime_version: String,
+    registration_generation: u64,
+    capabilities: WorkerCapabilities,
+    status: WorkerLifecycleStatus,
+    available: bool,
+    registered_at: DateTime<Utc>,
+    last_heartbeat_at: Option<DateTime<Utc>>,
+    lease_expires_at: DateTime<Utc>,
+    active_attempt_count: u64,
+}
+
+impl From<WorkerRecord> for ConsoleWorkerSummary {
+    fn from(worker: WorkerRecord) -> Self {
+        Self {
+            worker_id: worker.worker_id,
+            runtime_version: worker.runtime_version,
+            registration_generation: worker.registration_generation,
+            capabilities: worker.capabilities,
+            status: worker.status,
+            available: worker.available,
+            registered_at: worker.registered_at,
+            last_heartbeat_at: worker.last_heartbeat_at,
+            lease_expires_at: worker.lease_expires_at,
+            active_attempt_count: worker.active_attempt_count,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ConsoleEvaluationPage {
+    items: Vec<ConsoleEvaluationActivity>,
+    limit: i64,
+    next_cursor: Option<String>,
+}
+
+const MAX_CONSOLE_PAGE_SIZE: i64 = 100;
+const MAX_CONSOLE_WORKFLOW_WINDOW_SECONDS: i64 = 604_800;
+const DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS: i64 = 86_400;
 
 #[derive(Serialize)]
 struct WorkerErrorEnvelope {
@@ -625,6 +733,142 @@ async fn list_workers(
     }))
 }
 
+async fn console_overview(
+    State(state): State<AppState>,
+    query: Result<Query<ConsoleOverviewQuery>, QueryRejection>,
+) -> Result<Json<ConsoleOverview>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let window_seconds = query
+        .window_seconds
+        .unwrap_or(DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS);
+    if !(1..=MAX_CONSOLE_WORKFLOW_WINDOW_SECONDS).contains(&window_seconds) {
+        return Err(ApiError::BadRequest);
+    }
+    let repository = required_repository(&state)?;
+    let summary = repository
+        .workflow_overview(window_seconds)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let mut recent_workflows = repository
+        .list_workflows(
+            8,
+            None,
+            None,
+            Some(summary.window_start),
+            Some(summary.as_of),
+            None,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    recent_workflows.truncate(8);
+    let recent_failures = repository
+        .list_recent_failures(summary.window_start, summary.as_of, 8)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let worker_counts = match state.worker_registry.as_ref() {
+        Some(registry) => Some(registry.counts().await.map_err(ApiError::WorkerRegistry)?),
+        None => None,
+    };
+    Ok(Json(ConsoleOverview {
+        as_of: summary.as_of,
+        window_seconds,
+        window_start: summary.window_start,
+        workflow_counts: summary.workflow_counts,
+        recent_workflows,
+        recent_failures,
+        worker_counts,
+        diagnostics: summary.diagnostics,
+    }))
+}
+
+async fn list_console_workers(
+    State(state): State<AppState>,
+    query: Result<Query<WorkerPageQuery>, QueryRejection>,
+) -> Result<Json<WorkerPage<ConsoleWorkerSummary>>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    if !(1..=MAX_CONSOLE_PAGE_SIZE).contains(&limit) || !(0..=100_000).contains(&offset) {
+        return Err(ApiError::BadRequest);
+    }
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let items = registry
+        .list(limit, offset)
+        .await
+        .map_err(ApiError::WorkerRegistry)?
+        .into_iter()
+        .map(ConsoleWorkerSummary::from)
+        .collect();
+    Ok(Json(WorkerPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+async fn get_console_worker(
+    State(state): State<AppState>,
+    path: Result<Path<WorkerId>, PathRejection>,
+) -> Result<Json<ConsoleWorkerSummary>, ApiError> {
+    let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let registry = state
+        .worker_registry
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let worker = registry
+        .get(worker_id)
+        .await
+        .map_err(ApiError::WorkerRegistry)?;
+    Ok(Json(worker.into()))
+}
+
+async fn list_console_evaluations(
+    State(state): State<AppState>,
+    query: Result<Query<ConsoleEvaluationQuery>, QueryRejection>,
+) -> Result<Json<ConsoleEvaluationPage>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=MAX_CONSOLE_PAGE_SIZE).contains(&limit)
+        || query
+            .operation
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "retrieval" | "evaluation"))
+        || query
+            .status
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "ok" | "error" | "cancelled"))
+    {
+        return Err(ApiError::BadRequest);
+    }
+    let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let mut items = required_repository(&state)?
+        .list_console_evaluation_activity(
+            limit,
+            cursor,
+            query.operation.as_deref(),
+            query.status.as_deref(),
+            query.fault_injected,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    let has_more = items.len() > usize::try_from(limit).map_err(|_| ApiError::internal())?;
+    if has_more {
+        items.truncate(usize::try_from(limit).map_err(|_| ApiError::internal())?);
+    }
+    let next_cursor = has_more
+        .then(|| items.last())
+        .flatten()
+        .map(|item| encode_cursor(item.recorded_at, item.event_id));
+    Ok(Json(ConsoleEvaluationPage {
+        items,
+        limit,
+        next_cursor,
+    }))
+}
+
 async fn list_worker_events(
     State(state): State<AppState>,
     path: Result<Path<WorkerId>, PathRejection>,
@@ -694,6 +938,89 @@ struct StepResultSummary {
     output: Option<Value>,
 }
 
+#[derive(Serialize)]
+struct WorkflowGraphSummary {
+    workflow_id: RunId,
+    nodes: Vec<WorkflowGraphNode>,
+}
+
+#[derive(Serialize)]
+struct WorkflowGraphNode {
+    step_id: StepId,
+    name: String,
+    ordinal: i32,
+    depends_on: Vec<StepId>,
+}
+
+fn workflow_handler_ids(state: &AppState) -> Vec<String> {
+    let mut identifiers = if state.remote_execution_enabled {
+        let mut identifiers = state
+            .handlers
+            .as_ref()
+            .map(StepHandlerRegistry::remote_pure_identifiers)
+            .unwrap_or_default();
+        identifiers.extend(state.python_remote_handler_ids.iter().cloned());
+        identifiers
+    } else if state.execution_required {
+        state
+            .handlers
+            .as_ref()
+            .map(StepHandlerRegistry::identifiers)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    identifiers.sort();
+    identifiers.dedup();
+    identifiers
+}
+
+async fn list_workflow_handlers(
+    State(state): State<AppState>,
+    query: Result<Query<WorkerPageQuery>, QueryRejection>,
+) -> Result<Json<WorkerPage<String>>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    if !(1..=100).contains(&limit) || !(0..=1_000_000).contains(&offset) {
+        return Err(ApiError::BadRequest);
+    }
+    let items = workflow_handler_ids(&state)
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    Ok(Json(WorkerPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+async fn get_workflow_graph(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<WorkflowGraphSummary>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let id = parse_run_id(&raw_id)?;
+    let nodes = required_repository(&state)?
+        .get_workflow_graph(id)
+        .await
+        .map_err(ApiError::Persistence)?
+        .into_iter()
+        .map(|node| WorkflowGraphNode {
+            step_id: node.id,
+            name: node.name,
+            ordinal: node.ordinal,
+            depends_on: node.depends_on,
+        })
+        .collect();
+    Ok(Json(WorkflowGraphSummary {
+        workflow_id: id,
+        nodes,
+    }))
+}
+
 async fn create_workflow(
     State(state): State<AppState>,
     payload: Result<Json<CreateWorkflowRequest>, JsonRejection>,
@@ -705,23 +1032,28 @@ async fn create_workflow(
             ApiError::BadRequest
         }
     })?;
-    let repository = required_repository(&state)?;
+    if request.steps.len() > 256 {
+        return Err(ApiError::Persistence(PersistenceError::TooManySteps));
+    }
+    let graph_mode = request.steps.iter().any(|step| step.depends_on.is_some());
+    if graph_mode
+        && request
+            .steps
+            .iter()
+            .any(|step| step.depends_on.is_none() || step.id.is_none())
+    {
+        return Err(ApiError::BadRequest);
+    }
     if state.execution_required || state.remote_execution_enabled {
         if request.steps.is_empty() {
             return Err(ApiError::Persistence(
                 PersistenceError::EmptyExecutableWorkflow,
             ));
         }
-        let handlers = state.handlers.as_ref().ok_or(ApiError::Persistence(
+        state.handlers.as_ref().ok_or(ApiError::Persistence(
             PersistenceError::ExecutionUnavailable,
         ))?;
-        let available_handlers = if state.remote_execution_enabled {
-            let mut identifiers = handlers.remote_pure_identifiers();
-            identifiers.extend(state.python_remote_handler_ids.iter().cloned());
-            identifiers
-        } else {
-            handlers.identifiers()
-        };
+        let available_handlers = workflow_handler_ids(&state);
         if request.steps.iter().any(|step| {
             step.handler_id.as_deref().is_none_or(|identifier| {
                 !available_handlers
@@ -732,15 +1064,25 @@ async fn create_workflow(
             return Err(ApiError::Persistence(PersistenceError::InvalidHandler));
         }
     }
+    let mut dependencies = Vec::new();
     let steps = request
         .steps
         .into_iter()
-        .map(|step| StepCreate {
-            id: step.id.unwrap_or_default(),
-            name: step.name,
-            handler_id: step.handler_id,
-            input: step.input,
-            retry_policy: step.retry_policy,
+        .map(|step| {
+            let id = step.id.unwrap_or_default();
+            dependencies.extend(
+                step.depends_on
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|dependency| (id, dependency)),
+            );
+            StepCreate {
+                id,
+                name: step.name,
+                handler_id: step.handler_id,
+                input: step.input,
+                retry_policy: step.retry_policy,
+            }
         })
         .collect();
     let workflow = WorkflowCreate {
@@ -749,10 +1091,22 @@ async fn create_workflow(
         input: request.input,
         steps,
     };
-    let record = if state.remote_execution_enabled {
-        repository.create_remote_workflow(workflow).await
+    let record = if graph_mode {
+        let graph =
+            WorkflowGraphCreate::new(workflow, dependencies).map_err(|_| ApiError::BadRequest)?;
+        let repository = required_repository(&state)?;
+        if state.remote_execution_enabled {
+            repository.create_remote_workflow_graph(graph).await
+        } else {
+            repository.create_workflow_graph(graph).await
+        }
     } else {
-        repository.create_workflow(workflow).await
+        let repository = required_repository(&state)?;
+        if state.remote_execution_enabled {
+            repository.create_remote_workflow(workflow).await
+        } else {
+            repository.create_workflow(workflow).await
+        }
     }
     .map_err(ApiError::Persistence)?;
     #[cfg(feature = "test-support")]
@@ -773,6 +1127,50 @@ async fn get_workflow(
         .await
         .map_err(ApiError::Persistence)?;
     Ok(Json(record.into()))
+}
+
+async fn list_workflows(
+    State(state): State<AppState>,
+    query: Result<Query<WorkflowListQuery>, QueryRejection>,
+) -> Result<Json<WorkflowListPage>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=MAX_CONSOLE_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::BadRequest);
+    }
+    let status = query
+        .status
+        .as_deref()
+        .map(str::parse::<WorkflowStatus>)
+        .transpose()
+        .map_err(|_| ApiError::BadRequest)?;
+    let id = query.id.as_deref().map(parse_run_id).transpose()?;
+    let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let repository = required_repository(&state)?;
+    let mut items = repository
+        .list_workflows(
+            limit,
+            cursor,
+            status,
+            query.created_after,
+            query.created_before,
+            id,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    let has_more = items.len() > usize::try_from(limit).map_err(|_| ApiError::internal())?;
+    if has_more {
+        items.truncate(usize::try_from(limit).map_err(|_| ApiError::internal())?);
+    }
+    let next_cursor = has_more
+        .then(|| items.last())
+        .flatten()
+        .map(|item| encode_cursor(item.created_at, item.id.as_uuid()));
+    Ok(Json(WorkflowListPage {
+        items,
+        limit,
+        next_cursor,
+    }))
 }
 
 async fn list_steps(
@@ -1215,6 +1613,37 @@ async fn resolve_external_operation(
     Ok(Json(record.into()))
 }
 
+fn encode_cursor(timestamp: DateTime<Utc>, id: uuid::Uuid) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0_u8; 24];
+    bytes[..8].copy_from_slice(&timestamp.timestamp_micros().to_be_bytes());
+    bytes[8..].copy_from_slice(id.as_bytes());
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, uuid::Uuid), ApiError> {
+    if cursor.len() != 48 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest);
+    }
+    let mut bytes = [0_u8; 24];
+    for (index, chunk) in cursor.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| ApiError::BadRequest)?;
+        bytes[index] = u8::from_str_radix(pair, 16).map_err(|_| ApiError::BadRequest)?;
+    }
+    let micros = i64::from_be_bytes(bytes[..8].try_into().map_err(|_| ApiError::BadRequest)?);
+    let seconds = micros.div_euclid(1_000_000);
+    let nanoseconds = (micros.rem_euclid(1_000_000) as u32) * 1_000;
+    let timestamp =
+        DateTime::<Utc>::from_timestamp(seconds, nanoseconds).ok_or(ApiError::BadRequest)?;
+    let id = uuid::Uuid::from_slice(&bytes[8..]).map_err(|_| ApiError::BadRequest)?;
+    Ok((timestamp, id))
+}
+
 fn parse_run_id(raw_id: &str) -> Result<RunId, ApiError> {
     raw_id.parse().map_err(|_| ApiError::BadRequest)
 }
@@ -1265,6 +1694,22 @@ fn route_label(path: &str) -> &'static str {
         "/health/ready" => "/health/ready",
         "/version" => "/version",
         "/v1/workflows" => "/v1/workflows",
+        "/v1/workflow-handlers" => "/v1/workflow-handlers",
+        "/v1/console/overview" => "/v1/console/overview",
+        "/v1/console/evaluations" => "/v1/console/evaluations",
+        "/v1/console/workers" => "/v1/console/workers",
+        _ if path
+            .strip_prefix("/v1/workflows/")
+            .is_some_and(|tail| tail.ends_with("/graph") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/workflows/:id/graph"
+        }
+        _ if path
+            .strip_prefix("/v1/console/workers/")
+            .is_some_and(|tail| !tail.contains('/')) =>
+        {
+            "/v1/console/workers/:id"
+        }
         _ if path
             .strip_prefix("/v1/workflows/")
             .is_some_and(|tail| !tail.contains('/')) =>
@@ -1319,12 +1764,13 @@ fn route_label(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_router, route_label};
+    use super::{build_router, decode_cursor, encode_cursor, route_label};
     use crate::config::{AppConfig, PersistenceMode};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
     };
+    use chrono::Utc;
     use tower::ServiceExt;
 
     #[test]
@@ -1344,6 +1790,33 @@ mod tests {
             ),
             "/v1/workflows/:id/steps/:step_id/attempts"
         );
+    }
+
+    #[test]
+    fn console_route_labels_do_not_reflect_worker_ids_or_cursor_values() {
+        assert_eq!(route_label("/v1/console/overview"), "/v1/console/overview");
+        assert_eq!(
+            route_label("/v1/console/evaluations"),
+            "/v1/console/evaluations"
+        );
+        assert_eq!(route_label("/v1/console/workers"), "/v1/console/workers");
+        assert_eq!(
+            route_label("/v1/console/workers/8e04c6ea-3c56-442b-88f0-a451a906af93"),
+            "/v1/console/workers/:id"
+        );
+    }
+
+    #[test]
+    fn console_cursor_round_trips_and_rejects_malformed_values() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-10-25T04:00:00.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let id = uuid::Uuid::new_v4();
+        let cursor = encode_cursor(timestamp, id);
+        assert_eq!(cursor.len(), 48);
+        assert_eq!(decode_cursor(&cursor).unwrap(), (timestamp, id));
+        assert!(decode_cursor("bad-cursor").is_err());
+        assert!(decode_cursor(&"z".repeat(48)).is_err());
     }
 
     #[tokio::test]

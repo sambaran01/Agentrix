@@ -4,7 +4,7 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and durably executing supported AI-agent workflows**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; the Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; M4 adds authenticated distributed workers, while permissioned tools and approvals remain future work.
 
-> **Status: M1–M2, M3.1–M3.6, and M4.1–M4.3 complete locally; hosted CI pending.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a Rust coordinator with PostgreSQL-backed sequential execution, bounded retry policies, stable operation identities, explicit external-effect reconciliation, and an authenticated worker control plane. M4.2 adds remote execution for explicitly registered pure Rust handlers; M4.3 adds independently running Python workers for coordinator-allowlisted pure handlers. Effectful remote Python handlers remain unsupported. Local verification is not a claim of production readiness or hosted CI success; see [M2 release readiness](docs/M2_RELEASE_READINESS.md) and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+> **Status: M1–M4.6 and M5.1–M5.2 technically accepted locally; hosted CI unverified.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a PostgreSQL-backed Rust coordinator with bounded retries, stable operation identities, explicit external-effect reconciliation, and authenticated independent workers. M5.1 adds a loopback-only developer console; M5.2 adds workflow DAG authoring and local M2 regression-artifact inspection. Effectful remote Python handlers remain unsupported. Local acceptance does not imply release-security approval or production readiness; Chroma extras remain security-blocked. See [M5 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md), [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md), [M4.6 reliability acceptance](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md), [M2 release readiness](docs/M2_RELEASE_READINESS.md), and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -35,8 +35,8 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
-| M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.5 technically accepted locally; M4.6 local technical acceptance remains open pending fault-matrix evidence; Chroma release-security blocked |
-| M5 | Developer studio | Not started |
+| M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.6 technically accepted locally; release-security blocked by Chroma; hosted CI unverified |
+| M5 | Developer studio | M5.1–M5.2 technically accepted locally; release security blocked by Chroma |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
@@ -48,6 +48,48 @@ See [M3 release readiness](docs/M3_RELEASE_READINESS.md) for durable-execution v
 M1–M2 remain Python-first for the SDK, agent integrations, scenario validation, local testing, simulation, evaluation, recording, and replay. M3 establishes a Rust control plane (Tokio and Axum) with PostgreSQL-backed workflow state; M3.3 runs registered Rust step handlers and M4.3 adds allowlisted pure Python handlers over the authenticated worker protocol. Redis Streams is added only in M6 as non-authoritative coordination. LangGraph/LangChain remain optional Python adapters, not foundational dependencies.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [product specification](docs/PRODUCT_SPEC.md), and [technology stack](docs/TECH_STACK.md).
+
+### M5 local developer studio
+
+The React/TypeScript dashboard reads workflow lists, timelines, attempts,
+traces, explanations, worker projections, retrieval/evaluation diagnostics,
+and coordinator health from the Rust coordinator. It keeps PostgreSQL as the
+only durable workflow store. Start a coordinator on loopback, then run
+`npm ci` and `npm run dev -- --host 127.0.0.1` from `web/`; set
+`AGENTRIX_CONSOLE_COORDINATOR_URL` only when the coordinator uses a different
+loopback address than `127.0.0.1:8080`. See
+[`docs/M5_CONTROL_PLANE_ACCEPTANCE.md`](docs/M5_CONTROL_PLANE_ACCEPTANCE.md)
+for the complete local setup and acceptance commands. The console is not a
+hosted or multi-user service. RAG ranking metrics and host resource metrics
+remain unavailable unless the backend persists them.
+
+M5.2 extends the same console with **New workflow** authoring for an explicit
+dependency DAG and a **Replay comparison** page for local M2 regression
+artifacts. In graph mode, every step has an ID and a `depends_on` list; an
+empty list is a root. Dependencies gate readiness, while this coordinator
+still runs at most one step per workflow at a time. Each step has its own
+fixed JSON input; predecessor outputs are not automatically passed to it.
+Submitting the graph creates a new immutable workflow. The detail page reads
+persisted edges and authoritative step states from PostgreSQL.
+
+For local replay comparison, run
+`uv run agentrix regress <recording-id> --save-artifact` and select the
+resulting JSON file on the console's Replay
+comparison page. The CLI writes a versioned, value-free result under
+`.agentrix/regressions/`. Import only reads that file in the browser; it does
+not execute Python, upload the artifact, or turn a durable workflow trace into
+an M2 replay recording. Strict replay still executes the trusted registered
+agent and covers Agentrix-managed calls only. Assertion and final-state
+comparison remain unavailable.
+
+The full Python suite passed 442 tests with 2 skips against disposable
+PostgreSQL/pgvector after an explicit test-support coordinator build. M5.2
+is technically accepted locally. The workflow detail metrics are per-workflow aggregates from persisted
+attempts and diagnostic spans. Queue-wait and result-submission latency are
+unavailable. Cost estimates are unavailable because the durable record has
+neither token usage nor a versioned pricing source. See
+[`docs/M5_STUDIO_ACCEPTANCE.md`](docs/M5_STUDIO_ACCEPTANCE.md) for current
+verification evidence and limitations.
 
 ## Development setup
 
@@ -475,8 +517,10 @@ Read retry schedules and attempts through the existing workflow APIs. Unknown
 external operations can be resolved with an expected operation version and
 structured evidence using `POST /v1/workflows/{id}/steps/{step_id}/resolve`.
 That unauthenticated administrative route is available only on the loopback
-local-development API. No DAG scheduling, Python worker protocol, Redis queue,
-or distributed worker execution is implemented. Custom Rust handlers are
+local-development API. M5.2 adds dependency-gated DAG scheduling with serial
+dispatch inside each workflow. The Python worker protocol and distributed
+worker execution are available for supported pure handlers; Redis Streams
+remains future non-authoritative coordination. Custom Rust handlers are
 trusted code, not a sandbox.
 
 In persistent mode /health/live remains independent of PostgreSQL, while

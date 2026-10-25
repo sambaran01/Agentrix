@@ -25,12 +25,14 @@ from agentrix.durable.models import (
     DurableStepInput,
     DurableStepResult,
     DurableWorkflow,
+    DurableWorkflowInput,
     WorkflowStatus,
 )
 
 WORKFLOW_ID = "16adcd42-a2d8-4809-9121-3494dc62b539"
 STEP_ID = "5c61eb1a-c34e-48fb-bb5b-f82954f614e6"
 NOW = "2026-10-23T12:00:00Z"
+SECOND_STEP_ID = "2c61eb1a-c34e-48fb-bb5b-f82954f614e6"
 
 
 def workflow_payload(status: str = "PENDING") -> dict[str, Any]:
@@ -44,6 +46,178 @@ def workflow_payload(status: str = "PENDING") -> dict[str, Any]:
         "version": 1,
         "future_additive_field": "ignored",
     }
+
+
+def test_dependencies_preserve_presence_without_changing_legacy_defaults() -> None:
+    step = DurableStepInput(name="identity", handler_id="json.identity")
+    body = DurableWorkflowInput(name="legacy", steps=[step]).model_dump(mode="json")
+    assert "depends_on" not in body["steps"][0]
+    assert body["input"] == {}
+    assert body["steps"][0]["input"] is None
+    assert body["steps"][0]["id"] is None
+    assert body["steps"][0]["retry_policy"]["max_attempts"] == 3
+    restored = DurableWorkflowInput.model_validate_json(json.dumps(body))
+    assert "depends_on" not in restored.steps[0].model_fields_set
+
+
+def test_graph_accepts_multiple_explicit_roots_and_join() -> None:
+    graph = DurableWorkflowInput.model_validate_json(
+        json.dumps(
+            {
+                "name": "multiple-roots",
+                "steps": [
+                    {"name": "identity", "handler_id": "json.identity", **step}
+                    for step in [
+                        {"id": STEP_ID, "depends_on": []},
+                        {"id": SECOND_STEP_ID, "depends_on": []},
+                        {"id": WORKFLOW_ID, "depends_on": [STEP_ID, SECOND_STEP_ID]},
+                    ]
+                ],
+            }
+        )
+    )
+    assert [step.depends_on for step in graph.steps] == [
+        [],
+        [],
+        [UUID(STEP_ID), UUID(SECOND_STEP_ID)],
+    ]
+
+
+def test_dependency_lists_do_not_coerce_python_values() -> None:
+    for value in (None, (), [STEP_ID]):
+        with pytest.raises(ValidationError):
+            DurableStepInput.model_validate(
+                {
+                    "id": UUID(STEP_ID),
+                    "name": "identity",
+                    "handler_id": "json.identity",
+                    "depends_on": value,
+                }
+            )
+
+
+def test_client_submits_explicit_graph_roots_and_edges_and_reads_them() -> None:
+    seen: list[httpx.Request] = []
+    graph_payload = {
+        "workflow_id": WORKFLOW_ID,
+        "nodes": [
+            {"step_id": STEP_ID, "name": "root", "ordinal": 0, "depends_on": []},
+            {
+                "step_id": SECOND_STEP_ID,
+                "name": "child",
+                "ordinal": 1,
+                "depends_on": [STEP_ID],
+            },
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json=workflow_payload())
+        return httpx.Response(200, json=graph_payload)
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            await client.create_workflow(
+                name="graph",
+                input=None,
+                steps=[
+                    DurableStepInput(
+                        id=UUID(STEP_ID),
+                        name="root",
+                        handler_id="json.identity",
+                        depends_on=[],
+                        input=None,
+                    ),
+                    DurableStepInput(
+                        id=UUID(SECOND_STEP_ID),
+                        name="child",
+                        handler_id="json.identity",
+                        depends_on=[UUID(STEP_ID)],
+                    ),
+                ],
+            )
+            graph = await client.get_workflow_graph(UUID(WORKFLOW_ID))
+            assert graph.workflow_id == UUID(WORKFLOW_ID)
+            assert graph.nodes[1].depends_on == [UUID(STEP_ID)]
+            assert graph.model_dump(mode="json") == graph_payload
+
+    asyncio.run(run())
+    body = json.loads(seen[0].content)
+    assert body["input"] is None
+    assert body["steps"][0]["input"] is None
+    assert [step["depends_on"] for step in body["steps"]] == [[], [STEP_ID]]
+    assert seen[1].method == "GET"
+    assert seen[1].url.path == f"/v1/workflows/{WORKFLOW_ID}/graph"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [{"id": STEP_ID, "depends_on": []}, {"id": SECOND_STEP_ID}],
+        [{"depends_on": []}],
+        [{"id": STEP_ID, "depends_on": None}],
+        [{"id": STEP_ID, "depends_on": "invalid"}],
+        [{"id": STEP_ID, "depends_on": ["not-a-uuid"]}],
+        [{"id": STEP_ID, "depends_on": [STEP_ID]}],
+        [{"id": STEP_ID, "depends_on": [SECOND_STEP_ID]}],
+        [{"id": STEP_ID, "depends_on": []}, {"id": STEP_ID, "depends_on": []}],
+        [
+            {"id": STEP_ID, "depends_on": []},
+            {"id": SECOND_STEP_ID, "depends_on": [STEP_ID, STEP_ID]},
+        ],
+        [
+            {"id": STEP_ID, "depends_on": [SECOND_STEP_ID]},
+            {"id": SECOND_STEP_ID, "depends_on": [STEP_ID]},
+        ],
+    ],
+)
+def test_workflow_input_rejects_invalid_graphs(steps: list[dict[str, Any]]) -> None:
+    with pytest.raises(ValidationError):
+        DurableWorkflowInput.model_validate_json(
+            json.dumps(
+                {
+                    "name": "invalid",
+                    "steps": [
+                        {"name": "identity", "handler_id": "json.identity", **step}
+                        for step in steps
+                    ],
+                }
+            )
+        )
+
+
+def test_graph_reads_validate_uuid_paths_and_response_values() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "workflow_id": WORKFLOW_ID,
+                "nodes": [
+                    {
+                        "step_id": STEP_ID,
+                        "name": "secret",
+                        "ordinal": "0",
+                        "depends_on": [],
+                    }
+                ],
+            },
+        )
+
+    async def run() -> None:
+        async with AsyncDurableClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError, match="lowercase hyphenated UUIDs"):
+                await client.get_workflow_graph(WORKFLOW_ID.upper())
+            with pytest.raises(CoordinatorProtocolError) as captured:
+                await client.get_workflow_graph(WORKFLOW_ID)
+            assert "secret" not in str(captured.value)
+
+    asyncio.run(run())
+    assert len(seen) == 1
 
 
 def test_response_models_are_strict_for_enums_but_allow_additive_fields() -> None:
@@ -357,6 +531,7 @@ def test_client_posts_typed_workflow_without_automatic_mutation_retry() -> None:
         body = json.loads(seen[0].content)
         assert body["name"] == "integration"
         assert body["steps"][0]["handler_id"] == "json.identity"
+        assert "depends_on" not in body["steps"][0]
 
     asyncio.run(run())
 

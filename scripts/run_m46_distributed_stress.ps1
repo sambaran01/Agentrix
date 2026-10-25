@@ -27,6 +27,7 @@ param(
     [switch]$RunRustWorkerProcessAcceptance,
     [switch]$RunPostgresRestartTest,
     [switch]$RunM461DatabaseAcceptance,
+    [switch]$RunM51ConsoleApiTests,
     [switch]$RunFullAcceptance,
     [switch]$SkipStress
 )
@@ -396,6 +397,9 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
                 }
             }
             Invoke-Checked "uv" @("run", "pytest", "-q", "tests/test_durable_e2e.py::test_python_rust_postgres_durable_acceptance", "tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance", "tests/test_durable_e2e.py::test_m45_otlp_failure_isolation", "tests/test_durable_e2e.py::test_disposable_postgres_restart_recovers_active_python_workflow", "-ra", "--tb=short")
+        }
+        if ($RunM51ConsoleApiTests) {
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "console_api", "--", "--test-threads=1")
         }
     } finally {
         Pop-Location

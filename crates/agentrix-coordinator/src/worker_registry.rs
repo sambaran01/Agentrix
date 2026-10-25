@@ -7,6 +7,7 @@ use agentrix_protocol::worker::{
     WorkerRegisterRequest, WorkerRegistrationResponse,
 };
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use thiserror::Error;
@@ -28,6 +29,16 @@ pub struct WorkerRegistry {
     lease_duration: Duration,
     max_metadata_bytes: usize,
     authentication_fingerprint: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkerRegistryCounts {
+    pub total: i64,
+    pub registered: i64,
+    pub active: i64,
+    pub draining: i64,
+    pub expired: i64,
+    pub stopped: i64,
 }
 
 impl WorkerRegistry {
@@ -388,6 +399,22 @@ impl WorkerRegistry {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(map_worker_record).collect()
+    }
+
+    pub async fn counts(&self) -> Result<WorkerRegistryCounts, WorkerRegistryError> {
+        let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now) SELECT count(*)::BIGINT AS total, count(*) FILTER (WHERE lifecycle_status = 'REGISTERED' AND lease_expires_at > clock.now)::BIGINT AS registered, count(*) FILTER (WHERE lifecycle_status = 'ACTIVE' AND lease_expires_at > clock.now)::BIGINT AS active, count(*) FILTER (WHERE lifecycle_status = 'DRAINING' AND lease_expires_at > clock.now)::BIGINT AS draining, count(*) FILTER (WHERE lifecycle_status = 'EXPIRED' OR (lifecycle_status IN ('REGISTERED', 'ACTIVE', 'DRAINING') AND lease_expires_at <= clock.now))::BIGINT AS expired, count(*) FILTER (WHERE lifecycle_status = 'STOPPED')::BIGINT AS stopped FROM worker_registrations CROSS JOIN clock",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(WorkerRegistryCounts {
+            total: counts.0,
+            registered: counts.1,
+            active: counts.2,
+            draining: counts.3,
+            expired: counts.4,
+            stopped: counts.5,
+        })
     }
 
     pub async fn events(

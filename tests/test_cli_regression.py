@@ -50,6 +50,7 @@ def test_regress_cli_exact_match_and_json_output(tmp_path: Path, monkeypatch) ->
         "entry_points",
         lambda *, group: [_entry_point("unsafe-refund", register)],
     )
+    monkeypatch.chdir(tmp_path)
     result = runner.invoke(
         cli_app,
         [
@@ -69,6 +70,7 @@ def test_regress_cli_exact_match_and_json_output(tmp_path: Path, monkeypatch) ->
     assert document["source_recording_id"] == recording_id
     assert document["replay_id"]
     assert document["evidence"][0]["status"] == "MATCH"
+    assert not (tmp_path / ".agentrix" / "regressions").exists()
 
 
 def test_regress_cli_reports_output_regression_exit_code_one(
@@ -171,3 +173,49 @@ def test_regress_cli_accepts_repeated_required_evidence_categories(
     assert "UNAVAILABLE" in result.output
     assert "assertions" in result.output
     assert "final_state" in result.output
+
+
+def test_regress_cli_save_artifact_keeps_json_stdout_and_persists_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    recording_id, recordings_dir, reports_dir = _record_unsafe(tmp_path)
+
+    def register(app):
+        app.register_agent("unsafe-refund", unsafe_refund_agent)
+        app.register_reference_tools()
+
+    monkeypatch.setattr(
+        plugins,
+        "entry_points",
+        lambda *, group: [_entry_point("unsafe-refund", register)],
+    )
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        [
+            "regress",
+            recording_id,
+            "--recordings-dir",
+            str(recordings_dir),
+            "--runs-dir",
+            str(reports_dir),
+            "--json",
+            "--save-artifact",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    document = json.loads(result.output)
+    assert document["status"] == ComparisonStatus.MATCH.value
+    assert "regression_schema_version" not in document
+    artifact_path = (
+        tmp_path
+        / ".agentrix"
+        / "regressions"
+        / document["regression_id"]
+        / "regression.json"
+    )
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert artifact["regression_schema_version"] == 1
+    assert artifact["artifact_id"] == document["regression_id"]
+    assert artifact["result"] == document

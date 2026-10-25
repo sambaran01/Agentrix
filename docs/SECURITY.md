@@ -216,7 +216,23 @@ client.
 - Protect against stale leases, replayed approval tokens, and cross-run idempotency key collisions.
 
 ## M5 dashboard
-Bind to `127.0.0.1` by default. Protect against XSS in prompts/tool outputs, unsafe file links, and accidental trace disclosure. Do not display secret values.
+
+The M5.1 Vite development and preview servers bind to `127.0.0.1`. Their
+same-origin `/api` proxy rejects non-loopback coordinator targets and URL
+userinfo; browser fetches use `credentials: omit`. No worker bearer token or
+coordinator credential is embedded in JavaScript or localStorage. React renders
+workflow, diagnostic, and worker fields as text; the UI does not use raw HTML
+injection. Diagnostic views omit prompt, document, and tool-argument payloads
+by default.
+
+The coordinator inspection API remains unauthenticated under the existing
+loopback/local-user trust boundary. This is a single-developer local console,
+not a tenant or hosted authentication boundary. Do not expose either the
+coordinator or Vite proxy to a network. The console adds no worker
+administration, SQL execution, or arbitrary handler execution. Browser tests
+cover credential omission, refusal of non-loopback proxy targets, safe text
+rendering, and keyboard-accessible navigation; real PostgreSQL browser
+acceptance is recorded in `docs/M5_CONTROL_PLANE_ACCEPTANCE.md`.
 
 ## Security release gates
 Document supported threat model, dependency scanning, secret scanning, privacy handling, and private vulnerability reporting contact. **Owner decision pending:** security contact and license before public release.
@@ -439,6 +455,10 @@ parameters, and JSON are rejected with sanitized errors.
 | `GET /v1/workflows/{id}/events` | No auth; workflow ID is the only scope | Bounded `limit` and sequence cursor | Authoritative lifecycle metadata; do not place secrets in event metadata |
 | `GET /v1/workflows/{id}/timeline`, `GET /v1/workflows/{id}/trace` | No auth; workflow ID is the only scope | Bounded `limit`/`offset` | Correlation IDs, worker IDs, operation targets and timing; diagnostic schema excludes raw prompt/tool payloads |
 | `GET /v1/workflows/{id}/metrics`, `GET /v1/workflows/{id}/explain` | No auth; workflow ID is the only scope | UUID path validation | Per-workflow aggregates or evidence IDs/reason codes; no global metrics or raw payloads |
+| `GET /v1/workflows` | No auth; loopback/local-user boundary | Stable cursor pagination; bounded limit; allowlisted status/time/ID filters | Summary projection only; no raw workflow input/output |
+| `GET /v1/console/overview` | No auth; loopback/local-user boundary | Bounded time window | State counts, recent summaries, worker counts, and diagnostic activity; no raw payloads |
+| `GET /v1/console/workers`, `GET /v1/console/workers/{id}` | No auth; loopback/local-user boundary | Bounded offset page and validated ID | Safe capability/lifecycle projection; arbitrary worker metadata omitted |
+| `GET /v1/console/evaluations` | No auth; loopback/local-user boundary | Bounded cursor page and allowlisted filters | Persisted allowlisted retrieval/evaluation span evidence only; no prompt or document bodies |
 | `POST /v1/workers/register`, `GET /v1/workers`, `GET /v1/workers/{id}`, `POST /v1/workers/{id}/heartbeat`, `GET /v1/workers/{id}/events` | Shared Bearer credential required; fixed-size digest comparison; no per-worker identity or tenant roles | 2 MiB body; bounded metadata, identifiers and pagination; generation checked | Worker ID/capability/metadata and lifecycle state; known sensitive metadata field names are redacted, not arbitrary secret text |
 | `POST /v1/workers/{id}/tasks/claim`, `POST /v1/workers/{id}/tasks/{attempt_id}/start`, `POST /v1/workers/{id}/tasks/{attempt_id}/heartbeat`, `POST /v1/workers/{id}/tasks/{attempt_id}/result` | Shared Bearer credential plus active worker registration generation, exact attempt owner and fencing token | 2 MiB body; protocol version and registered handler allowlist validated | Claims include workflow/step input and operation identity for trusted workers; results are accepted only under current fence; stale or conflicting submissions return bounded errors |
 | `POST /v1/workers/{id}/diagnostics` | Shared Bearer credential plus active generation and exact workflow/step/attempt/fence binding | 2 MiB body; closed span schema and bounded batch; references validated against the same attempt | Stores allowlisted diagnostic attributes and operation fingerprint; rejects cross-workflow, wrong-operation, stale-generation and stale-fence references |
@@ -464,3 +484,29 @@ granted after heartbeat regressions and repeated process campaigns passed.
 Release-security approval remains blocked by Chroma; hosted CI is unverified
 and production readiness is not assessed. See
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
+
+M5.1 local technical acceptance does not change these trust assumptions. The
+console's UI/API boundary protects against accidental exposure to browser
+JavaScript credentials; it does not protect against another local process or
+user who can reach the loopback coordinator. Chroma remains a release blocker
+for configurations that install its affected integration.
+
+M5.2 graph authoring adds workflow-creation capability, but does not change the
+console trust model: workflow routes remain unauthenticated and rely on the
+coordinator's loopback bind and a trusted local user. The Vite development
+proxy also remains loopback-only. Graph inputs are untrusted JSON validated in
+the coordinator; handler IDs must come from the registered mode-specific
+allowlist, and the browser never sends Python source, import paths, shell
+commands, or worker credentials. Do not expose the coordinator or proxy to a
+network.
+
+The replay comparison view accepts a user-selected local JSON file capped at
+1 MiB, validates a strict versioned schema, and renders fields as text. It does
+not upload or store the artifact in browser storage. The artifact is unsigned
+and locally editable; schema validation is not cryptographic provenance. The
+SDK writer persists only the typed comparison result, but this is not a general
+secret scanner for arbitrary strings. Do not import artifacts from an
+untrusted source as confidential or authoritative proof. A trusted Python
+plugin remains trusted executable code, not an operating-system sandbox;
+strict replay does not block that code's direct network calls. See
+`docs/M5_STUDIO_ACCEPTANCE.md` for the implemented boundaries and evidence.

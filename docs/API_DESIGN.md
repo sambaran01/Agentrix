@@ -739,7 +739,7 @@ the ephemeral client it creates; injected clients remain caller-owned.
 Retrieval capture uses schema v3 fault metadata while retaining v1/v2 reader
 support. Strict replay uses the existing sequential managed-interaction cursor.
 
-## M4.5 observability inspection (acceptance in progress)
+## M4.5 observability inspection (locally accepted)
 
 The coordinator exposes bounded inspection routes using the existing
 loopback-only, unauthenticated workflow-read boundary. They do not broaden the
@@ -782,3 +782,72 @@ effect evidence are not subject to this cleanup. Worker draining is not
 implemented because the current protocol has no durable, versioned claim-pause
 state. `operation_ref` is a one-way fingerprint, not the raw operation key.
 See `docs/M4_OBSERVABILITY_ACCEPTANCE.md` for acceptance status.
+
+## M5.1 developer console API
+
+The local console consumes the existing coordinator routes for workflow detail,
+steps, attempts, events, timelines, traces, metrics, explanations, health, and
+version. M5.1 adds only bounded read endpoints needed to avoid browser-side
+enumeration:
+
+| Route | Contract |
+|---|---|
+| `GET /v1/workflows?limit=50&cursor=...&status=...&created_after=...&created_before=...&id=...` | Stable keyset-paginated workflow summaries. `limit` is bounded to 100; status, timestamps, and optional ID are validated. `next_cursor` is opaque and tied to the stable ordering. |
+| `GET /v1/console/overview?window_seconds=86400` | Bounded-window state counts, recent summaries/failures, registered worker counts, and diagnostic activity. The window is capped at seven days; unavailable counts remain unavailable. |
+| `GET /v1/console/workers?limit=50&offset=0` and `GET /v1/console/workers/{id}` | Bounded read-only worker projection with runtime, capabilities, generation, heartbeat/lease times, status, and active attempt count. Arbitrary worker metadata is omitted. This is separate from authenticated worker-control routes. |
+| `GET /v1/console/evaluations?limit=50&cursor=...&operation=retrieval&status=ok&fault_injected=true` | Bounded safe feed of persisted retrieval/evaluation diagnostic spans with workflow/attempt/worker correlation and allowlisted fields. It does not synthesize cross-run scores. |
+
+Workflow and console inspection routes inherit the coordinator's existing
+loopback-only, unauthenticated local-user boundary. They do not provide tenant
+isolation or hosted-user authentication. The Vite development/preview server
+binds to loopback and proxies same-origin `/api` requests to a credential-free
+loopback coordinator URL. Browser requests omit credentials; no worker token
+is shipped to JavaScript. Do not expose the coordinator or proxy on a network.
+
+RAG ranking metrics such as Recall@k, Precision@k, Hit Rate@k, MRR, and nDCG
+are not persisted on the current distributed execution path, so the dashboard
+shows them as “Not recorded.” The API exposes only the diagnostic retrieval,
+fault, citation-check, and evaluation evidence that actually exists. CPU,
+memory, queue depth, and global workflow-rate metrics are also unavailable.
+See `docs/M5_CONTROL_PLANE_ACCEPTANCE.md` for implementation and browser
+acceptance evidence.
+
+## M5.2 workflow graphs and replay comparison
+
+M5.2 adds dependency-aware workflow creation without changing the legacy
+request contract. `POST /v1/workflows` accepts optional `depends_on` step-ID
+arrays. When every step omits the field, the coordinator creates the existing
+ordinal chain and may assign step IDs as before. When every step includes it,
+including an empty array for roots, graph mode requires explicit unique step
+IDs. Mixed presence is rejected. Dependencies must reference a different step
+in the same request; self-edges, duplicate edges, missing references, cycles,
+and oversized graphs fail validation before persistence. Graph definitions are
+immutable after submission.
+
+| Route | Contract |
+|---|---|
+| `GET /v1/workflow-handlers?limit=50&offset=0` | Bounded page of registered, mode-appropriate handler identifiers only; maximum page size 100. |
+| `GET /v1/workflows/{id}/graph` | Persisted node IDs, names, ordinals, and prerequisite IDs only. Inputs, outputs, and diagnostic payloads are excluded. |
+| `GET /v1/workflows/{id}/metrics` | One-workflow query-time aggregates derived from persisted attempts and retained diagnostic spans. Queue-wait and result-submission latency remain `null`; no cost estimate is provided. |
+
+Dependency edges are readiness barriers, not data-flow expressions. Ready
+steps are selected by stable ordinal, and the scheduler still allows only one
+active step per workflow. A failed workflow cancels unstarted pending or
+retry-wait steps under the existing fail-fast behavior. Existing workflows are
+backfilled as ordinal predecessor chains.
+
+The durable Python client validates the same graph shape and preserves the
+difference between an omitted `depends_on` field and an explicit empty list.
+The console does not expose worker credentials and continues to use the
+unauthenticated loopback/local-user API boundary.
+
+For M2 replay comparison, `agentrix regress <recording-id> --save-artifact`
+atomically writes a schema-versioned, maximum-1-MiB `RegressionResult` under
+`.agentrix/regressions/<regression-id>/regression.json`. Its default CLI output
+and exit behavior are unchanged. The browser imports a user-selected local file
+and validates its envelope; no HTTP artifact endpoint or PostgreSQL copy is
+created. Imported M2 evidence remains separate from durable workflow traces.
+Strict replay blocks only Agentrix-managed interactions; trusted agent code is
+not sandboxed from direct network access.
+
+See `docs/M5_STUDIO_ACCEPTANCE.md` for verified M5.2 implementation and limits.

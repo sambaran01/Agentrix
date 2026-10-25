@@ -14,6 +14,7 @@ pub enum CoreError {
 
 pub mod retry;
 pub mod workflow;
+pub mod workflow_graph;
 
 macro_rules! define_identifier {
     ($identifier:ident, $identifier_type:literal) => {

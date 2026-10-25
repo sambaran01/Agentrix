@@ -28,9 +28,10 @@
 | tonic / Prost | Optional future Rust RPC | M3+ only if justified | Adopt only for demonstrated protocol requirements |
 | cargo test / cargo fmt / cargo clippy | Rust tests, formatting, linting | M3.1 | Rust quality gates begin with the Rust workspace |
 | OpenTelemetry SDK/exporters | Optional Python/Rust external trace export | M4.5 | Optional OTLP exporter and payload-free spans are locally tested; queues, batches, and request/flush waits are bounded; queue/drop counters are unavailable |
-| React/TypeScript/Vite | Local dashboard | M5 | Browser debugging experience |
-| Tailwind/shadcn/ui | UI implementation | M5 | Consistent components |
-| React Flow | DAG visualization | M5 | Workflow graph |
+| React/TypeScript/Vite | Loopback developer console | M5.1 | Local workflow, trace, worker, evaluation, and system inspection |
+| TanStack Query / React Router / Vitest | Console data fetching, routing, and tests | M5.1 | Bounded polling, shareable URLs, and frontend verification |
+| Tailwind/shadcn/ui | Not selected | Deferred | M5.1 uses small custom accessible components |
+| React Flow | Not selected | Deferred | Workflow DAG visualization remains later M5 scope |
 | Redis Streams | Worker notifications/coordination | M6 | Horizontal scaling; never source of truth |
 | Docker Compose | Local multi-service setup | M3+ | Reproducible integration environment |
 | Chroma / Qdrant / pgvector | Optional managed retrieval adapters | M4.4 | Local Chroma, in-memory Qdrant, read-only pgvector; not coordinator storage |
@@ -60,5 +61,9 @@ authoritative events, with indexed retention. Framework callbacks cover only
 observed APIs, not arbitrary internal or unmanaged operations. Do not equate a
 diagnostic trace with an M2 replay recording or universal execution coverage.
 M4.5 passed local technical acceptance; the M4.6 local stress results and
-remaining fault-matrix gaps are in
-`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
+fault/recovery evidence are in `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
+M4.6 and M5.1 technical acceptance passed locally. The console uses no new
+backend service: a loopback Vite proxy forwards same-origin read-only requests
+to the Rust coordinator. PostgreSQL remains authoritative. The UI does not
+claim RAG ranking scores or host-resource values that are not persisted by the
+backend. M5.2 and hosted deployment remain unstarted; hosted CI is unverified.

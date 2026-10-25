@@ -46,7 +46,7 @@
 **Exit:** A persisted workflow resumes after worker and coordinator restarts; ambiguous external effects are surfaced and reconciled or protected by documented idempotency; the Python SDK submits and inspects supported Rust-handler workflows without claiming Python callable execution. Local M3.6 evidence, residual limitations, and release gates are in [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 **Risks:** split-brain claims; crash-after-effect-before-ack. **Deferred:** multi-node scale and UI.
 
-## M4 — Distributed workers, RAG reliability, and observability [M4.1–M4.5 COMPLETE LOCALLY; M4.4 RELEASE SECURITY BLOCKED; HOSTED CI PENDING]
+## M4 — Distributed workers, RAG reliability, and observability [M4.1–M4.6 TECHNICALLY ACCEPTED LOCALLY; RELEASE SECURITY BLOCKED; HOSTED CI PENDING]
 **Tasks:**
 - [x] M4.1 Authenticated worker registration, capability advertisement, heartbeats, registration leases, expiry, and lifecycle inspection. Local Rust/PostgreSQL tests and real two-worker/coordinator process acceptance pass; hosted CI remains pending. No task claiming or remote execution is implemented.
 - [x] M4.2 Remote Rust task claiming, capability-aware dispatch, independent worker execution, fenced result submission, durable duplicate-result acknowledgements, and crash/restart recovery. Local PostgreSQL and multi-process acceptance passed; hosted CI remains unverified.
@@ -57,10 +57,12 @@
 **Exit:** Supported real adapters and offline RAG examples pass; retrieval faults and metrics are deterministic; required evidence is explicit; distributed worker RAG passes against isolated PostgreSQL; optional pgvector integration is verified or explicitly excluded from supported acceptance.
 **Risks:** retrieved text is untrusted; score meaning varies by provider; adapter integrations and worker execution do not provide network isolation or semantic truth guarantees; the optional locked Chroma dependency has four unpatched advisory IDs. CI has a narrow visible audit exception, not a clean audit or accepted risk. **Deferred:** policy/approval enforcement previously listed under M4.4–M4.5 is not implemented by the RAG milestone.
 
-## M5 — Developer studio [NOT STARTED]
-**Tasks:** React/TypeScript/Vite dashboard; DAG; replay diff; run metrics and cost estimates, built on verified M4 observability APIs.
-**Exit:** Every UI metric backed by stored run data; failure traced to event/effect; loopback-only default.
-**Risks:** sensitive trace data; misleading cost estimates.
+## M5 — Developer studio [M5.1–M5.2 TECHNICALLY ACCEPTED LOCALLY; RELEASE SECURITY BLOCKED; HOSTED CI PENDING]
+**Tasks:**
+- [x] M5.1 Local developer control plane: React/TypeScript/Vite workflow explorer, execution timeline, attempts, distributed traces, evidence-based failure explanations, worker inspection, RAG evidence, and coordinator status over bounded Rust APIs. Real PostgreSQL/process/browser acceptance passed locally; hosted CI is unverified. Numeric RAG ranking metrics and host resource metrics remain unavailable where the backend does not persist them. See [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md).
+- [x] M5.2 Workflow DAG authoring with serial dependency readiness, local M2 replay-artifact comparison, and accurate persisted per-workflow metrics. Real PostgreSQL/process/browser acceptance, Rust/Python/frontend regressions, and independent code review passed locally. Cost estimates remain unavailable because token usage and versioned pricing are not persisted. See [M5.2 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md). Release security remains blocked by the four Chroma advisories; hosted CI is unverified.
+**M5.1 exit:** Dashboard pages use persisted evidence, missing telemetry stays explicit, and local browser access remains loopback-only. M5 as a whole remains in progress until later scope is accepted.
+**Risks:** sensitive trace data; misleading unsupported metrics. Hosted multi-user access is outside M5.1.
 
 ## M6 — Distributed workers and benchmarking [NOT STARTED]
 **Tasks:** Rust distributed coordination with Redis Streams and PostgreSQL truth; horizontal worker claims; duplicate delivery tests; backpressure; load generator; 1,000-workflow fault/restart experiment; baseline comparisons; CI gates.

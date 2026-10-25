@@ -23,10 +23,12 @@ use sha2::{Digest, Sha256};
 use super::{
     PersistenceError,
     models::{
-        AttemptRow, ClaimCandidateRow, ClaimedStep, DiagnosticSpanRecord,
-        DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord, ExternalOperationRow,
-        LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow, TimelineRecord, WorkflowCreate,
-        WorkflowEvent, WorkflowMetricsRecord, WorkflowRecord, WorkflowRow,
+        AttemptRow, ClaimCandidateRow, ClaimedStep, ConsoleEvaluationActivity,
+        DiagnosticSpanRecord, DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord,
+        ExternalOperationRow, LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow,
+        TimelineRecord, WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowGraphRecord,
+        WorkflowListItem, WorkflowListRow, WorkflowMetricsRecord, WorkflowOverviewRow,
+        WorkflowOverviewSummary, WorkflowRecord, WorkflowRow,
     },
 };
 
@@ -129,21 +131,38 @@ impl WorkflowRepository {
         &self,
         request: WorkflowCreate,
     ) -> Result<WorkflowRecord, PersistenceError> {
-        self.create_workflow_with_mode(request, "LOCAL").await
+        self.create_workflow_graph(WorkflowGraphCreate::legacy_chain(request))
+            .await
     }
 
     pub async fn create_remote_workflow(
         &self,
         request: WorkflowCreate,
     ) -> Result<WorkflowRecord, PersistenceError> {
+        self.create_remote_workflow_graph(WorkflowGraphCreate::legacy_chain(request))
+            .await
+    }
+
+    pub async fn create_workflow_graph(
+        &self,
+        request: WorkflowGraphCreate,
+    ) -> Result<WorkflowRecord, PersistenceError> {
+        self.create_workflow_with_mode(request, "LOCAL").await
+    }
+
+    pub async fn create_remote_workflow_graph(
+        &self,
+        request: WorkflowGraphCreate,
+    ) -> Result<WorkflowRecord, PersistenceError> {
         self.create_workflow_with_mode(request, "REMOTE").await
     }
 
     async fn create_workflow_with_mode(
         &self,
-        request: WorkflowCreate,
+        graph: WorkflowGraphCreate,
         execution_mode: &str,
     ) -> Result<WorkflowRecord, PersistenceError> {
+        let request = graph.workflow;
         validate_name(&request.name)?;
         let mut payload_bytes = validate_json_size(&request.input)?;
         if request.steps.len() > MAX_STEPS {
@@ -226,8 +245,56 @@ impl WorkflowRepository {
             .await?;
         }
 
+        for (step_id, prerequisite_id) in graph.dependencies {
+            sqlx::query(
+                "INSERT INTO workflow_step_dependencies (workflow_run_id, step_id, depends_on_step_id) VALUES ($1, $2, $3)",
+            )
+            .bind(request.id.as_uuid())
+            .bind(step_id.as_uuid())
+            .bind(prerequisite_id.as_uuid())
+            .execute(&mut *transaction)
+            .await?;
+        }
+
         transaction.commit().await?;
         created.try_into()
+    }
+
+    pub async fn get_workflow_graph(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<WorkflowGraphRecord>, PersistenceError> {
+        // One statement provides a consistent snapshot, including empty workflows.
+        let rows = sqlx::query(
+            "SELECT s.id, s.name, s.ordinal, ARRAY(SELECT d.depends_on_step_id FROM workflow_step_dependencies d JOIN workflow_steps p ON p.id = d.depends_on_step_id AND p.workflow_run_id = d.workflow_run_id WHERE d.workflow_run_id = w.id AND d.step_id = s.id ORDER BY p.ordinal LIMIT $2) AS depends_on FROM workflow_runs w LEFT JOIN workflow_steps s ON s.workflow_run_id = w.id WHERE w.id = $1 ORDER BY s.ordinal LIMIT $2",
+        )
+        .bind(run_id.as_uuid())
+        .bind(MAX_STEPS as i64 + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.is_empty() {
+            return Err(PersistenceError::NotFound);
+        }
+        if rows.len() > MAX_STEPS {
+            return Err(PersistenceError::CorruptState);
+        }
+        let mut graph = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(id) = row.try_get::<Option<Uuid>, _>("id")? else {
+                continue;
+            };
+            let dependencies: Vec<Uuid> = row.try_get("depends_on")?;
+            if dependencies.len() >= MAX_STEPS {
+                return Err(PersistenceError::CorruptState);
+            }
+            graph.push(WorkflowGraphRecord {
+                id: StepId::from_uuid(id),
+                name: row.try_get("name")?,
+                ordinal: row.try_get("ordinal")?,
+                depends_on: dependencies.into_iter().map(StepId::from_uuid).collect(),
+            });
+        }
+        Ok(graph)
     }
 
     pub async fn get_workflow(&self, id: RunId) -> Result<WorkflowRecord, PersistenceError> {
@@ -239,6 +306,105 @@ impl WorkflowRepository {
         .await?
         .ok_or(PersistenceError::NotFound)?;
         row.try_into()
+    }
+
+    pub async fn list_workflows(
+        &self,
+        limit: i64,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+        status: Option<WorkflowStatus>,
+        created_after: Option<DateTime<Utc>>,
+        created_before: Option<DateTime<Utc>>,
+        id: Option<RunId>,
+    ) -> Result<Vec<WorkflowListItem>, PersistenceError> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit)
+            || created_after
+                .zip(created_before)
+                .is_some_and(|(after, before)| after >= before)
+        {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        let cursor_created_at = cursor.map(|(created_at, _)| created_at);
+        let cursor_id = cursor.map(|(_, id)| id);
+        let rows = query_as::<_, WorkflowListRow>(
+            "SELECT w.id, w.name, w.status, w.created_at, w.updated_at, w.completed_at, w.error_code, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w WHERE ($1::TEXT IS NULL OR w.status = $1) AND ($2::TIMESTAMPTZ IS NULL OR w.created_at >= $2) AND ($3::TIMESTAMPTZ IS NULL OR w.created_at < $3) AND ($4::UUID IS NULL OR w.id = $4) AND ($5::TIMESTAMPTZ IS NULL OR w.created_at < $5 OR (w.created_at = $5 AND w.id < $6)) ORDER BY w.created_at DESC, w.id DESC LIMIT $7",
+        )
+        .bind(status.map(WorkflowStatus::as_str))
+        .bind(created_after)
+        .bind(created_before)
+        .bind(id.map(|value| value.as_uuid()))
+        .bind(cursor_created_at)
+        .bind(cursor_id)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    pub async fn list_recent_failures(
+        &self,
+        since: DateTime<Utc>,
+        as_of: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<WorkflowListItem>, PersistenceError> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit) || since >= as_of {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        let rows = query_as::<_, WorkflowListRow>(
+            "SELECT w.id, w.name, w.status, w.created_at, w.updated_at, w.completed_at, w.error_code, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w WHERE w.status IN ('FAILED', 'NEEDS_ATTENTION') AND w.updated_at >= $1 AND w.updated_at <= $2 ORDER BY w.updated_at DESC, w.id DESC LIMIT $3",
+        )
+        .bind(since)
+        .bind(as_of)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    pub async fn workflow_overview(
+        &self,
+        window_seconds: i64,
+    ) -> Result<WorkflowOverviewSummary, PersistenceError> {
+        if !(1..=604_800).contains(&window_seconds) {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        let row = query_as::<_, WorkflowOverviewRow>(
+            "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS as_of), bounds AS MATERIALIZED (SELECT as_of, as_of - ($1::BIGINT * INTERVAL '1 second') AS window_start FROM clock), workflow_counts AS (SELECT count(*) FILTER (WHERE w.status = 'PENDING')::BIGINT AS pending, count(*) FILTER (WHERE w.status = 'RUNNING')::BIGINT AS running, count(*) FILTER (WHERE w.status = 'NEEDS_ATTENTION')::BIGINT AS needs_attention, count(*) FILTER (WHERE w.status = 'COMPLETED')::BIGINT AS completed, count(*) FILTER (WHERE w.status = 'FAILED')::BIGINT AS failed, count(*) FILTER (WHERE w.status = 'CANCELLED')::BIGINT AS cancelled FROM workflow_runs AS w CROSS JOIN bounds AS b WHERE w.created_at >= b.window_start AND w.created_at <= b.as_of), diagnostic_counts AS (SELECT count(*)::BIGINT AS span_count, max(d.recorded_at) AS latest_recorded_at FROM workflow_diagnostic_spans AS d CROSS JOIN bounds AS b WHERE d.recorded_at >= b.window_start AND d.recorded_at <= b.as_of) SELECT b.as_of, b.window_start, wc.pending, wc.running, wc.needs_attention, wc.completed, wc.failed, wc.cancelled, dc.span_count, dc.latest_recorded_at FROM bounds AS b CROSS JOIN workflow_counts AS wc CROSS JOIN diagnostic_counts AS dc",
+        )
+        .bind(window_seconds)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
+    }
+
+    pub async fn list_console_evaluation_activity(
+        &self,
+        limit: i64,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+        operation: Option<&str>,
+        status: Option<&str>,
+        fault_injected: Option<bool>,
+    ) -> Result<Vec<ConsoleEvaluationActivity>, PersistenceError> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit)
+            || operation.is_some_and(|value| !matches!(value, "retrieval" | "evaluation"))
+            || status.is_some_and(|value| !matches!(value, "ok" | "error" | "cancelled"))
+        {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        let cursor_recorded_at = cursor.map(|(recorded_at, _)| recorded_at);
+        let cursor_event_id = cursor.map(|(_, id)| id);
+        sqlx::query_as::<_, ConsoleEvaluationActivity>(
+            "SELECT event_id, workflow_run_id AS workflow_id, step_id, attempt_id, worker_id, registration_generation, fencing_token, trace_id, span_id, parent_span_id, recorded_at, operation, target, status, error_category, fault_injected, result_count, top_k, dropped_count, capture_complete FROM workflow_diagnostic_spans WHERE operation IN ('retrieval', 'evaluation') AND ($1::TEXT IS NULL OR operation = $1) AND ($2::TEXT IS NULL OR status = $2) AND ($3::BOOLEAN IS NULL OR fault_injected = $3) AND ($4::TIMESTAMPTZ IS NULL OR recorded_at < $4 OR (recorded_at = $4 AND event_id < $5)) ORDER BY recorded_at DESC, event_id DESC LIMIT $6",
+        )
+        .bind(operation)
+        .bind(status)
+        .bind(fault_injected)
+        .bind(cursor_recorded_at)
+        .bind(cursor_event_id)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
     }
 
     pub async fn list_steps(
@@ -793,9 +959,9 @@ impl WorkflowRepository {
             return Ok(None);
         }
         let workflow_sql = if eligible_handler_ids.is_some() {
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'REMOTE' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'REMOTE' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
         } else {
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'LOCAL' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'LOCAL' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
         };
         let workflow_query = sqlx::query(workflow_sql);
         let workflow_query = if let Some(handler_ids) = &eligible_handler_ids {
@@ -812,9 +978,9 @@ impl WorkflowRepository {
         let workflow_status: String = workflow.try_get("status")?;
 
         let candidate_sql = if eligible_handler_ids.is_some() {
-            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($2) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
+            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($2) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
         } else {
-            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_steps previous WHERE previous.workflow_run_id = s.workflow_run_id AND previous.ordinal < s.ordinal AND previous.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
+            "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
         };
         let candidate_query =
             sqlx::query_as::<_, ClaimCandidateRow>(candidate_sql).bind(workflow_id);
@@ -2856,17 +3022,21 @@ async fn cancel_pending_steps(
     reason: &str,
 ) -> Result<(), PersistenceError> {
     let pending_steps = query_as::<_, StepRow>(
-        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND status = 'PENDING' ORDER BY ordinal FOR UPDATE",
+        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RETRY_WAIT') ORDER BY ordinal FOR UPDATE",
     )
     .bind(run_id)
     .fetch_all(&mut **transaction)
     .await?;
     for step in pending_steps {
-        StepStatus::Pending
+        let previous_status: StepStatus = step
+            .status
+            .parse()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        previous_status
             .transition_to(StepStatus::Cancelled)
             .map_err(|_| PersistenceError::InvalidTransition)?;
         sqlx::query(
-            "UPDATE workflow_steps SET status = 'CANCELLED', error_code = $2, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
+            "UPDATE workflow_steps SET status = 'CANCELLED', error_code = $2, next_eligible_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
         )
         .bind(step.id)
         .bind(reason)
@@ -2880,7 +3050,7 @@ async fn cancel_pending_steps(
                 step_id: Some(step.id),
                 sequence,
                 event_type: "step.cancelled",
-                previous_status: Some("PENDING"),
+                previous_status: Some(previous_status.as_str()),
                 new_status: Some("CANCELLED"),
                 metadata: json!({"reason": reason}),
             },

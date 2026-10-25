@@ -5,7 +5,14 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from agentrix.scenarios.models import JsonValue
 
@@ -123,6 +130,16 @@ class DurableStepInput(BaseModel):
     input: JsonValue | None = None
     id: UUID | None = None
     retry_policy: DurableRetryPolicy = Field(default_factory=DurableRetryPolicy)
+    depends_on: list[UUID] = Field(default_factory=list, max_length=255)
+
+    @model_serializer(mode="wrap")
+    def serialize_dependency_presence(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        if "depends_on" not in self.model_fields_set:
+            data.pop("depends_on", None)
+        return data
 
 
 class DurableWorkflowInput(BaseModel):
@@ -134,6 +151,41 @@ class DurableWorkflowInput(BaseModel):
     input: JsonValue = Field(default_factory=dict)
     steps: list[DurableStepInput] = Field(min_length=1, max_length=256)
 
+    @model_validator(mode="after")
+    def validate_dependencies(self) -> "DurableWorkflowInput":
+        graph_mode = any("depends_on" in step.model_fields_set for step in self.steps)
+        if graph_mode and any(
+            "depends_on" not in step.model_fields_set or step.id is None
+            for step in self.steps
+        ):
+            raise ValueError("graph mode requires depends_on and id on every step")
+        ids = [step.id for step in self.steps if step.id is not None]
+        if len(ids) != len(set(ids)):
+            raise ValueError("step IDs must not contain duplicates")
+        if not graph_mode:
+            return self
+
+        dependencies = {step.id: set(step.depends_on) for step in self.steps}
+        for step in self.steps:
+            if len(step.depends_on) != len(set(step.depends_on)):
+                raise ValueError("depends_on must not contain duplicate edges")
+            if step.id in step.depends_on:
+                raise ValueError("steps must not depend on themselves")
+            if any(dependency not in dependencies for dependency in step.depends_on):
+                raise ValueError("dependencies must reference steps in this workflow")
+        while dependencies:
+            ready = {
+                step_id for step_id, parents in dependencies.items() if not parents
+            }
+            if not ready:
+                raise ValueError("workflow dependencies must not contain a cycle")
+            dependencies = {
+                step_id: parents - ready
+                for step_id, parents in dependencies.items()
+                if step_id not in ready
+            }
+        return self
+
 
 class DurableWorkflow(DurableModel):
     id: UUID
@@ -143,6 +195,18 @@ class DurableWorkflow(DurableModel):
     updated_at: datetime
     completed_at: datetime | None
     version: int
+
+
+class DurableWorkflowGraphNode(DurableModel):
+    step_id: UUID
+    name: str
+    ordinal: int
+    depends_on: list[UUID]
+
+
+class DurableWorkflowGraph(DurableModel):
+    workflow_id: UUID
+    nodes: list[DurableWorkflowGraphNode]
 
 
 class DurableStep(DurableModel):

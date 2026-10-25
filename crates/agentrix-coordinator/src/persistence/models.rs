@@ -2,13 +2,14 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::FromRow;
-use std::fmt;
+use std::{collections::HashMap, fmt};
 use uuid::Uuid;
 
 use agentrix_core::{
     RunId, StepId, WorkerId,
     retry::{AttemptOutcomeCategory, ExternalOperationStatus, RetryDecision, RetryPolicy},
     workflow::{AttemptStatus, StepStatus, WorkflowStatus},
+    workflow_graph::{WorkflowGraphError, validate_dependency_graph},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +27,64 @@ pub struct WorkflowCreate {
     pub name: String,
     pub input: Value,
     pub steps: Vec<StepCreate>,
+}
+
+/// A workflow with validated `(step_id, prerequisite_id)` dependency edges.
+/// An empty edge list explicitly creates independent roots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowGraphCreate {
+    pub(super) workflow: WorkflowCreate,
+    pub(super) dependencies: Vec<(StepId, StepId)>,
+}
+
+impl WorkflowGraphCreate {
+    pub fn new(
+        workflow: WorkflowCreate,
+        dependencies: Vec<(StepId, StepId)>,
+    ) -> Result<Self, WorkflowGraphError> {
+        let mut nodes: Vec<_> = workflow
+            .steps
+            .iter()
+            .map(|step| (step.id, vec![]))
+            .collect();
+        let positions: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        for (step_id, prerequisite_id) in &dependencies {
+            let index = positions
+                .get(step_id)
+                .ok_or(WorkflowGraphError::MissingDependency)?;
+            nodes[*index].1.push(*prerequisite_id);
+        }
+        validate_dependency_graph(&nodes)?;
+        Ok(Self {
+            workflow,
+            dependencies,
+        })
+    }
+
+    pub(super) fn legacy_chain(workflow: WorkflowCreate) -> Self {
+        let dependencies = workflow
+            .steps
+            .windows(2)
+            .map(|pair| (pair[1].id, pair[0].id))
+            .collect();
+        Self {
+            workflow,
+            dependencies,
+        }
+    }
+}
+
+/// A bounded graph node projection without execution payloads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkflowGraphRecord {
+    pub id: StepId,
+    pub name: String,
+    pub ordinal: i32,
+    pub depends_on: Vec<StepId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -154,6 +213,68 @@ pub struct WorkflowMetricsRecord {
     pub mean_retrieval_duration_ms: Option<f64>,
     pub retrieval_failure_count: i64,
     pub evaluation_failure_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkflowListItem {
+    pub id: RunId,
+    pub name: String,
+    pub status: WorkflowStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub error_code: Option<String>,
+    pub step_count: i64,
+    pub attempt_count: i64,
+    pub retry_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkflowStateCounts {
+    pub pending: i64,
+    pub running: i64,
+    pub needs_attention: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiagnosticActivitySummary {
+    pub span_count: i64,
+    pub latest_recorded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkflowOverviewSummary {
+    pub as_of: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub workflow_counts: WorkflowStateCounts,
+    pub diagnostics: DiagnosticActivitySummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleEvaluationActivity {
+    pub event_id: Uuid,
+    pub workflow_id: Uuid,
+    pub step_id: Uuid,
+    pub attempt_id: Uuid,
+    pub worker_id: Uuid,
+    pub registration_generation: i64,
+    pub fencing_token: i64,
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    pub operation: String,
+    pub target: Option<String>,
+    pub status: String,
+    pub error_category: Option<String>,
+    pub fault_injected: bool,
+    pub result_count: Option<i32>,
+    pub top_k: Option<i32>,
+    pub dropped_count: i16,
+    pub capture_complete: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -287,6 +408,34 @@ pub(super) struct WorkflowRow {
 }
 
 #[derive(FromRow)]
+pub(super) struct WorkflowListRow {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub error_code: Option<String>,
+    pub step_count: i64,
+    pub attempt_count: i64,
+    pub retry_count: i64,
+}
+
+#[derive(FromRow)]
+pub(super) struct WorkflowOverviewRow {
+    pub as_of: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub pending: i64,
+    pub running: i64,
+    pub needs_attention: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub span_count: i64,
+    pub latest_recorded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
 pub(super) struct StepRow {
     pub id: Uuid,
     pub workflow_run_id: Uuid,
@@ -396,6 +545,46 @@ impl TryFrom<WorkflowRow> for WorkflowRecord {
             completed_at: row.completed_at,
             version: row.version,
         })
+    }
+}
+
+impl TryFrom<WorkflowListRow> for WorkflowListItem {
+    type Error = crate::persistence::PersistenceError;
+
+    fn try_from(row: WorkflowListRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: RunId::from_uuid(row.id),
+            name: row.name,
+            status: row.status.parse().map_err(|_| Self::Error::CorruptState)?,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            completed_at: row.completed_at,
+            error_code: row.error_code,
+            step_count: row.step_count,
+            attempt_count: row.attempt_count,
+            retry_count: row.retry_count,
+        })
+    }
+}
+
+impl From<WorkflowOverviewRow> for WorkflowOverviewSummary {
+    fn from(row: WorkflowOverviewRow) -> Self {
+        Self {
+            as_of: row.as_of,
+            window_start: row.window_start,
+            workflow_counts: WorkflowStateCounts {
+                pending: row.pending,
+                running: row.running,
+                needs_attention: row.needs_attention,
+                completed: row.completed,
+                failed: row.failed,
+                cancelled: row.cancelled,
+            },
+            diagnostics: DiagnosticActivitySummary {
+                span_count: row.span_count,
+                latest_recorded_at: row.latest_recorded_at,
+            },
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 mod support;
 
 use agentrix_coordinator::persistence::{
-    PersistenceError, StepCreate, WorkflowCreate, WorkflowRepository,
+    PersistenceError, StepCreate, WorkflowCreate, WorkflowGraphCreate, WorkflowRepository,
 };
 use agentrix_coordinator::{
     app::build_router_with_repository,
@@ -28,6 +28,721 @@ use tokio::{
     time::sleep,
 };
 use tower::ServiceExt;
+
+async fn graph_api_request(
+    app: axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, serde_json::Value) {
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn graph_api_post(steps: serde_json::Value) -> Request<Body> {
+    Request::post("/v1/workflows")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"name":"api-graph", "input":{"secret":"workflow-secret"}, "steps": steps})
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn workflow_graph_api_preserves_legacy_chains_and_explicit_roots_in_both_execution_modes() {
+    use agentrix_coordinator::{
+        app::build_router_with_execution,
+        config::WorkflowExecutionMode,
+        execution::{WorkerReadiness, reference_handlers},
+    };
+    let database = support::TestDatabase::migrated().await;
+    for remote in [false, true] {
+        let config = AppConfig {
+            persistence_mode: PersistenceMode::Postgres,
+            execution_mode: if remote {
+                WorkflowExecutionMode::Remote
+            } else {
+                WorkflowExecutionMode::Enabled
+            },
+            ..AppConfig::default()
+        };
+        let app = build_router_with_execution(
+            config,
+            Some(database.repository.clone()),
+            reference_handlers().unwrap(),
+            WorkerReadiness::default(),
+        );
+        for explicit in [false, true] {
+            let ids = [StepId::new(), StepId::new(), StepId::new()];
+            // The first submitted node depends on the last; roots must remain explicit.
+            let mut steps = json!([
+                {"id":ids[0], "name":"join", "handler_id":"json.identity", "input":{"secret":"step-secret"}},
+                {"id":ids[1], "name":"left", "handler_id":"json.identity"},
+                {"id":ids[2], "name":"right", "handler_id":"json.identity"}
+            ]);
+            if explicit {
+                steps[0]["depends_on"] = json!([ids[2]]);
+                steps[1]["depends_on"] = json!([]);
+                steps[2]["depends_on"] = json!([]);
+            }
+            let (status, body) = graph_api_request(app.clone(), graph_api_post(steps)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let run_id: RunId = body["id"].as_str().unwrap().parse().unwrap();
+            sqlx::query("UPDATE workflow_steps SET output = '{\"secret\":\"output-secret\"}' WHERE workflow_run_id = $1")
+                .bind(run_id.as_uuid()).execute(database.repository.pool()).await.unwrap();
+            let (status, graph) = graph_api_request(
+                app.clone(),
+                Request::get(format!("/v1/workflows/{run_id}/graph"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                graph,
+                json!({"workflow_id":run_id, "nodes":[
+                    {"step_id":ids[0], "name":"join", "ordinal":0, "depends_on": if explicit { vec![ids[2]] } else { vec![] }},
+                    {"step_id":ids[1], "name":"left", "ordinal":1, "depends_on": if explicit { vec![] } else { vec![ids[0]] }},
+                    {"step_id":ids[2], "name":"right", "ordinal":2, "depends_on": if explicit { vec![] } else { vec![ids[1]] }}
+                ]})
+            );
+            assert!(!graph.to_string().contains("secret"));
+            let mode: String =
+                sqlx::query_scalar("SELECT execution_mode FROM workflow_runs WHERE id = $1")
+                    .bind(run_id.as_uuid())
+                    .fetch_one(database.repository.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(mode, if remote { "REMOTE" } else { "LOCAL" });
+        }
+        let (status, body) = graph_api_request(
+            app.clone(),
+            graph_api_post(json!([
+                {"name":"generated-first", "handler_id":"json.identity"},
+                {"name":"generated-second", "handler_id":"json.identity"}
+            ])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let run_id = body["id"].as_str().unwrap().parse().unwrap();
+        let graph = database
+            .repository
+            .get_workflow_graph(run_id)
+            .await
+            .unwrap();
+        assert_eq!(graph[1].depends_on, vec![graph[0].id]);
+
+        let (status, body) = graph_api_request(
+            app,
+            graph_api_post(json!([
+                {"id":StepId::new(), "name":"first-root", "handler_id":"json.identity", "depends_on":[]},
+                {"id":StepId::new(), "name":"second-root", "handler_id":"json.identity", "depends_on":[]}
+            ])),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let graph = database
+            .repository
+            .get_workflow_graph(body["id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap();
+        assert!(graph.iter().all(|node| node.depends_on.is_empty()));
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_api_enforces_execution_handler_allowlists_before_persistence() {
+    use agentrix_coordinator::{
+        app::build_router_with_execution,
+        config::WorkflowExecutionMode,
+        execution::{WorkerReadiness, reference_handlers},
+    };
+    let database = support::TestDatabase::migrated().await;
+    let mut handlers = reference_handlers().unwrap();
+    handlers
+        .register(
+            "local.only",
+            |input: serde_json::Value| async move { Ok(input) },
+        )
+        .unwrap();
+    for remote in [false, true] {
+        let mut config = AppConfig {
+            execution_mode: if remote {
+                WorkflowExecutionMode::Remote
+            } else {
+                WorkflowExecutionMode::Enabled
+            },
+            ..AppConfig::default()
+        };
+        config.worker_control.python_handler_allowlist = vec!["python.safe".to_owned()];
+        let app = build_router_with_execution(
+            config,
+            Some(database.repository.clone()),
+            handlers.clone(),
+            WorkerReadiness::default(),
+        );
+        for handler in [
+            None,
+            Some("unknown.secret"),
+            Some("python.not_allowed"),
+            Some(if remote { "local.only" } else { "python.safe" }),
+        ] {
+            let before: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM workflow_runs), (SELECT count(*) FROM workflow_events)")
+                .fetch_one(database.repository.pool()).await.unwrap();
+            let (status, body) = graph_api_request(
+                app.clone(),
+                graph_api_post(json!([
+                    {"id":StepId::new(), "name":"rejected", "handler_id":handler, "depends_on":[]}
+                ])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "invalid_workflow");
+            assert!(!body.to_string().contains("secret"));
+            let after: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM workflow_runs), (SELECT count(*) FROM workflow_events)")
+                .fetch_one(database.repository.pool()).await.unwrap();
+            assert_eq!(after, before);
+        }
+        let (status, _) = graph_api_request(app.clone(), graph_api_post(json!([]))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = graph_api_request(app, graph_api_post(json!([
+            {"id":StepId::new(), "name":"allowed", "handler_id":if remote { "python.safe" } else { "local.only" }, "depends_on":[]}
+        ]))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_api_rejects_invalid_definitions_without_persisting_runs_or_events() {
+    let database = support::TestDatabase::migrated().await;
+    let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));
+    let first = StepId::new();
+    let second = StepId::new();
+    let foreign = StepId::new();
+    database
+        .repository
+        .create_workflow(graph_workflow(RunId::new(), &[foreign]))
+        .await
+        .unwrap();
+    let base = json!([
+        {"id":first, "name":"first", "depends_on":[]},
+        {"id":second, "name":"second", "depends_on":[]}
+    ]);
+    let mut invalid_cases = Vec::new();
+    for invalid in [
+        json!(null),
+        json!("secret"),
+        json!({}),
+        json!([null]),
+        json!(["not-a-uuid-secret"]),
+    ] {
+        let mut steps = base.clone();
+        steps[0]["depends_on"] = invalid;
+        invalid_cases.push(steps);
+    }
+    for dependency in [first, foreign, StepId::new()] {
+        let mut steps = base.clone();
+        steps[0]["depends_on"] = json!([dependency]);
+        invalid_cases.push(steps);
+    }
+    let mut cycle = base.clone();
+    cycle[0]["depends_on"] = json!([second]);
+    cycle[1]["depends_on"] = json!([first]);
+    invalid_cases.push(cycle);
+    let mut duplicate_edge = base.clone();
+    duplicate_edge[1]["depends_on"] = json!([first, first]);
+    invalid_cases.push(duplicate_edge);
+    let mut duplicate_id = base.clone();
+    duplicate_id[1]["id"] = json!(first);
+    invalid_cases.push(duplicate_id);
+    for field in ["depends_on", "id"] {
+        let mut steps = base.clone();
+        steps[0].as_object_mut().unwrap().remove(field);
+        invalid_cases.push(steps);
+    }
+    let mut null_id = base.clone();
+    null_id[0]["id"] = json!(null);
+    invalid_cases.push(null_id);
+    let mut invalid_retry = base.clone();
+    invalid_retry[0]["retry_policy"] = json!({"max_attempts":0});
+    invalid_cases.push(invalid_retry);
+    invalid_cases.push(json!(
+        (0..257)
+            .map(|index| json!({"id":StepId::new(),"name":format!("step-{index}"),"depends_on":[]}))
+            .collect::<Vec<_>>()
+    ));
+    for steps in invalid_cases {
+        let before: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM workflow_runs), (SELECT count(*) FROM workflow_steps), (SELECT count(*) FROM workflow_events), (SELECT count(*) FROM workflow_step_dependencies)")
+            .fetch_one(database.repository.pool()).await.unwrap();
+        let (status, body) = graph_api_request(app.clone(), graph_api_post(steps.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{steps}: {body}");
+        assert!(body["error"]["code"].is_string());
+        assert!(!body.to_string().contains("secret"));
+        let after: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM workflow_runs), (SELECT count(*) FROM workflow_steps), (SELECT count(*) FROM workflow_events), (SELECT count(*) FROM workflow_step_dependencies)")
+            .fetch_one(database.repository.pool()).await.unwrap();
+        assert_eq!(after, before);
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_api_isolates_reads_and_distinguishes_empty_from_missing() {
+    let database = support::TestDatabase::migrated().await;
+    let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));
+    let empty_id = RunId::new();
+    database
+        .repository
+        .create_workflow(graph_workflow(empty_id, &[]))
+        .await
+        .unwrap();
+    let isolated_id = RunId::new();
+    let isolated_step = StepId::new();
+    database
+        .repository
+        .create_workflow(graph_workflow(isolated_id, &[isolated_step]))
+        .await
+        .unwrap();
+    let (status, body) = graph_api_request(
+        app.clone(),
+        Request::get(format!("/v1/workflows/{empty_id}/graph"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"workflow_id":empty_id, "nodes":[]}));
+    let (status, body) = graph_api_request(
+        app.clone(),
+        Request::get(format!("/v1/workflows/{isolated_id}/graph"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(body["nodes"][0]["step_id"], isolated_step.to_string());
+    let (status, body) = graph_api_request(
+        app.clone(),
+        Request::get(format!("/v1/workflows/{}/graph", RunId::new()))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    let (status, body) = graph_api_request(
+        app,
+        Request::post(format!("/v1/workflows/{isolated_id}/graph"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_migration_backfills_ordinal_predecessors_without_changing_steps() {
+    let database = support::TestDatabase::new().await;
+    let mut legacy_migrator = sqlx::migrate!("./migrations");
+    legacy_migrator.migrations = std::borrow::Cow::Owned(
+        legacy_migrator
+            .iter()
+            .filter(|migration| migration.version < 9)
+            .cloned()
+            .collect(),
+    );
+    legacy_migrator
+        .run(database.repository.pool())
+        .await
+        .unwrap();
+    let run_id = RunId::new();
+    let isolated_run_id = RunId::new();
+    let step_ids = [StepId::new(), StepId::new(), StepId::new()];
+    for id in [run_id, isolated_run_id] {
+        sqlx::query("INSERT INTO workflow_runs (id, name, status, input) VALUES ($1, 'legacy', 'PENDING', '{}')")
+            .bind(id.as_uuid())
+            .execute(database.repository.pool())
+            .await
+            .unwrap();
+    }
+    // Gaps and insertion order must not change the ordinal predecessor relation.
+    for index in [2usize, 0, 1] {
+        sqlx::query("INSERT INTO workflow_steps (id, workflow_run_id, ordinal, name, status) VALUES ($1, $2, $3, $4, 'PENDING')")
+            .bind(step_ids[index].as_uuid())
+            .bind(run_id.as_uuid())
+            .bind([2, 7, 11][index])
+            .bind(format!("legacy-{index}"))
+            .execute(database.repository.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO workflow_steps (id, workflow_run_id, ordinal, name, status) VALUES ($1, $2, 0, 'isolated-root', 'PENDING')")
+        .bind(StepId::new().as_uuid())
+        .bind(isolated_run_id.as_uuid())
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+    let before: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM workflow_steps s ORDER BY workflow_run_id, ordinal",
+    )
+    .fetch_all(database.repository.pool())
+    .await
+    .unwrap();
+
+    database.repository.apply_migrations().await.unwrap();
+    database.repository.apply_migrations().await.unwrap();
+    let edges: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+        "SELECT d.step_id, d.depends_on_step_id FROM workflow_step_dependencies d JOIN workflow_steps s ON s.id = d.step_id ORDER BY s.ordinal",
+    )
+    .fetch_all(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        edges,
+        vec![
+            (step_ids[1].as_uuid(), step_ids[0].as_uuid()),
+            (step_ids[2].as_uuid(), step_ids[1].as_uuid()),
+        ]
+    );
+    let after: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM workflow_steps s ORDER BY workflow_run_id, ordinal",
+    )
+    .fetch_all(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_database_rejects_cross_workflow_missing_self_and_duplicate_edges() {
+    let database = support::TestDatabase::migrated().await;
+    let first_run = RunId::new();
+    let second_run = RunId::new();
+    let first = StepId::new();
+    let second = StepId::new();
+    let foreign = StepId::new();
+    for (run_id, steps) in [
+        (first_run, vec![first, second]),
+        (second_run, vec![foreign]),
+    ] {
+        database
+            .repository
+            .create_workflow(graph_workflow(run_id, &steps))
+            .await
+            .unwrap();
+    }
+    for (run_id, step_id, dependency, code) in [
+        (first_run, first, foreign, "23503"),
+        (second_run, first, foreign, "23503"),
+        (first_run, first, StepId::new(), "23503"),
+        (first_run, StepId::new(), first, "23503"),
+        (first_run, first, first, "23514"),
+        (first_run, second, first, "23505"),
+    ] {
+        let error = sqlx::query("INSERT INTO workflow_step_dependencies (workflow_run_id, step_id, depends_on_step_id) VALUES ($1, $2, $3)")
+            .bind(run_id.as_uuid())
+            .bind(step_id.as_uuid())
+            .bind(dependency.as_uuid())
+            .execute(database.repository.pool())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some(code)
+        );
+    }
+    database.cleanup().await;
+}
+
+fn graph_workflow(id: RunId, steps: &[StepId]) -> WorkflowCreate {
+    WorkflowCreate {
+        id,
+        name: "graph-test".to_owned(),
+        input: json!({"secret": "must-not-appear-in-graph"}),
+        steps: steps
+            .iter()
+            .enumerate()
+            .map(|(ordinal, id)| StepCreate {
+                id: *id,
+                name: format!("node-{ordinal}"),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"secret": "step-payload"})),
+                retry_policy: RetryPolicy::default(),
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn workflow_graph_preserves_explicit_roots_forward_edges_and_ordinal_read_order() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let join = StepId::new();
+    let left = StepId::new();
+    let right = StepId::new();
+    database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                graph_workflow(run_id, &[join, left, right]),
+                vec![(join, right), (join, left)],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let graph = database
+        .repository
+        .get_workflow_graph(run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        graph.iter().map(|node| node.id).collect::<Vec<_>>(),
+        [join, left, right]
+    );
+    assert_eq!(
+        graph.iter().map(|node| node.ordinal).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(graph[0].name, "node-0");
+    assert_eq!(graph[0].depends_on, vec![left, right]);
+    assert!(graph[1].depends_on.is_empty());
+    assert!(graph[2].depends_on.is_empty());
+    let projection = serde_json::to_value(&graph).unwrap();
+    for node in projection.as_array().unwrap() {
+        assert_eq!(node.as_object().unwrap().len(), 4);
+        assert!(node.get("input").is_none());
+        assert!(node.get("output").is_none());
+    }
+    assert!(!projection.to_string().contains("secret"));
+    let events = database
+        .repository
+        .list_events(run_id, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].event_type, "workflow.created");
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_empty_edges_remain_roots_while_legacy_creation_builds_chains() {
+    let database = support::TestDatabase::migrated().await;
+    for remote in [false, true] {
+        for legacy in [false, true] {
+            let run_id = RunId::new();
+            let ids = [StepId::new(), StepId::new(), StepId::new()];
+            let workflow = graph_workflow(run_id, &ids);
+            match (remote, legacy) {
+                (false, false) => {
+                    database
+                        .repository
+                        .create_workflow_graph(WorkflowGraphCreate::new(workflow, vec![]).unwrap())
+                        .await
+                }
+                (true, false) => {
+                    database
+                        .repository
+                        .create_remote_workflow_graph(
+                            WorkflowGraphCreate::new(workflow, vec![]).unwrap(),
+                        )
+                        .await
+                }
+                (false, true) => database.repository.create_workflow(workflow).await,
+                (true, true) => database.repository.create_remote_workflow(workflow).await,
+            }
+            .unwrap();
+            let graph = database
+                .repository
+                .get_workflow_graph(run_id)
+                .await
+                .unwrap();
+            let expected = if legacy {
+                vec![vec![], vec![ids[0]], vec![ids[1]]]
+            } else {
+                vec![vec![], vec![], vec![]]
+            };
+            assert_eq!(
+                graph
+                    .iter()
+                    .map(|node| node.depends_on.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mode: String =
+                sqlx::query_scalar("SELECT execution_mode FROM workflow_runs WHERE id = $1")
+                    .bind(run_id.as_uuid())
+                    .fetch_one(database.repository.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(mode, if remote { "REMOTE" } else { "LOCAL" });
+        }
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_read_distinguishes_empty_and_missing_and_supports_the_step_limit() {
+    let database = support::TestDatabase::migrated().await;
+    let empty_id = RunId::new();
+    database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(graph_workflow(empty_id, &[]), vec![]).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        database
+            .repository
+            .get_workflow_graph(empty_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        database.repository.get_workflow_graph(RunId::new()).await,
+        Err(PersistenceError::NotFound)
+    );
+    let ids: Vec<_> = (0..256).map(|_| StepId::new()).collect();
+    let run_id = RunId::new();
+    database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(graph_workflow(run_id, &ids), vec![]).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        database
+            .repository
+            .get_workflow_graph(run_id)
+            .await
+            .unwrap()
+            .len(),
+        256
+    );
+    let oversized_id = RunId::new();
+    let ids: Vec<_> = (0..257).map(|_| StepId::new()).collect();
+    assert_eq!(
+        database
+            .repository
+            .create_workflow_graph(
+                WorkflowGraphCreate::new(graph_workflow(oversized_id, &ids), vec![]).unwrap()
+            )
+            .await,
+        Err(PersistenceError::TooManySteps)
+    );
+    assert_eq!(
+        database.repository.get_workflow(oversized_id).await,
+        Err(PersistenceError::NotFound)
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_graph_creation_failure_rolls_back_nodes_edges_and_events() {
+    let database = support::TestDatabase::migrated().await;
+    let existing = StepId::new();
+    database
+        .repository
+        .create_workflow(graph_workflow(RunId::new(), &[existing]))
+        .await
+        .unwrap();
+    let run_id = RunId::new();
+    let new_node = StepId::new();
+    let result = database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                graph_workflow(run_id, &[new_node, existing]),
+                vec![(existing, new_node)],
+            )
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(result, Err(PersistenceError::DuplicateStepId));
+    assert_eq!(
+        database.repository.get_workflow(run_id).await,
+        Err(PersistenceError::NotFound)
+    );
+    // A dependency-write failure occurs after node and event insertion.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_test_dependency() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected dependency write failure'; END; $$; CREATE TRIGGER reject_test_dependency BEFORE INSERT ON workflow_step_dependencies FOR EACH ROW EXECUTE FUNCTION reject_test_dependency();",
+    )
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    let dependency = StepId::new();
+    let result = database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                graph_workflow(run_id, &[new_node, dependency]),
+                vec![(new_node, dependency)],
+            )
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(result, Err(PersistenceError::Database));
+    assert_eq!(
+        database.repository.get_workflow(run_id).await,
+        Err(PersistenceError::NotFound)
+    );
+    for table in [
+        "workflow_steps",
+        "workflow_step_dependencies",
+        "workflow_events",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {table} WHERE workflow_run_id = $1"
+        ))
+        .bind(run_id.as_uuid())
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+    }
+    database.cleanup().await;
+}
+
+#[test]
+fn workflow_graph_input_rejects_invalid_edges_before_persistence() {
+    use agentrix_core::workflow_graph::WorkflowGraphError;
+    let first = StepId::new();
+    let second = StepId::new();
+    let absent = StepId::new();
+    for (edges, expected) in [
+        (vec![(first, absent)], WorkflowGraphError::MissingDependency),
+        (vec![(absent, first)], WorkflowGraphError::MissingDependency),
+        (vec![(first, first)], WorkflowGraphError::SelfDependency),
+        (
+            vec![(second, first), (second, first)],
+            WorkflowGraphError::DuplicateEdge,
+        ),
+        (
+            vec![(first, second), (second, first)],
+            WorkflowGraphError::Cycle,
+        ),
+    ] {
+        assert_eq!(
+            WorkflowGraphCreate::new(graph_workflow(RunId::new(), &[first, second]), edges)
+                .unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(
+        WorkflowGraphCreate::new(graph_workflow(RunId::new(), &[first, first]), vec![])
+            .unwrap_err(),
+        WorkflowGraphError::DuplicateNode
+    );
+}
 
 #[tokio::test]
 async fn migrations_apply_idempotently() {

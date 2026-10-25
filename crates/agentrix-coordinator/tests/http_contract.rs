@@ -1,4 +1,9 @@
-use agentrix_coordinator::{app::build_router, config::AppConfig, errors::ApiError};
+use agentrix_coordinator::{
+    app::{build_router, build_router_with_execution},
+    config::{AppConfig, WorkflowExecutionMode},
+    errors::ApiError,
+    execution::{WorkerReadiness, reference_handlers},
+};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -6,6 +11,127 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+async fn router_json(app: axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn workflow_graph_api_routes_validate_ids_queries_and_methods_with_safe_errors() {
+    let (status, body) = get_json("/v1/workflows/untrusted-secret/graph").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(!body.to_string().contains("untrusted-secret"));
+    for query in [
+        "limit=0",
+        "limit=101",
+        "offset=-1",
+        "offset=1000001",
+        "limit=secret",
+        "token=secret",
+    ] {
+        let (status, body) = get_json(&format!("/v1/workflow-handlers?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(!body.to_string().contains("secret"));
+    }
+    let (status, body) = router_json(
+        build_router(AppConfig::default()),
+        Request::post("/v1/workflow-handlers")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+}
+
+#[tokio::test]
+async fn workflow_graph_api_handler_pages_only_expose_current_mode_allowlisted_ids() {
+    let mut handlers = reference_handlers().unwrap();
+    for index in 0..130 {
+        handlers
+            .register(
+                &format!("local.handler_{index:03}"),
+                |input: Value| async move { Ok(input) },
+            )
+            .unwrap();
+    }
+    for mode in [
+        WorkflowExecutionMode::Disabled,
+        WorkflowExecutionMode::Enabled,
+        WorkflowExecutionMode::Remote,
+    ] {
+        let mut config = AppConfig {
+            execution_mode: mode,
+            ..AppConfig::default()
+        };
+        config.worker_control.python_handler_allowlist = vec!["python.safe".to_owned()];
+        let app =
+            build_router_with_execution(config, None, handlers.clone(), WorkerReadiness::default());
+        let mut expected = match mode {
+            WorkflowExecutionMode::Disabled => vec![],
+            WorkflowExecutionMode::Enabled => handlers.identifiers(),
+            WorkflowExecutionMode::Remote => {
+                let mut ids = handlers.remote_pure_identifiers();
+                ids.push("python.safe".to_owned());
+                ids.sort();
+                ids
+            }
+        };
+        let (status, body) = router_json(
+            app.clone(),
+            Request::get("/v1/workflow-handlers?limit=100&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"items": expected.iter().take(100).collect::<Vec<_>>(), "limit": 100, "offset": 0})
+        );
+        let (status, body) = router_json(
+            app.clone(),
+            Request::get("/v1/workflow-handlers?limit=100&offset=100")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["items"],
+            json!(expected.iter().skip(100).collect::<Vec<_>>())
+        );
+        expected.truncate(50);
+        let (status, body) = router_json(
+            app,
+            Request::get("/v1/workflow-handlers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"items": expected, "limit": 50, "offset": 0}));
+    }
+}
+
+#[tokio::test]
+async fn workflow_graph_api_retains_the_existing_request_body_limit() {
+    let payload = json!({"name":"oversized", "input":"x".repeat(2 * 1024 * 1024), "steps":[]});
+    let (status, body) = router_json(
+        build_router(AppConfig::default()),
+        Request::post("/v1/workflows")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["code"], "payload_too_large");
+}
 
 async fn get_json(uri: &str) -> (StatusCode, Value) {
     let response = build_router(AppConfig::default())

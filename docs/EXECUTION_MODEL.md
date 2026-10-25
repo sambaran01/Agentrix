@@ -581,3 +581,39 @@ error response was not retained for every old occurrence. Telemetry remains
 best-effort: bounded exporter queues and shutdown prevent export from becoming
 workflow authority, while exporter queue/drop counts are unavailable in the
 configured SDKs.
+
+## M5.2 durable workflow graphs and local replay evidence
+
+M5.2 graph dependencies gate step eligibility while preserving serial dispatch.
+For graph-mode creation, every step supplies an explicit ID and a
+`depends_on` array; an empty array denotes a root. Omitting that field on all
+steps preserves the legacy ordinal chain. Mixing omitted and explicit
+dependency lists is invalid. Rust validates graph topology and persists edges
+transactionally with the workflow. The SQL constraints scope each edge to the
+same workflow. Existing rows receive ordinal predecessor edges in migration.
+
+The scheduler considers a step ready after all its persisted prerequisites
+complete, then selects the lowest eligible ordinal. It retains the existing
+single active attempt per workflow. Dependency edges do not pass predecessor
+outputs to successors, and users cannot edit a graph after submission. Retry,
+fencing, cancellation, and attempt history remain governed by the existing
+durable state machine.
+
+The graph inspection API returns only persisted node identity/order and edge
+evidence. The browser obtains status from the existing authoritative step
+projection and keeps the graph, event timeline, and diagnostic trace as
+separate views. It does not infer missing graph edges from event timestamps.
+
+M2 replay comparison remains a Python-local flow. `agentrix regress
+--save-artifact` writes one bounded schema-v1 envelope containing the typed
+regression result. The console can import this file locally and shows only its
+allowlisted value-free evidence. Import does not execute an agent, invoke the
+replay engine, upload content, or persist it in browser storage. Strict replay
+still protects only managed Agentrix calls, not direct calls made by trusted
+Python code. It does not reconstruct final durable workflow state or reevaluate
+assertions.
+
+Workflow metrics remain a query over one workflow's persisted attempts and
+retained diagnostic spans. Queue-wait and result-submission boundaries are not
+recorded, so their metrics remain null. Cost is unavailable because durable
+model token usage and a versioned pricing source are absent.
