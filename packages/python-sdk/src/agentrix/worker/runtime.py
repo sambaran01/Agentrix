@@ -219,6 +219,8 @@ class Worker:
                     for task in active:
                         task.cancel()
                     await asyncio.gather(*active, return_exceptions=True)
+                if self._heartbeat_failure is not None:
+                    raise self._heartbeat_failure
             finally:
                 self._stop.set()
                 heartbeat_task.cancel()
@@ -280,11 +282,11 @@ class Worker:
                 return
             except TimeoutError:
                 pass
-            self._sequence += 1
+            sequence = self._sequence + 1
             request = WorkerHeartbeatRequest(
                 instance_id=self._instance_id,
                 registration_generation=registration.registration_generation,
-                sequence=self._sequence,
+                sequence=sequence,
                 status=WorkerHeartbeatStatus.ACTIVE,
             )
             try:
@@ -295,6 +297,7 @@ class Worker:
                     request.model_dump(mode="json", exclude_none=True),
                 )
                 WorkerHeartbeatResponse.model_validate(body)
+                self._sequence = sequence
             except WorkerAuthenticationError as error:
                 self._heartbeat_failure = error
                 self._stop.set()

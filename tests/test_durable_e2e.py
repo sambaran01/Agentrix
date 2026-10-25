@@ -27,6 +27,41 @@ import pytest
 DATABASE_URL = os.environ.get("AGENTRIX_DURABLE_TEST_DATABASE_URL")
 M45_ACCEPTANCE_REQUIRED = os.environ.get("AGENTRIX_M45_ACCEPTANCE_REQUIRED") == "1"
 M46_POSTGRES_CONTAINER = os.environ.get("AGENTRIX_M46_PG_CONTAINER")
+M46_TEST_PROXY_DELAY_MS = int(os.environ.get("AGENTRIX_M46_TEST_PROXY_DELAY_MS", "0"))
+M46_TEST_PRIORITY_CLASS = os.environ.get("AGENTRIX_M46_TEST_PRIORITY_CLASS", "normal")
+
+
+def _apply_m46_test_priority(process: subprocess.Popen[bytes]) -> str:
+    if M46_TEST_PRIORITY_CLASS not in {"normal", "below_normal"}:
+        raise AssertionError("unsupported M4.6 test priority class")
+    if M46_TEST_PRIORITY_CLASS == "normal":
+        return "normal"
+
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        open_process.restype = wintypes.HANDLE
+        set_priority_class = kernel32.SetPriorityClass
+        set_priority_class.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        set_priority_class.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        handle = open_process(0x0200, False, process.pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not set_priority_class(handle, 0x00004000):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            close_handle(handle)
+    else:
+        os.setpriority(os.PRIO_PROCESS, process.pid, 5)
+    return "below_normal"
 
 
 @pytest.mark.skipif(
@@ -1335,6 +1370,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
     secret_marker = "M45_SYNTHETIC_SECRET_93c1387e4a4a4f67"
     python_ids = (uuid4(), uuid4())
     rust_id = uuid4()
+    liveness_run_id = uuid4()
+    process_history: list[dict[str, object]] = []
+    coordinator_pids: list[int] = []
     handler_ids = ",".join(
         (
             "python.agent.echo",
@@ -1358,7 +1396,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
     worker_processes: list[subprocess.Popen[bytes]] = []
     worker_logs: list[Path] = []
     worker_log_handles: list[object] = []
-    proxy = _LostAcknowledgementProxy(server.base_url)
+    proxy = _LostAcknowledgementProxy(server.base_url, M46_TEST_PROXY_DELAY_MS)
     receiver = OtlpReceiver(sensitive_values=(secret_marker,))
     secret_dsn = isolated_database_url
     with psycopg.connect(DATABASE_URL) as connection:
@@ -1380,6 +1418,15 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 "AGENTRIX_OTEL_MAX_QUEUE_SIZE": "64",
                 "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
             },
+        )
+        assert server.process is not None
+        coordinator_pids.append(server.process.pid)
+        process_history.append(
+            {
+                "role": "coordinator",
+                "pid": server.process.pid,
+                "priority_class": server.priority_class,
+            }
         )
         worker_env_common = {
             **os.environ,
@@ -1423,6 +1470,15 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             )
         )
         worker_processes.append(rust_worker)
+        rust_priority = _apply_m46_test_priority(rust_worker)
+        process_history.append(
+            {
+                "role": "rust-worker",
+                "worker_id": str(rust_id),
+                "pid": rust_worker.pid,
+                "priority_class": rust_priority,
+            }
+        )
 
         executable = Path(sys.executable).with_name(
             "agentrix.exe" if os.name == "nt" else "agentrix"
@@ -1467,6 +1523,40 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 )
             )
             worker_processes.append(worker)
+            worker_priority = _apply_m46_test_priority(worker)
+            process_history.append(
+                {
+                    "role": f"python-worker-{index}",
+                    "worker_id": str(worker_id),
+                    "pid": worker.pid,
+                    "priority_class": worker_priority,
+                }
+            )
+
+        def emit_worker_process_state(stage: str) -> None:
+            print(
+                "M46_WORKER_PROCESS_STATE="
+                + json.dumps(
+                    {
+                        "run_id": str(liveness_run_id),
+                        "stage": stage,
+                        "priority_class": M46_TEST_PRIORITY_CLASS,
+                        "processes": [
+                            {
+                                "worker_id": str(worker_id),
+                                "pid": process.pid,
+                                "returncode": process.poll(),
+                            }
+                            for worker_id, process in zip(
+                                (rust_id, *python_ids),
+                                worker_processes,
+                                strict=True,
+                            )
+                        ],
+                    },
+                    sort_keys=True,
+                )
+            )
 
         # Do not submit work until every independent process is alive and registered.
         _wait_for_remote_workers(
@@ -1475,6 +1565,22 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             worker_processes,
             expected_worker_ids={rust_id, *python_ids},
             log_paths=worker_logs,
+        )
+        print(
+            "M46_LIVENESS_START="
+            + json.dumps(
+                {
+                    "run_id": str(liveness_run_id),
+                    "seed": "not_applicable; deterministic scenario order",
+                    "priority_class": M46_TEST_PRIORITY_CLASS,
+                    "python_task_proxy_delay_ms": proxy.task_request_delay_ms,
+                    "processes": process_history,
+                    "workers": _active_worker_snapshots(
+                        server.base_url, token, {rust_id, *python_ids}
+                    ),
+                },
+                sort_keys=True,
+            )
         )
         assert server.process is not None and server.process.poll() is None
         exited_workers = [
@@ -1516,6 +1622,14 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
+            process_history.append(
+                {
+                    "role": f"python-worker-{index}-replacement",
+                    "worker_id": str(python_ids[index]),
+                    "pid": process.pid,
+                    "priority_class": _apply_m46_test_priority(process),
+                }
+            )
             assert process.stdout is not None
             worker_log_handles.append(
                 _SanitizedProcessLog(
@@ -1526,7 +1640,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             )
             return process
 
-        async def run_flows() -> tuple[UUID, UUID, UUID, UUID]:
+        async def run_flows() -> tuple[UUID, UUID, UUID, UUID, UUID]:
             async with AsyncDurableClient(server.base_url) as client:
                 retry = DurableRetryPolicy(handler_safety=HandlerRetrySafety.PURE)
                 mixed = await client.create_workflow(
@@ -1819,9 +1933,21 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 explanation = await client.explain_workflow(waiting.id)
                 assert explanation.reason_code == "workflow_cancelled"
                 assert explanation.evidence_status == "sufficient"
-                return mixed.id, rag.id, concurrent[0].id, waiting.id
+                return (
+                    mixed.id,
+                    rag.id,
+                    concurrent[0].id,
+                    concurrent[1].id,
+                    waiting.id,
+                )
 
-        mixed_id, rag_id, concurrent_id, cancelled_id = asyncio.run(run_flows())
+        (
+            mixed_id,
+            rag_id,
+            concurrent_id,
+            concurrent_peer_id,
+            cancelled_id,
+        ) = asyncio.run(run_flows())
         proxy_deadline = time.monotonic() + 10
         while time.monotonic() < proxy_deadline:
             if (
@@ -1885,6 +2011,13 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         )[str(crashed_worker_id)]
         crashed_process.kill()
         crashed_process.wait(timeout=5)
+        process_history.append(
+            {
+                "role": "python-worker-crashed",
+                "worker_id": str(crashed_worker_id),
+                "pid": crashed_process.pid,
+            }
+        )
         worker_log_handles[crashed_index + 1].close()
 
         async def wait_for_crashed_registration_expiry() -> None:
@@ -1923,6 +2056,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             expected_worker_ids={rust_id, *python_ids},
             log_paths=worker_logs,
         )
+        emit_worker_process_state("after_python_crash_recovery")
         stale_result = httpx.post(
             f"{server.base_url}/v1/workers/{crashed_worker_id}/tasks/"
             f"{recovered_attempts[0].id}/result",
@@ -2005,7 +2139,8 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 assert attempts[0].heartbeat_at > attempts[0].started_at
                 return workflow.id
 
-        asyncio.run(exercise_unreachable_collector())
+        unreachable_otlp_id = asyncio.run(exercise_unreachable_collector())
+        emit_worker_process_state("after_unreachable_otlp_workflow")
 
         _exercise_retention(
             secret_dsn,
@@ -2015,9 +2150,14 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         diagnostics_before_coordinator_restart = _diagnostic_row_count(secret_dsn)
 
         # Restart the coordinator without stopping either Python worker.
+        emit_worker_process_state("before_coordinator_restart")
         before_restart = _active_worker_generations(server.base_url, token)
         assert set(before_restart) >= {str(worker_id) for worker_id in python_ids}
+        coordinator_before_restart_pid = (
+            server.process.pid if server.process is not None else None
+        )
         server.stop()
+        emit_worker_process_state("after_coordinator_stop")
         server.start(
             migration_mode="verify",
             execution_mode="remote",
@@ -2034,6 +2174,16 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
             },
         )
+        assert server.process is not None
+        coordinator_pids.append(server.process.pid)
+        emit_worker_process_state("after_coordinator_start")
+        process_history.append(
+            {
+                "role": "coordinator-restart",
+                "pid": server.process.pid,
+                "priority_class": server.priority_class,
+            }
+        )
         _wait_for_remote_workers(
             server.base_url,
             token,
@@ -2041,11 +2191,28 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             expected_worker_ids={rust_id, *python_ids},
             log_paths=worker_logs,
         )
+        emit_worker_process_state("after_worker_reconnection")
         after_restart = _active_worker_generations(server.base_url, token)
         assert all(
             after_restart[str(worker_id)] >= before_restart[str(worker_id)]
             for worker_id in python_ids
         ), "coordinator restart must not regress a worker registration generation"
+        print(
+            "M46_LIVENESS_COORDINATOR_RESTART="
+            + json.dumps(
+                {
+                    "run_id": str(liveness_run_id),
+                    "previous_pid": coordinator_before_restart_pid,
+                    "current_pid": server.process.pid,
+                    "workers_before_generations": before_restart,
+                    "workers_after_generations": after_restart,
+                    "worker_snapshots": _active_worker_snapshots(
+                        server.base_url, token, {rust_id, *python_ids}
+                    ),
+                },
+                sort_keys=True,
+            )
+        )
         assert (
             _diagnostic_row_count(secret_dsn) >= diagnostics_before_coordinator_restart
         )
@@ -2054,6 +2221,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 server, "python.agent.recover_after_crash"
             )
         )
+        emit_worker_process_state("after_coordinator_restart_recovery")
         crash_timeline_after_restart = asyncio.run(
             _workflow_timeline(server, crash_workflow_id)
         )
@@ -2087,6 +2255,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         exited_workers = [
             {
                 "worker_id": str(worker_id),
+                "pid": process.pid,
                 "returncode": process.poll(),
                 "sanitized_log_tail": worker_logs[index]
                 .read_text(encoding="utf-8", errors="replace")
@@ -2097,7 +2266,60 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             )
             if process.poll() is not None
         ]
-        assert not exited_workers, f"workers exited unexpectedly: {exited_workers}"
+        worker_registration_snapshot = _active_worker_snapshots(
+            server.base_url, token, {rust_id, *python_ids}
+        )
+        assert not exited_workers, (
+            f"workers exited unexpectedly: {exited_workers}; "
+            f"process history: {process_history}; "
+            f"worker registrations: {worker_registration_snapshot}"
+        )
+        if M46_TEST_PROXY_DELAY_MS > 0:
+            assert proxy.delayed_task_request_count > 0, (
+                "configured task-request delay was never injected by the proxy"
+            )
+        print(
+            "M46_LIVENESS_COMPLETE="
+            + json.dumps(
+                {
+                    "run_id": str(liveness_run_id),
+                    "status": "passed",
+                    "priority_class": M46_TEST_PRIORITY_CLASS,
+                    "python_task_proxy_delay_ms": proxy.task_request_delay_ms,
+                    "delayed_task_request_count": proxy.delayed_task_request_count,
+                    "coordinator_pids": coordinator_pids,
+                    "processes": process_history,
+                    "workflow_ids": [
+                        str(workflow_id)
+                        for workflow_id in (
+                            mixed_id,
+                            rag_id,
+                            concurrent_id,
+                            concurrent_peer_id,
+                            cancelled_id,
+                            crash_workflow_id,
+                            unreachable_otlp_id,
+                        )
+                    ],
+                    "workers": _active_worker_snapshots(
+                        server.base_url, token, {rust_id, *python_ids}
+                    ),
+                    "attempts": _database_attempt_snapshots(
+                        secret_dsn,
+                        [
+                            mixed_id,
+                            rag_id,
+                            concurrent_id,
+                            concurrent_peer_id,
+                            cancelled_id,
+                            crash_workflow_id,
+                            unreachable_otlp_id,
+                        ],
+                    ),
+                },
+                sort_keys=True,
+            )
+        )
         for worker in worker_processes:
             if worker.poll() is None:
                 worker.terminate()
@@ -2115,7 +2337,7 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         receiver_metrics = receiver.snapshot()
         assert receiver_metrics["spans"] > 0
         assert receiver_metrics["sensitive_payload_hits"] == 0
-        del mixed_id, concurrent_id, cancelled_id
+        del mixed_id, concurrent_id, concurrent_peer_id, cancelled_id
     finally:
         try:
             for worker in worker_processes:
@@ -2243,7 +2465,7 @@ def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
             log_paths=[worker_log_path],
         )
 
-        async def run_durable_workflow() -> float:
+        async def run_durable_workflow() -> tuple[float, UUID, UUID]:
             async with AsyncDurableClient(
                 server.base_url, worker_auth_token=token
             ) as client:
@@ -2303,11 +2525,48 @@ def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
                     sum(event.event_type == "step.completed" for event in events) == 1
                 )
                 assert elapsed < 20, "export failure delayed durable result submission"
-                return elapsed
+                return elapsed, workflow.id, step.id
 
-        assert asyncio.run(run_durable_workflow()) < 20
+        elapsed, workflow_id, step_id = asyncio.run(run_durable_workflow())
+        assert elapsed < 20
         assert worker.poll() is None
         assert server.process is not None and server.process.poll() is None
+
+        shutdown_started = time.perf_counter()
+        worker.terminate()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait(timeout=2)
+            raise AssertionError(
+                "Python worker shutdown exceeded five seconds during OTLP outage"
+            ) from None
+        shutdown_ms = (time.perf_counter() - shutdown_started) * 1000
+        print(f"M46_OTLP_WORKER_OUTAGE_SHUTDOWN_MS={shutdown_ms:.3f}")
+        assert shutdown_ms < 3500
+        # subprocess.terminate() is TerminateProcess on Windows, which cannot
+        # deliver SIGTERM to let the Python worker's handler exit with status 0.
+        if os.name != "nt":
+            assert worker.returncode == 0
+
+        async def confirm_shutdown_did_not_change_execution_state() -> None:
+            async with AsyncDurableClient(
+                server.base_url, worker_auth_token=token
+            ) as client:
+                workflow = await client.get_workflow(workflow_id)
+                attempts = await client.list_attempts(workflow_id, step_id)
+                results = await client.list_results(workflow_id)
+                events = await client.list_events(workflow_id, limit=100)
+                assert workflow.status is WorkflowStatus.COMPLETED
+                assert len(attempts) == 1
+                assert attempts[0].status is AttemptStatus.SUCCEEDED
+                assert len(results) == 1
+                assert (
+                    sum(event.event_type == "step.completed" for event in events) == 1
+                )
+
+        asyncio.run(confirm_shutdown_did_not_change_execution_state())
     finally:
         if worker is not None and worker.poll() is None:
             worker.terminate()
@@ -3142,6 +3401,7 @@ class _CoordinatorProcess:
         self.log_path = log_path
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.completed_workflow_id: UUID | None = None
+        self.priority_class = "normal"
         self._log_handle: object
 
     def start(
@@ -3196,6 +3456,7 @@ class _CoordinatorProcess:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        self.priority_class = _apply_m46_test_priority(self.process)
         assert self.process.stdout is not None
         self._log_handle = _SanitizedProcessLog(
             self.process.stdout,
@@ -3310,10 +3571,14 @@ class _SanitizedProcessLog:
 
 
 class _LostAcknowledgementProxy:
-    """Forward worker HTTP while injecting lost result and duplicate diag ACKs."""
+    """Forward worker HTTP with bounded M4.6 delay and acknowledgment faults."""
 
-    def __init__(self, upstream: str) -> None:
+    def __init__(self, upstream: str, task_request_delay_ms: int = 0) -> None:
+        if not 0 <= task_request_delay_ms <= 1000:
+            raise ValueError("test proxy task delay must be between 0 and 1000 ms")
         self.upstream = upstream
+        self.task_request_delay_ms = task_request_delay_ms
+        self.delayed_task_request_count = 0
         self.port = _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.lost_result_attempt_id: UUID | None = None
@@ -3347,6 +3612,10 @@ class _LostAcknowledgementProxy:
                     if self.headers.get(name) is not None
                 }
                 try:
+                    if "/tasks/" in self.path and proxy.task_request_delay_ms > 0:
+                        with proxy._lock:
+                            proxy.delayed_task_request_count += 1
+                        time.sleep(proxy.task_request_delay_ms / 1000)
                     response = httpx.request(
                         self.command,
                         proxy.upstream + self.path,
@@ -3403,7 +3672,16 @@ class _LostAcknowledgementProxy:
             def log_message(self, format: str, *args: object) -> None:
                 del format, args
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        class ClientDisconnectTolerantServer(ThreadingHTTPServer):
+            def handle_error(self, request, client_address) -> None:
+                exception_type = sys.exc_info()[0]
+                if exception_type is not None and issubclass(
+                    exception_type, ConnectionError
+                ):
+                    return
+                super().handle_error(request, client_address)
+
+        self._server = ClientDisconnectTolerantServer(("127.0.0.1", self.port), Handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             name="m45-worker-http-proxy",
@@ -3444,6 +3722,70 @@ def _active_worker_generations(base_url: str, token: str) -> dict[str, int]:
         for item in response.json()["items"]
         if item.get("registration_generation") is not None
     }
+
+
+def _active_worker_snapshots(
+    base_url: str, token: str, worker_ids: set[UUID]
+) -> list[dict[str, object]]:
+    import httpx
+
+    response = httpx.get(
+        f"{base_url}/v1/workers?limit=100&offset=0",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=5,
+        trust_env=False,
+    )
+    response.raise_for_status()
+    return [
+        {
+            key: item[key]
+            for key in (
+                "worker_id",
+                "registration_generation",
+                "heartbeat_sequence",
+                "status",
+                "registered_at",
+                "last_heartbeat_at",
+                "lease_expires_at",
+            )
+            if key in item
+        }
+        for item in response.json()["items"]
+        if UUID(item["worker_id"]) in worker_ids
+    ]
+
+
+def _database_attempt_snapshots(
+    database_url: str, workflow_ids: list[UUID]
+) -> list[dict[str, object]]:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(database_url) as connection:
+        rows = connection.execute(
+            "SELECT id, workflow_run_id, step_id, worker_id, "
+            "worker_registration_generation, fencing_token, status, started_at, "
+            "handler_started_at, heartbeat_at, lease_expires_at, lease_lost_at, "
+            "completed_at FROM workflow_step_attempts "
+            "WHERE workflow_run_id = ANY(%s) ORDER BY workflow_run_id, started_at",
+            (workflow_ids,),
+        ).fetchall()
+    return [
+        {
+            "attempt_id": str(row[0]),
+            "workflow_id": str(row[1]),
+            "step_id": str(row[2]),
+            "worker_id": str(row[3]),
+            "registration_generation": row[4],
+            "fencing_token": row[5],
+            "status": row[6],
+            "started_at": row[7].isoformat() if row[7] else None,
+            "handler_started_at": row[8].isoformat() if row[8] else None,
+            "heartbeat_at": row[9].isoformat() if row[9] else None,
+            "lease_expires_at": row[10].isoformat() if row[10] else None,
+            "lease_lost_at": row[11].isoformat() if row[11] else None,
+            "completed_at": row[12].isoformat() if row[12] else None,
+        }
+        for row in rows
+    ]
 
 
 def _database_worker_generations(

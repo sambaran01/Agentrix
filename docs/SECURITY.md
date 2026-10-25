@@ -404,6 +404,17 @@ Trace identifiers are correlation values, never credentials.
 The M4.4 Chroma advisories remain unresolved and release-security blocked; this
 work does not accept that risk. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
 
+M4.6.1 closes one confirmed label-redaction gap. Python diagnostic recording and
+Rust persistence now drop `target` labels and replace unsafe
+`error_category` values when they match a long opaque alphanumeric token shape
+(at least 32 characters containing both letters and digits). The real
+PostgreSQL regression verifies a synthetic bearer-like token is absent from
+persisted `target`/`error_category` values and the trace response; Python tests
+also verify removal before diagnostic-batch and OTLP span recording. This is a
+narrow heuristic, not a general secret or PII detector: encoded, fragmented,
+short, punctuation-bearing, or otherwise differently shaped secrets may not
+match. Continue to exclude secrets and sensitive payloads from labels.
+
 ## Coordinator endpoint security matrix (M4.6 audit)
 
 The coordinator listener is loopback-only. Workflow routes below have no
@@ -442,11 +453,14 @@ protocol versions, expired/stale generations, stale fencing, attempt/operation
 reference mismatch, cross-workflow diagnostic references, oversized HTTP
 bodies, duplicate/replayed result submissions, and sanitized error responses.
 
-M4.6 verification on 2026-10-25 ran `uv audit --locked`: exit code 1, eight
+M4.6.1 verification on 2026-10-25 ran `uv audit --locked`: exit code 1, eight
 records representing the four Chroma advisory IDs, with no fix versions
-reported. A clean core wheel and clean `otel,qdrant` extra installation both
+reported; current OSV pages still list locked `chromadb==1.5.9` as affected.
+A clean core wheel and clean `otel,qdrant` extra installation both
 omitted Chroma; the `chroma` and `rag` extras still install the affected
 integration and remain release-blocked. Optional dependency isolation does
-not remediate the vulnerable Chroma feature. The local M4.6 technical gate is
-also open pending the remaining process/database fault matrix; see
+not remediate the vulnerable Chroma feature. M4.6 technical acceptance was
+granted after heartbeat regressions and repeated process campaigns passed.
+Release-security approval remains blocked by Chroma; hosted CI is unverified
+and production readiness is not assessed. See
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.

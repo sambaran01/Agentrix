@@ -342,8 +342,14 @@ impl WorkflowRepository {
             if !attempt_matches {
                 return Err(PersistenceError::InvalidDiagnostic);
             }
-            let payload = serde_json::to_vec(&(batch.dropped_count, batch.capture_complete, span))
-                .map_err(|_| PersistenceError::InvalidDiagnostic)?;
+            let safe_target = sanitize_diagnostic_label(span.target.as_deref());
+            let safe_error_category = sanitize_diagnostic_label(span.error_category.as_deref());
+            let mut persisted_span = span.clone();
+            persisted_span.target = safe_target.map(str::to_owned);
+            persisted_span.error_category = safe_error_category.map(str::to_owned);
+            let payload =
+                serde_json::to_vec(&(batch.dropped_count, batch.capture_complete, &persisted_span))
+                    .map_err(|_| PersistenceError::InvalidDiagnostic)?;
             let fingerprint: [u8; 32] = Sha256::digest(payload).into();
             let operation_fingerprint: [u8; 32] =
                 Sha256::digest(span.operation_id.as_bytes()).into();
@@ -363,10 +369,10 @@ impl WorkflowRepository {
             .bind(&span.parent_span_id)
             .bind(i16::try_from(span.sequence).map_err(|_| PersistenceError::InvalidDiagnostic)?)
             .bind(serde_json::to_value(span.operation).map_err(|_| PersistenceError::InvalidDiagnostic)?.as_str().ok_or(PersistenceError::InvalidDiagnostic)?)
-            .bind(&span.target)
+            .bind(safe_target)
             .bind(serde_json::to_value(span.status).map_err(|_| PersistenceError::InvalidDiagnostic)?.as_str().ok_or(PersistenceError::InvalidDiagnostic)?)
             .bind(span.duration_ms.map(i64::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
-            .bind(&span.error_category)
+            .bind(safe_error_category)
             .bind(span.fault_injected)
             .bind(span.result_count.map(i32::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
             .bind(span.top_k.map(i32::try_from).transpose().map_err(|_| PersistenceError::InvalidDiagnostic)?)
@@ -2990,6 +2996,17 @@ pub(crate) fn redact_sensitive_json(value: Value) -> Value {
     }
 }
 
+fn sanitize_diagnostic_label(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !looks_like_opaque_secret(value))
+}
+
+fn looks_like_opaque_secret(value: &str) -> bool {
+    value.len() >= 32
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && value.bytes().any(|byte| byte.is_ascii_digit())
+}
+
 fn validate_optional_payload(value: Option<&Value>) -> Result<(), PersistenceError> {
     if let Some(value) = value {
         validate_json_size(value)?;
@@ -3104,7 +3121,20 @@ async fn insert_execution_event(
 
 #[cfg(test)]
 mod trace_completeness_tests {
-    use super::trace_completeness_from_evidence;
+    use super::{sanitize_diagnostic_label, trace_completeness_from_evidence};
+
+    #[test]
+    fn opaque_secret_shaped_diagnostic_labels_are_removed() {
+        assert_eq!(
+            sanitize_diagnostic_label(Some("syntheticsecret0123456789abcdef0")),
+            None
+        );
+        assert_eq!(
+            sanitize_diagnostic_label(Some("python.agent.echo")),
+            Some("python.agent.echo")
+        );
+        assert_eq!(sanitize_diagnostic_label(None), None);
+    }
 
     #[test]
     fn complete_trace_is_scoped_and_has_no_failure_reasons() {

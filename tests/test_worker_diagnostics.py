@@ -82,3 +82,49 @@ def test_disabled_diagnostics_do_not_collect_or_submit_spans() -> None:
     recorder.add_attempt(success=True, duration_ms=1, error_category=None)
 
     assert recorder.batch() is None
+
+
+def test_secret_shaped_diagnostic_labels_are_removed_before_recording() -> None:
+    secret = "syntheticsecret0123456789abcdef0"
+    telemetry = _CapturingTelemetry()
+    assignment = _assignment().model_copy(update={"handler_id": secret})
+    recorder = DiagnosticRecorder(
+        assignment, registration_generation=2, telemetry=telemetry
+    )
+    recorder.record(
+        "tool",
+        secret,
+        success=False,
+        duration_ms=1,
+        error_category=secret,
+    )
+
+    batch = recorder.batch()
+    assert batch is not None
+    recorded = batch.spans[-1]
+    assert recorded.target is None
+    assert recorded.error_category == "operation_error"
+    assert secret not in str(batch.model_dump(mode="json"))
+    recorder.add_attempt(success=False, duration_ms=1, error_category=secret)
+    attempt_batch = recorder.batch()
+    assert attempt_batch is not None
+    attempt = attempt_batch.spans[0]
+    assert attempt.target is None
+    assert attempt.error_category == "operation_error"
+    assert secret not in repr(telemetry.attributes)
+
+
+class _CapturingTelemetry:
+    def __init__(self) -> None:
+        self.attributes: list[dict[str, object]] = []
+
+    def start_attempt(self, *, trace_id: str, parent_span_id: str):
+        del trace_id, parent_span_id
+        return object(), "f" * 16
+
+    def record(self, **attributes: object) -> str | None:
+        self.attributes.append(attributes)
+        return None
+
+    def finish_attempt(self, *_args: object, **_kwargs: object) -> None:
+        return None

@@ -16,6 +16,7 @@ from agentrix.worker.protocol import (
 )
 
 _SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_OPAQUE_TOKEN = re.compile(r"^[a-zA-Z0-9]{32,}$")
 _MAX_SPANS = 128
 
 
@@ -86,9 +87,7 @@ class DiagnosticRecorder:
             self._dropped += 1
             return
         self._sequence += 1
-        target_value = target
-        if target_value is not None and not _SAFE_IDENTIFIER.fullmatch(target_value):
-            target_value = None
+        target_value = _safe_target(target)
         safe_error = _safe_error_category(error_category)
         requested_span_id = span_id or uuid4().hex[:16]
         resolved_parent = self._span_ids.get(
@@ -183,7 +182,7 @@ class DiagnosticRecorder:
                         self._attempt_span_id if self._telemetry is not None else None
                     ),
                     operation=DiagnosticOperation.ATTEMPT,
-                    target=self._assignment.handler_id,
+                    target=_safe_target(self._assignment.handler_id),
                     status=(
                         DiagnosticStatus.CANCELLED
                         if cancelled
@@ -218,6 +217,26 @@ def _safe_error_category(value: str | None) -> str | None:
     if value is None:
         return None
     safe_value = value.lower().replace("-", "_")
-    if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", safe_value):
+    if re.fullmatch(
+        r"[a-z][a-z0-9_]{0,63}", safe_value
+    ) and not _looks_like_opaque_secret(value):
         return safe_value
     return "operation_error"
+
+
+def _safe_target(value: str | None) -> str | None:
+    if value is None or (
+        _SAFE_IDENTIFIER.fullmatch(value) and not _looks_like_opaque_secret(value)
+    ):
+        return value
+    return None
+
+
+def _looks_like_opaque_secret(value: str) -> bool:
+    """Reject long opaque tokens from diagnostic labels and error categories."""
+    return (
+        len(value) >= 32
+        and _OPAQUE_TOKEN.fullmatch(value) is not None
+        and any(character.isalpha() for character in value)
+        and any(character.isdigit() for character in value)
+    )

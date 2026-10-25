@@ -1083,3 +1083,88 @@ The raw profiles and exact limitations are recorded in
 claim universal exactly-once execution, complete fault-matrix coverage,
 production capacity, hosted CI success, or production readiness. Worker drain
 and resume remain deferred until a durable fenced claim-pause mechanism exists.
+
+## ADR-035 — Preserve the M4.6 liveness and release gates after follow-up verification (2026-10-25)
+
+### Status
+
+Accepted as the M4.6.1 evidence record; M4.6 technical acceptance remains open.
+
+### Context
+
+The follow-up added eight real-process fault cases, six PostgreSQL resilience
+cases, OTLP shutdown tests, and a diagnostic-label redaction regression. The
+full local Rust and Python suites passed against disposable PostgreSQL, and
+controlled benchmark variants showed substantial throughput sensitivity to
+Python worker count and per-worker concurrency. However, the original
+combined-process liveness failure did not retain the failed process identity
+or log. Seven later standard combined executions passed, while the requested
+constrained-resource and injected-delay campaigns were not completed. The
+locked Chroma audit still reports eight findings across four unique IDs and no
+fix versions.
+
+### Decision
+
+Record the passing fault, database, telemetry, security-regression, and
+performance evidence without treating them as proof that the earlier liveness
+failure is fixed. Keep M4.6 technical acceptance open until the liveness
+residual risk is supported by sufficient repeat/perturbation evidence or a
+reviewed residual-risk decision. Keep release-security approval blocked by the
+affected Chroma dependency; no audit exceptions or risk acceptance are added.
+Hosted CI verification and production readiness remain separate gates.
+
+Do not infer queue-wait duration from claim timing, result-submission latency
+from completion timing, exporter queue/drop counts from receiver counts, or a
+platform-wide bottleneck from the current closed-loop benchmark. The measured
+worker-capacity sensitivity guides further profiling but does not authorize an
+unmeasured scheduler or database optimization.
+
+### Consequences
+
+The updated fault matrix, benchmark figures, shutdown timings, audit status,
+and limitations are in `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`. The
+synthetic-secret redaction is a narrow long-token-shape heuristic, not general
+secret or PII detection. Worker drain/resume remains deferred; no M5 work,
+commit, or push is part of this evidence update.
+
+## ADR-036 — Close M4.6 technical acceptance after heartbeat recovery fix (2026-10-25)
+
+### Status
+
+Accepted for local M4.6 technical acceptance. This updates the interim liveness
+status in ADR-035; release-security, hosted-CI, and production-readiness gates
+remain separate.
+
+### Context
+
+The combined-process failure campaign identified a Python worker whose
+registration expired following coordinator restart. A deterministic worker
+regression reproduced a sequence gap when a heartbeat request failed before
+commit: the runtime had incremented its local sequence before acknowledgment.
+A separate regression showed that fatal heartbeat errors could set the stop
+event and be missed by the loop's final error check, yielding a clean process
+exit. Both defects were fixed and tested. Historic failed-run logs did not
+retain the exact heartbeat response code for every occurrence.
+
+### Decision
+
+Keep the last acknowledged heartbeat sequence as the worker's durable retry
+position; resend that sequence after transient or ambiguous failures, and
+advance only after a valid response. Surface fatal heartbeat errors after the
+worker loop exits. Accept M4.6 technically for this local evidence set after
+eight real-process fault cases, six PostgreSQL resilience cases, full local
+Rust/Python regression, and final liveness campaigns of 30 standard, 10
+below-normal-priority, and 10 delayed runs pass. The earlier failed runs remain
+recorded as pre-fix evidence rather than removed from the report.
+
+Keep release-security blocked by the four unresolved Chroma advisory IDs. Do
+not treat local results as hosted CI verification or production readiness.
+
+### Consequences
+
+Heartbeat retries preserve the same idempotency key until the coordinator
+acknowledges the sequence. This uses the existing persisted heartbeat
+request/response deduplication and does not alter attempt fencing or workflow
+authority. Liveness artifacts and test commands are recorded in
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`; worker drain/resume remains
+deferred, and no M5 work is included.

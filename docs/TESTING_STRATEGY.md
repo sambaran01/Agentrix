@@ -368,9 +368,53 @@ acceptance checks, combined process matrix, PostgreSQL interruption test, and
 explicit ignored Rust worker-process tests. Usage and measured evidence are
 in `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
 
-The local profiles passed, but several requested point-of-failure tests remain
-unverified, including interruption at registration/lease renewal/diagnostic
-upload and database pool exhaustion/slow query/contention. One combined
-process run failed a late liveness assertion once; twelve later runs passed and
-the original cause is unknown. Do not interpret the available results as
-universal fault-matrix coverage or a production capacity claim.
+The M4.6.1 follow-up added eight ignored real-process fault tests and six
+PostgreSQL resilience tests. The fault matrix covers registration ACK loss,
+claim response loss, lease renewal interruption, result commit/ACK loss,
+diagnostic upload loss, worker death during renewal, coordinator restart, and
+coordinator database-session interruption. PostgreSQL cases cover bounded pool
+acquisition, statement timeout, row-lock waiting, deadlock rollback, transaction
+rollback/retry, and replacement-pool recovery. The full Rust workspace run and
+the explicitly invoked process tests passed against the runner's isolated
+PostgreSQL 18.6/pgvector 0.8.7 container.
+
+Run the combined full acceptance entry point on Windows with Docker available:
+
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run_m46_distributed_stress.ps1 -SkipStress -RunFullAcceptance -RunM461DatabaseAcceptance
+
+This starts one loopback-only disposable database, sets the repository's
+`AGENTRIX_TEST_DATABASE_URL`, `AGENTRIX_DURABLE_TEST_DATABASE_URL`, and
+`AGENTRIX_PGVECTOR_TEST_DSN` variables, serializes database tests, and removes
+the container and generated credential on exit. `cargo test --workspace`
+alone requires the same isolated `AGENTRIX_TEST_DATABASE_URL`; an unset URL is
+a setup failure, not a passed or meaningful product test result.
+
+The dedicated repeat command accepts `-LivenessRuns N` with
+`-RunCombinedAcceptance` and writes sanitized run logs under
+`target/distributed/m46-liveness/`. After the Python heartbeat fixes, the final
+repetition campaign passed 30 standard runs, 10 runs with coordinator and
+workers at below-normal OS priority, and 10 runs with 50 ms injected delay on
+proxied Python task requests. Earlier failed runs remain in the artifacts: the
+below-normal exploratory batch had three failures in ten runs, and the first
+delayed batch failed on run 6 after five passes. The deterministic tests now
+cover the heartbeat sequence gap after a lost request and ensure fatal heartbeat
+loss cannot return as a clean process exit.
+
+Run the three final-code campaigns with:
+
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run_m46_distributed_stress.ps1 -SkipStress -RunCombinedAcceptance -LivenessRuns 30
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run_m46_distributed_stress.ps1 -SkipStress -RunCombinedAcceptance -LivenessRuns 10 -LivenessBelowNormalPriority
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/run_m46_distributed_stress.ps1 -SkipStress -RunCombinedAcceptance -LivenessRuns 10 -LivenessProxyDelayMilliseconds 50
+
+M4.6 is technically accepted locally. Release security remains blocked by the
+locked Chroma advisories; hosted CI and production readiness are separate gates.
+
+Controlled performance entry points are `-RunScalingProfile` and
+`-RunCapacityProfile`. They compare same-size fixture runs and vary client
+concurrency, Python process count, or per-worker task concurrency. The runner
+still fixes diagnostics on, worker polling, and SQL pool configuration; it
+requires two workers of each language. Documented measurements are descriptive
+and do not claim a platform-wide throughput limit. See
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for raw artifact paths and
+unavailable metrics. M4.6 is technically accepted locally; release security,
+hosted CI, and production readiness remain separate gates.

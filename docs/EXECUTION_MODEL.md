@@ -535,7 +535,49 @@ capture status, not universal instrumentation coverage. Missing telemetry
 remains missing. These summaries are not M2 recordings and do not make
 distributed attempts replayable. Diagnostic retention defaults to 30 days and
 uses bounded indexed deletion. M4.5 technical acceptance passed locally.
-M4.6 stress and selected recovery tests also pass, but the complete fault
-matrix is not verified and does not change the at-least-once execution
-contract. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md` and
-`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for scope and limits.
+M4.6.1 real-process fault injections, PostgreSQL contention/recovery tests, and
+selected shutdown tests pass. A transient Python worker heartbeat request used
+to advance its sequence before acknowledgment, so a request lost before commit
+could make its next heartbeat stale. The worker now retries the same
+unacknowledged sequence and advances only after a valid response. Fatal
+heartbeat loss is also raised after the worker loop exits instead of being
+reported as a clean process stop. Deterministic regressions and final combined
+process campaigns passed 30/30 standard, 10/10 below-normal-priority, and 10/10
+with 50 ms proxied task delay. Earlier pre-fix failures remain recorded; exact
+heartbeat error codes were not retained for every occurrence. These checks do
+not change the at-least-once execution contract.
+See `docs/M4_OBSERVABILITY_ACCEPTANCE.md` and
+`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md` for evidence and limits.
+
+## M4.6.1 crash and recovery evidence
+
+Real independent processes exercised registration acknowledgment loss, claim
+response loss, interrupted lease renewal, result commit with lost
+acknowledgment, diagnostic-upload loss, worker termination during renewal,
+coordinator restart during active claims, and termination of coordinator
+PostgreSQL sessions. Recovery assertions use persisted attempt history,
+registration generation, and fencing identity. They verify one authoritative
+result/event for duplicate submission, stale-result rejection after a new
+fence, diagnostic failure isolation, and reconnection without losing durable
+work. These are failure-specific observations, not an exactly-once execution
+claim.
+
+The PostgreSQL tests exercise bounded connection acquisition, statement
+timeouts, row-lock waits, deadlock victim rollback, transaction rollback and
+retry, and visibility through a replacement connection pool. The independent
+container restart test covers a running Python workflow. They do not model
+every network partition or database failover topology.
+
+The liveness assertion now records worker IDs/PIDs, coordinator PID,
+registration generations, heartbeat/lease snapshots, stage markers, and
+persisted attempt identities. A delayed pre-fix run identified a Python worker
+whose registration expired after coordinator restart; its log showed an OTLP
+connection refusal and a subsequent registration rejection. Deterministic
+worker tests reproduced the lost-heartbeat-sequence gap and the clean-exit
+handling of fatal heartbeat errors. Both were fixed, then 30 standard, 10
+below-normal-priority, and 10 delayed real-process repetitions passed. Earlier
+pre-fix failures remain preserved as adverse evidence, and the exact heartbeat
+error response was not retained for every old occurrence. Telemetry remains
+best-effort: bounded exporter queues and shutdown prevent export from becoming
+workflow authority, while exporter queue/drop counts are unavailable in the
+configured SDKs.

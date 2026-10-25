@@ -13,12 +13,20 @@ param(
     [int]$RustWorkers = 2,
     [int]$PythonWorkers = 2,
     [int]$WorkerConcurrency = 1,
+    [ValidateRange(1, 100)]
+    [int]$LivenessRuns = 1,
+    [ValidateRange(0, 1000)]
+    [int]$LivenessProxyDelayMilliseconds = 0,
+    [switch]$LivenessBelowNormalPriority,
     [string]$Output = "target/distributed/m46-stress.json",
     [switch]$Otlp,
     [switch]$RunObservabilityBenchmark,
     [switch]$RunCombinedAcceptance,
+    [switch]$RunScalingProfile,
+    [switch]$RunCapacityProfile,
     [switch]$RunRustWorkerProcessAcceptance,
     [switch]$RunPostgresRestartTest,
+    [switch]$RunM461DatabaseAcceptance,
     [switch]$RunFullAcceptance,
     [switch]$SkipStress
 )
@@ -69,6 +77,9 @@ try {
     }
     if ($MaxWorkflows -ne 0 -and $DurationSeconds -eq 0) {
         throw "-MaxWorkflows requires -DurationSeconds."
+    }
+    if (($LivenessProxyDelayMilliseconds -gt 0 -or $LivenessBelowNormalPriority) -and -not $RunCombinedAcceptance) {
+        throw "Liveness delay and priority perturbation require -RunCombinedAcceptance."
     }
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw "Docker is required for the disposable PostgreSQL acceptance database."
@@ -135,6 +146,9 @@ try {
     Set-TaskEnvironment "AGENTRIX_PGVECTOR_TEST_DSN" $databaseUrl
     Set-TaskEnvironment "AGENTRIX_M46_PG_CONTAINER" $containerName
     Set-TaskEnvironment "AGENTRIX_M46_ACCEPTANCE_REQUIRED" "1"
+    Set-TaskEnvironment "AGENTRIX_M46_TEST_PROXY_DELAY_MS" "$LivenessProxyDelayMilliseconds"
+    $livenessPriorityClass = if ($LivenessBelowNormalPriority) { "below_normal" } else { "normal" }
+    Set-TaskEnvironment "AGENTRIX_M46_TEST_PRIORITY_CLASS" $livenessPriorityClass
 
     $databaseReady = $false
     $lastReadinessFailure = ""
@@ -226,7 +240,79 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
                     $env:CARGO_TARGET_DIR = $previousTargetDir
                 }
             }
-            Invoke-Checked "uv" @("run", "pytest", "tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance", "-q", "-ra", "--tb=short")
+            for ($run = 1; $run -le $LivenessRuns; $run++) {
+                Write-Output "Combined-process liveness run $run/$LivenessRuns (priority=$livenessPriorityClass, proxied task delay=${LivenessProxyDelayMilliseconds}ms; fixed scenario order; OS-generated identities)."
+                $livenessDirectory = Join-Path $repositoryRoot "target\distributed\m46-liveness"
+                New-Item -ItemType Directory -Path $livenessDirectory -Force | Out-Null
+                $livenessLog = Join-Path $livenessDirectory "run-$run-$runId.log"
+                $livenessOutput = @(& uv run pytest tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance -s -q -ra --tb=short 2>&1)
+                $livenessExitCode = $LASTEXITCODE
+                $safeLivenessOutput = ($livenessOutput -join [Environment]::NewLine).Replace($password, "[REDACTED]")
+                Set-Content -LiteralPath $livenessLog -NoNewline -Value ($safeLivenessOutput + [Environment]::NewLine)
+                $livenessOutput | Write-Output
+                Write-Output "Liveness run log: $livenessLog"
+                if ($livenessExitCode -ne 0) {
+                    throw "Combined-process liveness run $run failed with exit code $livenessExitCode."
+                }
+            }
+        }
+        if ($RunScalingProfile) {
+            foreach ($profileConcurrency in @(10, 50, 100)) {
+                $profileOutput = "target/distributed/m46-profile-concurrency-$profileConcurrency.json"
+                Invoke-Checked "uv" @(
+                    "run", "python", "benchmarks/distributed/run_stress.py",
+                    "--workflows", "300",
+                    "--warmups-per-workload", "3",
+                    "--concurrency", "$profileConcurrency",
+                    "--rust-workers", "2",
+                    "--python-workers", "2",
+                    "--worker-concurrency", "1",
+                    "--output", $profileOutput
+                )
+                $profileReport = Get-Content -LiteralPath (Join-Path $repositoryRoot $profileOutput) -Raw | ConvertFrom-Json
+                if ($profileReport.status -ne "passed") {
+                    throw "Matched scaling profile did not pass at concurrency $profileConcurrency."
+                }
+                Write-Output "Scaling profile $profileConcurrency`: $($profileReport.profile.measured_workflows) measured workflows; $([math]::Round($profileReport.metrics.completed_workflows_per_second, 4)) completed workflows/s; output $profileOutput."
+            }
+        }
+        if ($RunCapacityProfile) {
+            foreach ($pythonWorkerCount in @(3, 4)) {
+                $profileOutput = "target/distributed/m46-profile-python-workers-$pythonWorkerCount.json"
+                Invoke-Checked "uv" @(
+                    "run", "python", "benchmarks/distributed/run_stress.py",
+                    "--workflows", "300",
+                    "--warmups-per-workload", "3",
+                    "--concurrency", "50",
+                    "--rust-workers", "2",
+                    "--python-workers", "$pythonWorkerCount",
+                    "--worker-concurrency", "1",
+                    "--output", $profileOutput
+                )
+                $profileReport = Get-Content -LiteralPath (Join-Path $repositoryRoot $profileOutput) -Raw | ConvertFrom-Json
+                if ($profileReport.status -ne "passed") {
+                    throw "Python worker scaling profile did not pass at $pythonWorkerCount processes."
+                }
+                Write-Output "Python worker profile $pythonWorkerCount`: 300 measured workflows; $([math]::Round($profileReport.metrics.completed_workflows_per_second, 4)) completed workflows/s; output $profileOutput."
+            }
+            foreach ($workerConcurrency in @(2, 4)) {
+                $profileOutput = "target/distributed/m46-profile-worker-concurrency-$workerConcurrency.json"
+                Invoke-Checked "uv" @(
+                    "run", "python", "benchmarks/distributed/run_stress.py",
+                    "--workflows", "300",
+                    "--warmups-per-workload", "3",
+                    "--concurrency", "50",
+                    "--rust-workers", "2",
+                    "--python-workers", "2",
+                    "--worker-concurrency", "$workerConcurrency",
+                    "--output", $profileOutput
+                )
+                $profileReport = Get-Content -LiteralPath (Join-Path $repositoryRoot $profileOutput) -Raw | ConvertFrom-Json
+                if ($profileReport.status -ne "passed") {
+                    throw "Worker task-concurrency profile did not pass at concurrency $workerConcurrency."
+                }
+                Write-Output "Per-worker task-concurrency profile $workerConcurrency`: 300 measured workflows; $([math]::Round($profileReport.metrics.completed_workflows_per_second, 4)) completed workflows/s; output $profileOutput."
+            }
         }
         if ($RunObservabilityBenchmark) {
             $previousTargetDir = $env:CARGO_TARGET_DIR
@@ -284,6 +370,32 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
         }
         if ($RunRustWorkerProcessAcceptance) {
             Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "worker_process_acceptance", "--features", "test-support", "--", "--ignored", "--test-threads=1")
+        }
+        if ($RunM461DatabaseAcceptance) {
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-worker")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "postgres_resilience", "--features", "test-support", "--", "--test-threads=1")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "fault_injection_process", "--features", "test-support", "--", "--ignored", "--test-threads=1")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "worker_process_acceptance", "--features", "test-support", "--", "--ignored", "--test-threads=1")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "remote_execution_integration", "diagnostic_retention_deletes_only_expired_spans", "--", "--exact", "--test-threads=1")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "worker_http", "--", "--test-threads=1")
+            # Default-feature cargo test targets can replace the coordinator executable.
+            # Restore the test-only handler binary before the durable local E2E case.
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
+            Invoke-Checked "uv" @("run", "pytest", "-q", "tests/test_m46_security_regression.py", "-ra", "--tb=short")
+            $previousTargetDir = $env:CARGO_TARGET_DIR
+            try {
+                $env:CARGO_TARGET_DIR = Join-Path $repositoryRoot "target\observability-otel"
+                Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support,otel")
+                Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-worker", "--features", "otel")
+            } finally {
+                if ($null -eq $previousTargetDir) {
+                    Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+                } else {
+                    $env:CARGO_TARGET_DIR = $previousTargetDir
+                }
+            }
+            Invoke-Checked "uv" @("run", "pytest", "-q", "tests/test_durable_e2e.py::test_python_rust_postgres_durable_acceptance", "tests/test_durable_e2e.py::test_m45_combined_multi_worker_acceptance", "tests/test_durable_e2e.py::test_m45_otlp_failure_isolation", "tests/test_durable_e2e.py::test_disposable_postgres_restart_recovers_active_python_workflow", "-ra", "--tb=short")
         }
     } finally {
         Pop-Location

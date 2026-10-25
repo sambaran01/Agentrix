@@ -156,3 +156,163 @@ def test_worker_registers_claims_executes_and_submits_over_v1_protocol() -> None
     )
     assert any(path.endswith("/result") for _, path, _ in request_log)
     assert request_log[-1][2]["status"] == "STOPPED"
+
+
+def test_worker_surfaces_heartbeat_lease_loss_before_clean_shutdown() -> None:
+    import pytest
+
+    from agentrix.worker.errors import WorkerLeaseLostError
+
+    worker_id = UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19b4")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content) if request.content else None
+        if request.url.path == "/v1/workers/register":
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 1,
+                    "heartbeat_interval_ms": 10,
+                    "lease_duration_ms": 30_000,
+                    "server_time": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "status": "REGISTERED",
+                },
+            )
+        if request.url.path.endswith("/tasks/claim"):
+            return httpx.Response(
+                200,
+                json={"status": "no_work_available", "retry_after_ms": 1000},
+            )
+        if request.url.path.endswith("/heartbeat"):
+            if payload["status"] == "ACTIVE":
+                return httpx.Response(
+                    409,
+                    json={
+                        "error": {
+                            "code": "worker_registration_expired",
+                            "message": "registration is no longer active",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 1,
+                    "sequence": payload["sequence"],
+                    "duplicate": False,
+                    "status": "STOPPED",
+                    "last_heartbeat_at": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "server_time": "2026-10-24T10:00:00Z",
+                },
+            )
+        raise AssertionError(f"unexpected request path: {request.url.path}")
+
+    worker = Worker(
+        registry=WorkerRegistry(),
+        config=WorkerConfig(
+            coordinator_url="http://127.0.0.1:8080",
+            auth_token="a" * 48,
+            worker_id=worker_id,
+        ),
+        transport=httpx.MockTransport(handle),
+    )
+
+    with pytest.raises(WorkerLeaseLostError):
+        asyncio.run(worker.run_async())
+
+
+def test_worker_reuses_heartbeat_sequence_after_lost_acknowledgement() -> None:
+    worker_id = UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19b5")
+    worker_ref: list[Worker] = []
+    active_sequences: list[int] = []
+    acknowledged_sequence = 0
+    lost_first_acknowledgement = False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal acknowledged_sequence, lost_first_acknowledgement
+        payload = json.loads(request.content) if request.content else None
+        if request.url.path == "/v1/workers/register":
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 1,
+                    "heartbeat_interval_ms": 10,
+                    "lease_duration_ms": 30_000,
+                    "server_time": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "status": "REGISTERED",
+                },
+            )
+        if request.url.path.endswith("/tasks/claim"):
+            return httpx.Response(
+                200,
+                json={"status": "no_work_available", "retry_after_ms": 1000},
+            )
+        if request.url.path.endswith("/heartbeat"):
+            sequence = payload["sequence"]
+            if payload["status"] == "ACTIVE":
+                active_sequences.append(sequence)
+                if not lost_first_acknowledgement:
+                    lost_first_acknowledgement = True
+                    raise httpx.ReadTimeout("simulated heartbeat acknowledgment loss")
+                if sequence == acknowledged_sequence:
+                    duplicate = True
+                elif sequence == acknowledged_sequence + 1:
+                    acknowledged_sequence = sequence
+                    duplicate = False
+                    if sequence == 2:
+                        worker_ref[0].stop()
+                else:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": {
+                                "code": "heartbeat_sequence_stale",
+                                "message": "heartbeat sequence is not current",
+                            }
+                        },
+                    )
+            else:
+                duplicate = False
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 1,
+                    "sequence": sequence,
+                    "duplicate": duplicate,
+                    "status": payload["status"],
+                    "last_heartbeat_at": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "server_time": "2026-10-24T10:00:00Z",
+                },
+            )
+        raise AssertionError(f"unexpected request path: {request.url.path}")
+
+    worker = Worker(
+        registry=WorkerRegistry(),
+        config=WorkerConfig(
+            coordinator_url="http://127.0.0.1:8080",
+            auth_token="a" * 48,
+            worker_id=worker_id,
+        ),
+        transport=httpx.MockTransport(handle),
+    )
+    worker_ref.append(worker)
+
+    asyncio.run(worker.run_async())
+
+    assert active_sequences[:3] == [1, 1, 2]

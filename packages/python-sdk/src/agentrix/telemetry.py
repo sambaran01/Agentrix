@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from time import time_ns
+from threading import Event, Thread
+from time import monotonic, time_ns
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -193,13 +194,25 @@ class Telemetry:
             return
         self._closed = True
         timeout = min(self._timeout_seconds, timeout_seconds or self._timeout_seconds)
+        deadline = monotonic() + timeout
         try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._provider.force_flush, timeout_millis=int(timeout * 1000)
-                ),
-                timeout=timeout,
+            flush_budget = timeout * 0.7
+            _call_bounded(
+                lambda: self._provider.force_flush(timeout_millis=int(timeout * 1000)),
+                flush_budget,
             )
+        except Exception:
+            pass
+        remaining = max(0.0, deadline - monotonic())
+        try:
+            if remaining > 0:
+                _call_bounded(self._provider.shutdown, remaining)
+            else:
+                Thread(
+                    target=self._provider.shutdown,
+                    name="agentrix-otel-provider-shutdown",
+                    daemon=True,
+                ).start()
         except Exception:
             return
 
@@ -259,3 +272,27 @@ def _bounded_float(name: str, default: float, minimum: float, maximum: float) ->
     if not minimum <= value <= maximum:
         raise ValueError(f"{name} must be between {minimum} and {maximum}")
     return value
+
+
+def _call_bounded[T](
+    operation: Callable[[], T], timeout_seconds: float
+) -> tuple[bool, T | None]:
+    """Run a blocking SDK call on a daemon thread with a caller-owned deadline."""
+    finished = Event()
+    results: list[T] = []
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            results.append(operation())
+        except Exception as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    Thread(target=run, name="agentrix-otel-shutdown", daemon=True).start()
+    if not finished.wait(timeout_seconds):
+        return False, None
+    if errors:
+        raise errors[0]
+    return True, results[0]
