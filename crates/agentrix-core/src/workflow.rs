@@ -61,6 +61,7 @@ impl FromStr for WorkflowStatus {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum StepStatus {
     Pending,
+    WaitingApproval,
     Running,
     RetryWait,
     NeedsAttention,
@@ -73,6 +74,7 @@ impl StepStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "PENDING",
+            Self::WaitingApproval => "WAITING_APPROVAL",
             Self::Running => "RUNNING",
             Self::RetryWait => "RETRY_WAIT",
             Self::NeedsAttention => "NEEDS_ATTENTION",
@@ -170,6 +172,7 @@ impl FromStr for StepStatus {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "PENDING" => Ok(Self::Pending),
+            "WAITING_APPROVAL" => Ok(Self::WaitingApproval),
             "RUNNING" => Ok(Self::Running),
             "RETRY_WAIT" => Ok(Self::RetryWait),
             "NEEDS_ATTENTION" => Ok(Self::NeedsAttention),
@@ -232,7 +235,11 @@ fn validate_transition(
     } else {
         matches!(
             (current, requested),
-            ("PENDING", "RUNNING" | "CANCELLED")
+            ("PENDING", "RUNNING" | "WAITING_APPROVAL" | "CANCELLED")
+                | (
+                    "WAITING_APPROVAL",
+                    "PENDING" | "NEEDS_ATTENTION" | "CANCELLED"
+                )
                 | (
                     "RUNNING",
                     "COMPLETED" | "FAILED" | "CANCELLED" | "RETRY_WAIT" | "NEEDS_ATTENTION"

@@ -23,6 +23,14 @@ fn step_status_serializes_and_parses_strictly() {
         json!("RUNNING")
     );
     assert_eq!(StepStatus::from_str("FAILED").unwrap(), StepStatus::Failed);
+    assert_eq!(
+        StepStatus::from_str("WAITING_APPROVAL").unwrap(),
+        StepStatus::WaitingApproval
+    );
+    assert_eq!(
+        serde_json::to_value(StepStatus::WaitingApproval).unwrap(),
+        json!("WAITING_APPROVAL")
+    );
     assert!(StepStatus::from_str("failed").is_err());
 }
 
@@ -54,6 +62,26 @@ fn attempt_statuses_allow_only_terminal_completion_from_running() {
 
 #[test]
 fn retry_and_attention_states_have_explicit_nonterminal_transitions() {
+    assert!(
+        StepStatus::Pending
+            .transition_to(StepStatus::WaitingApproval)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::WaitingApproval
+            .transition_to(StepStatus::Pending)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::WaitingApproval
+            .transition_to(StepStatus::Cancelled)
+            .is_ok()
+    );
+    assert!(
+        StepStatus::WaitingApproval
+            .transition_to(StepStatus::Running)
+            .is_err()
+    );
     assert!(
         StepStatus::Running
             .transition_to(StepStatus::RetryWait)
@@ -92,6 +120,7 @@ fn retry_and_attention_states_have_explicit_nonterminal_transitions() {
     assert!(!WorkflowStatus::NeedsAttention.is_terminal());
     assert!(!StepStatus::RetryWait.is_terminal());
     assert!(!StepStatus::NeedsAttention.is_terminal());
+    assert!(!StepStatus::WaitingApproval.is_terminal());
 }
 
 #[test]

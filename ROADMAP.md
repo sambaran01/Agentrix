@@ -57,11 +57,11 @@
 **Exit:** Supported real adapters and offline RAG examples pass; retrieval faults and metrics are deterministic; required evidence is explicit; distributed worker RAG passes against isolated PostgreSQL; optional pgvector integration is verified or explicitly excluded from supported acceptance.
 **Risks:** retrieved text is untrusted; score meaning varies by provider; adapter integrations and worker execution do not provide network isolation or semantic truth guarantees; the optional locked Chroma dependency has four unpatched advisory IDs. CI has a narrow visible audit exception, not a clean audit or accepted risk. **Deferred:** policy/approval enforcement previously listed under M4.4–M4.5 is not implemented by the RAG milestone.
 
-## M5 — Developer studio [M5.1–M5.2 TECHNICALLY ACCEPTED LOCALLY; RELEASE SECURITY BLOCKED; HOSTED CI PENDING]
+## M5 — Developer studio [DEFINED M5.1–M5.2 SCOPE TECHNICALLY ACCEPTED LOCALLY; M5.3 NEVER APPROVED]
 **Tasks:**
 - [x] M5.1 Local developer control plane: React/TypeScript/Vite workflow explorer, execution timeline, attempts, distributed traces, evidence-based failure explanations, worker inspection, RAG evidence, and coordinator status over bounded Rust APIs. Real PostgreSQL/process/browser acceptance passed locally; hosted CI is unverified. Numeric RAG ranking metrics and host resource metrics remain unavailable where the backend does not persist them. See [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md).
 - [x] M5.2 Workflow DAG authoring with serial dependency readiness, local M2 replay-artifact comparison, and accurate persisted per-workflow metrics. Real PostgreSQL/process/browser acceptance, Rust/Python/frontend regressions, and independent code review passed locally. Cost estimates remain unavailable because token usage and versioned pricing are not persisted. See [M5.2 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md). Release security remains blocked by the four Chroma advisories; hosted CI is unverified.
-**M5.1 exit:** Dashboard pages use persisted evidence, missing telemetry stays explicit, and local browser access remains loopback-only. M5 as a whole remains in progress until later scope is accepted.
+**Defined M5 exit:** M5.1 and M5.2 are the only approved M5 scope and are technically accepted locally. M5.3 was never an approved milestone; no M5.3 requirements or completion are claimed. M5 local technical status does not change the separate release-security, hosted-CI, and production-readiness gates.
 **Risks:** sensitive trace data; misleading unsupported metrics. Hosted multi-user access is outside M5.1.
 
 ## M6 — Distributed workers and benchmarking [TECHNICALLY ACCEPTED LOCALLY; RELEASE SECURITY BLOCKED; HOSTED CI UNVERIFIED]
@@ -79,3 +79,15 @@ hosted CI is unverified and production readiness is not assessed. See
 [M6 distributed acceptance](docs/M6_DISTRIBUTED_ACCEPTANCE.md).
 
 See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.md), and [test strategy](docs/TESTING_STRATEGY.md).
+
+## M7 — Local authorization, policy enforcement, and durable human approval [AUTHORIZED; IMPLEMENTATION IN PROGRESS]
+
+**Goal:** Let a developer attach a deterministic versioned policy to a workflow and require authenticated local-operator approval for explicitly sensitive registered operations. The coordinator blocks protected dispatch until PostgreSQL records a valid decision bound to the exact persisted operation. Approval and every decision remain durable and auditable across process restarts.
+
+**Scope:** `ALLOW`, `DENY`, and `REQUIRE_APPROVAL` policy decisions; explicit defaults and exact handler identity matching; local single-operator credential setup/rotation; authenticated bounded coordinator APIs; transactional PostgreSQL request/decision/audit persistence; pre-claim and pre-invocation enforcement with fencing and input/policy fingerprint binding; cancellation, expiry, restart/retry behavior; accessible browser inspection and decision UX; compatible typed Python configuration; real-process and browser acceptance.
+
+**Exclusions:** M5.3 (never approved); hosted identity, multi-user RBAC, tenant isolation, MFA, remote console access, arbitrary policy expressions, OS/network sandboxing, remote effectful Python handlers, automatic retries for ambiguous external effects, universal exactly-once execution, and M8 work.
+
+**Acceptance criteria:** (1) Legacy no-policy workflows retain existing behavior. (2) Invalid/unknown policy fails closed; configured rules deterministically allow, deny, or wait for approval. (3) Unapproved, rejected, expired, stale, changed-input, cancelled, or stale-fence operations never invoke protected handlers. (4) Authenticated operator decisions use an explicitly provisioned credential, reject missing/invalid/forged identities, and are atomic/idempotent under duplicate and conflicting submissions. (5) PostgreSQL preserves request and decision history across coordinator/worker restarts; duplicate decisions do not duplicate provider effects. (6) Approval is revalidated at authoritative dispatch/start boundaries without weakening M6 leases, fencing, idempotency, or ambiguous-effect recovery. (7) Required API, frontend, Python, security-negative, real-process/browser, M6 recovery regression, and full language-specific checks pass with exact counts. (8) `docs/M7_APPROVAL_ACCEPTANCE.md` reports test/process evidence and separately states release security, hosted CI, and production readiness.
+
+**Separate gates:** M7 technical acceptance requires all mandatory local evidence. Release-security approval remains blocked until the Chroma advisories are remediated or risk acceptance is explicitly authorized. Hosted CI requires verified hosted runs. Production readiness requires a separate operational/security assessment.

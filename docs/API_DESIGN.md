@@ -851,3 +851,33 @@ Strict replay blocks only Agentrix-managed interactions; trusted agent code is
 not sandboxed from direct network access.
 
 See `docs/M5_STUDIO_ACCEPTANCE.md` for verified M5.2 implementation and limits.
+
+
+## M7 local policy and approval API
+
+Policy-bearing workflow creation extends the existing `POST /v1/workflows` JSON body with an optional `policy` object:
+
+```json
+{
+  "schema_version": 1,
+  "policy_id": "sensitive-ops",
+  "version": 1,
+  "default_decision": "DENY",
+  "rules": [{"handler_id": "payment.refund", "decision": "REQUIRE_APPROVAL"}]
+}
+```
+
+A policy-bearing create requires the local operator bearer credential; a legacy no-policy create retains its existing behavior. The Python durable client accepts `DurableWorkflowPolicy` and a separately configured `operator_credential`; worker authentication remains separate. The coordinator stores the validated snapshot in PostgreSQL.
+
+The implemented operator routes are all authenticated with the currently configured local operator credential and return `Cache-Control: no-store`:
+
+| Route | Contract |
+|---|---|
+| `GET /v1/approvals?status=PENDING&limit=50&offset=0` | Bounded approval page; status accepts `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`, `SUPERSEDED`, or `ALL`. |
+| `GET /v1/approvals/{id}` | Safe request/policy/audit projection plus workflow and step state, handler-dispatch evidence, and external-operation status. Raw input and operation keys are omitted. |
+| `GET /v1/approvals/{id}/history?limit=50&offset=0` | Bounded persisted transitions for one approval. |
+| `POST /v1/approvals/{id}/approve` | Requires `{"decision_id":"<uuid>","expected_version":1}`; actor identity is derived from the authenticated credential. |
+| `POST /v1/approvals/{id}/reject` | Same body and authentication as approve. |
+| `GET /v1/workflows/{id}/policy` | Authenticated persisted policy evidence. |
+
+Approval changes are version checked and atomic. Unknown body fields, including a caller-supplied actor, are rejected. Missing authority produces a safe unavailable response; missing/invalid credentials produce a generic unauthorized response; stale, expired, rejected, superseded, or conflicting decisions return a conflict. `POST /v1/workflows/{id}/steps/{step_id}/resolve` additionally requires operator authentication for policy-bearing workflows. No route claims approval means execution or provider success.

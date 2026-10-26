@@ -1315,3 +1315,72 @@ configured acknowledgment before an idempotent replay. M6.2 verified these
 paths against disposable Redis and PostgreSQL. The publisher's capacity-one
 queue drops excess wake hints without blocking; correctness still comes from
 PostgreSQL polling and fenced claims. See `docs/M6_DISTRIBUTED_ACCEPTANCE.md`.
+
+## ADR-040 — Local operator authority and durable approval (2026-10-26)
+
+### Status
+
+Authorized for M7 implementation. Technical acceptance and the separate
+release-security, hosted-CI, and production-readiness gates are not implied.
+
+### Context
+
+The console is loopback-bound but does not authenticate a human. Loopback is a
+network boundary, not approval authority. M7 needs one explicit local operator
+identity that can make durable, auditable decisions without changing the
+worker trust model or putting a long-lived secret in browser storage.
+
+### Decision
+
+Provision a single local operator credential only through an explicit
+coordinator CLI setup/rotation command. Generate a cryptographically random,
+high-entropy versioned bearer token and display it once. Never provision on
+startup or accept a default/user-chosen token. The PostgreSQL authority record
+stores a random credential ID and a domain-separated verifier, never the raw
+token. Worker credentials remain distinct. Verification uses fixed-length
+constant-time digest comparison. The API derives the audit actor from the
+matched credential record and rejects actor/role identity fields supplied by
+clients.
+
+The PostgreSQL record is the authority source. If it is absent, malformed, or
+unavailable, policy workflow creation and approval decisions fail closed and
+protected operations remain undispatchable; ordinary workflows without a
+policy retain their existing behavior. Rotation replaces the active verifier
+transactionally, immediately invalidating the prior token for future requests.
+Historical decisions are immutable and pending requests remain pending.
+
+Operator Bearer credentials are accepted only on explicit operator API routes.
+Approval reads and writes are authenticated, bounded, and `no-store`. The
+browser accepts the token through a password input and holds it in tab memory
+only; it does not persist the token in storage, URLs, cookies, query keys, or
+Vite configuration. Decision writes are not automatically retried; after a
+lost acknowledgment the client reads PostgreSQL-backed decision state.
+
+Policies are immutable versioned workflow snapshots with exact handler-ID
+rules and `ALLOW`, `DENY`, or `REQUIRE_APPROVAL` decisions. They do not evaluate
+arbitrary expressions. Missing policy preserves legacy behavior. For a
+configured policy, the explicit default applies when no exact rule matches
+(with `DENY` as the safe default). Unknown or invalid policy data fails closed.
+Approval binds to the persisted workflow, step, stable operation key, handler,
+effective input, and policy identity/version/content. PostgreSQL controls
+request state and decision/audit transitions. Claims remain blocked until an
+approved binding is valid; invocation start rechecks expiry, binding, lease,
+registration generation, and fencing. Approval permits an attempt and does
+not assert that an external effect committed.
+
+### Limitations and consequences
+
+This is possession-based single-operator local authorization, not hosted
+identity, multi-user RBAC, tenant isolation, MFA, or proof of human intent.
+Same-account malware, browser XSS/extensions, trusted handler code with direct
+network access, privileged OS users, and PostgreSQL administrators are outside
+the guarantee. Loopback HTTP remains a local-only limitation; remote access
+needs a separate transport and identity design. No universal exactly-once
+execution guarantee is made. Release-security, hosted-CI, and production
+readiness remain separate gates.
+
+The approval detail view intentionally omits raw workflow input and opaque
+fingerprints because the coordinator has no schema-aware redaction contract for
+arbitrary handler payloads. Operators must review the trusted workflow
+submission/source separately; the UI alone does not explain the business
+meaning of every value being authorized.

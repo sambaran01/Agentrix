@@ -281,3 +281,12 @@ remain unauthenticated within the existing local-user trust boundary; the
 console is not a multi-user or hosted deployment. M5.1 is technically accepted
 locally. The Chroma release-security blocker, hosted CI verification, and
 production-readiness decision remain separate.
+
+
+### M7 local policy and approval boundary
+
+M7 adds immutable schema-v1 policy data to opt-in workflow definitions. A policy contains an explicit default and bounded exact-handler rules for `ALLOW`, `DENY`, or `REQUIRE_APPROVAL`; it is data-only and has no expression evaluator. The Rust coordinator validates the policy before PostgreSQL commit and resolves it from persisted handler/input data at claim and handler-start boundaries. No-policy workflows retain their legacy path.
+
+PostgreSQL owns the singleton local operator verifier, approval bindings, decisions, append-only approval transition history, and per-attempt authorization receipts. A protected step with no valid approved request stays in `WAITING_APPROVAL` without an active lease or handler attempt. A durable approval binds the workflow, step, stable operation key, handler, effective persisted input, and canonical policy identity/fingerprint. The handler-start transaction rechecks the current operation binding and fencing lease, then records the authorization receipt before the worker invokes code. Stale claims cannot pass lease/fence validation; stale approvals cannot match changed input.
+
+The console authenticates to operator-only approval APIs with a local bearer credential provisioned separately from worker credentials. The credential is shown once by the explicit setup command, stored in browser memory only, and never injected by the Vite proxy. PostgreSQL remains authoritative through coordinator and worker restarts. This is a single-operator local trust model, not hosted identity, multi-user RBAC, tenant isolation, or an OS sandbox. Approval does not assert that dispatch, completion, or an external effect occurred. M7 evidence is separate from release-security, hosted-CI, and production-readiness gates.

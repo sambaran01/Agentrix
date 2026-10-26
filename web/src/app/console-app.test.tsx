@@ -27,6 +27,7 @@ describe("console route registry", () => {
       "/",
       "/workflows",
       "/workflows/:workflowId",
+      "/approvals",
       "/workflows/new",
       "/workers",
       "/workers/:workerId",

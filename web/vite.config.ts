@@ -1,6 +1,8 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import type { ProxyOptions } from "vite";
+import { shouldForwardOperatorAuthorization } from "./src/security/operator-proxy.ts";
 
 function coordinatorTarget(): string {
   const configured = process.env.AGENTRIX_CONSOLE_COORDINATOR_URL;
@@ -28,11 +30,18 @@ function coordinatorTarget(): string {
   return parsed.origin;
 }
 
-const proxy = {
+const proxy: Record<string, ProxyOptions> = {
   "/api": {
     target: coordinatorTarget(),
     changeOrigin: false,
     rewrite: (path: string) => path.replace(/^\/api/, ""),
+    configure: (proxyServer) => {
+      proxyServer.on("proxyReq", (proxyRequest, request) => {
+        if (!shouldForwardOperatorAuthorization(request.method ?? "GET", request.url ?? "/")) {
+          proxyRequest.removeHeader("authorization");
+        }
+      });
+    },
   },
 };
 

@@ -37,6 +37,11 @@ const MAX_STEPS: usize = 256;
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_OFFSET: i64 = 1_000_000;
 const MAX_LEASE_MILLIS: i64 = 600_000;
+const MAX_APPROVAL_TTL_SECONDS: i64 = 86_400;
+const DEFAULT_APPROVAL_TTL_SECONDS: i64 = 1_800;
+
+const APPROVAL_RECORD_SELECT_FILTERED: &str = "SELECT a.id, a.workflow_run_id, w.name AS workflow_name, a.step_id, s.name AS step_name, s.handler_id, a.policy_id, a.policy_version, CASE WHEN a.status IN ('PENDING', 'APPROVED') AND a.expires_at <= clock_timestamp() THEN 'EXPIRED' ELSE a.status END AS status, a.version, a.expires_at, a.created_at, a.updated_at, a.decision_id, a.decision_action, a.actor_credential_id, a.decided_at FROM workflow_approvals a JOIN workflow_runs w ON w.id = a.workflow_run_id JOIN workflow_steps s ON s.id = a.step_id AND s.workflow_run_id = a.workflow_run_id WHERE ($1 = 'ALL' OR (CASE WHEN a.status IN ('PENDING', 'APPROVED') AND a.expires_at <= clock_timestamp() THEN 'EXPIRED' ELSE a.status END) = $1) ORDER BY a.created_at DESC, a.id DESC LIMIT $2 OFFSET $3";
+const APPROVAL_RECORD_SELECT_BY_ID: &str = "SELECT a.id, a.workflow_run_id, w.name AS workflow_name, a.step_id, s.name AS step_name, s.handler_id, a.policy_id, a.policy_version, CASE WHEN a.status IN ('PENDING', 'APPROVED') AND a.expires_at <= clock_timestamp() THEN 'EXPIRED' ELSE a.status END AS status, a.version, a.expires_at, a.created_at, a.updated_at, a.decision_id, a.decision_action, a.actor_credential_id, a.decided_at FROM workflow_approvals a JOIN workflow_runs w ON w.id = a.workflow_run_id JOIN workflow_steps s ON s.id = a.step_id AND s.workflow_run_id = a.workflow_run_id WHERE a.id = $1";
 
 #[derive(Clone)]
 struct RemoteClaimContext {
@@ -90,6 +95,60 @@ impl WorkflowRepository {
     pub async fn ping(&self) -> Result<(), PersistenceError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+
+    /// Explicit one-time setup: the INSERT and existence check are atomic so a
+    /// concurrent setup cannot replace the credential it just printed.
+    pub async fn provision_operator_authority(
+        &self,
+        credential_id: Uuid,
+        verifier: [u8; 32],
+    ) -> Result<i64, PersistenceError> {
+        let generation = query_scalar::<_, i64>(
+            "INSERT INTO local_operator_authority (singleton, credential_id, verifier, generation) VALUES (TRUE, $1, $2, 1) ON CONFLICT (singleton) DO NOTHING RETURNING generation",
+        )
+        .bind(credential_id)
+        .bind(verifier.to_vec())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::OperatorAuthorityExists)?;
+        Ok(generation)
+    }
+
+    /// Explicit rotation never provisions a missing authority record.
+    pub async fn rotate_operator_authority(
+        &self,
+        credential_id: Uuid,
+        verifier: [u8; 32],
+    ) -> Result<i64, PersistenceError> {
+        let generation = query_scalar::<_, i64>(
+            "UPDATE local_operator_authority SET credential_id = $1, verifier = $2, generation = generation + 1, updated_at = clock_timestamp() WHERE singleton = TRUE RETURNING generation",
+        )
+        .bind(credential_id)
+        .bind(verifier.to_vec())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::OperatorAuthorityMissing)?;
+        Ok(generation)
+    }
+
+    /// Returns only the active verifier and credential ID; callers must never
+    /// serialize or log this value.
+    pub async fn operator_authority(
+        &self,
+    ) -> Result<Option<(Uuid, [u8; 32], i64)>, PersistenceError> {
+        let row = query_as::<_, (Uuid, Vec<u8>, i64)>(
+            "SELECT credential_id, verifier, generation FROM local_operator_authority WHERE singleton = TRUE",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(credential_id, verifier, generation)| {
+            let verifier: [u8; 32] = verifier
+                .try_into()
+                .map_err(|_| PersistenceError::CorruptState)?;
+            Ok((credential_id, verifier, generation))
+        })
+        .transpose()
     }
 
     pub async fn apply_migrations(&self) -> Result<(), PersistenceError> {
@@ -197,14 +256,32 @@ impl WorkflowRepository {
             return Err(PersistenceError::PayloadTooLarge);
         }
 
+        let policy = graph.policy.as_ref();
+        if let Some(policy) = policy {
+            policy
+                .validate()
+                .map_err(|_| PersistenceError::InvalidPolicy)?;
+        }
+        let policy_json = policy
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| PersistenceError::InvalidPolicy)?;
+        if let Some(policy) = policy_json.as_ref() {
+            payload_bytes = payload_bytes.saturating_add(validate_json_size(policy)?);
+        }
+        if payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(PersistenceError::PayloadTooLarge);
+        }
+
         let mut transaction = self.pool.begin().await?;
         let created = query_as::<_, WorkflowRow>(
-            "INSERT INTO workflow_runs (id, name, status, input, execution_mode) VALUES ($1, $2, 'PENDING', $3, $4) RETURNING id, name, status, input, output, error_code, created_at, updated_at, completed_at, version",
+            "INSERT INTO workflow_runs (id, name, status, input, execution_mode, policy) VALUES ($1, $2, 'PENDING', $3, $4, $5) RETURNING id, name, status, input, output, error_code, created_at, updated_at, completed_at, version",
         )
         .bind(request.id.as_uuid())
         .bind(&request.name)
         .bind(&request.input)
         .bind(execution_mode)
+        .bind(policy_json)
         .fetch_one(&mut *transaction)
         .await?;
 
@@ -306,6 +383,484 @@ impl WorkflowRepository {
         .await?
         .ok_or(PersistenceError::NotFound)?;
         row.try_into()
+    }
+
+    pub async fn get_workflow_policy(
+        &self,
+        id: RunId,
+    ) -> Result<Option<crate::policy::WorkflowPolicy>, PersistenceError> {
+        let policy =
+            query_scalar::<_, Option<Value>>("SELECT policy FROM workflow_runs WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(PersistenceError::NotFound)?;
+        policy
+            .map(|value| {
+                let policy: crate::policy::WorkflowPolicy =
+                    serde_json::from_value(value).map_err(|_| PersistenceError::CorruptState)?;
+                policy
+                    .validate()
+                    .map_err(|_| PersistenceError::CorruptState)?;
+                Ok(policy)
+            })
+            .transpose()
+    }
+
+    pub async fn list_pending_approvals(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<super::models::ApprovalRecord>, PersistenceError> {
+        self.list_approvals("PENDING", limit, offset).await
+    }
+
+    pub async fn list_approvals(
+        &self,
+        status: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<super::models::ApprovalRecord>, PersistenceError> {
+        validate_approval_page(limit, offset)?;
+        if !matches!(
+            status,
+            "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED" | "SUPERSEDED" | "ALL"
+        ) {
+            return Err(PersistenceError::InvalidPagination);
+        }
+        self.expire_due_approvals().await?;
+        let rows = query_as::<_, super::models::ApprovalRecord>(APPROVAL_RECORD_SELECT_FILTERED)
+            .bind(status)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_approval(
+        &self,
+        approval_id: Uuid,
+    ) -> Result<super::models::ApprovalDetail, PersistenceError> {
+        self.expire_due_approvals().await?;
+        let approval = query_as::<_, super::models::ApprovalRecord>(APPROVAL_RECORD_SELECT_BY_ID)
+            .bind(approval_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(PersistenceError::ApprovalNotFound)?;
+        let workflow_id = RunId::from_uuid(approval.workflow_run_id);
+        let policy = self
+            .get_workflow_policy(workflow_id)
+            .await?
+            .ok_or(PersistenceError::CorruptState)?;
+        let events = query_as::<_, super::models::ApprovalEventRecord>(
+            "SELECT id, approval_id, event_type, from_status, to_status, actor_credential_id, decision_id, occurred_at, metadata FROM workflow_approval_events WHERE approval_id = $1 ORDER BY id LIMIT 100",
+        )
+        .bind(approval_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let execution = query_as::<_, ApprovalExecutionProjection>(
+            "SELECT w.status AS workflow_status, s.status AS step_status, COALESCE((SELECT a.handler_started_at IS NOT NULL FROM workflow_step_attempts a WHERE a.step_id = s.id ORDER BY a.attempt_number DESC LIMIT 1), FALSE) AS handler_dispatched, EXISTS(SELECT 1 FROM workflow_step_attempts a WHERE a.step_id = s.id AND a.handler_started_at IS NOT NULL) AS handler_ever_dispatched, (SELECT op.status FROM workflow_external_operations op WHERE op.step_id = s.id) AS external_operation_status FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id = w.id WHERE w.id = $1 AND s.id = $2",
+        )
+        .bind(approval.workflow_run_id)
+        .bind(approval.step_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::CorruptState)?;
+        Ok(super::models::ApprovalDetail {
+            approval,
+            policy,
+            events,
+            workflow_status: execution.workflow_status,
+            step_status: execution.step_status,
+            handler_dispatched: execution.handler_dispatched,
+            handler_ever_dispatched: execution.handler_ever_dispatched,
+            external_operation_status: execution.external_operation_status,
+        })
+    }
+
+    pub async fn list_workflow_approval_history(
+        &self,
+        workflow_id: RunId,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<super::models::ApprovalEventRecord>, PersistenceError> {
+        validate_approval_page(limit, offset)?;
+        let events = query_as::<_, super::models::ApprovalEventRecord>(
+            "SELECT e.id, e.approval_id, e.event_type, e.from_status, e.to_status, e.actor_credential_id, e.decision_id, e.occurred_at, e.metadata FROM workflow_approval_events e JOIN workflow_approvals a ON a.id = e.approval_id WHERE a.workflow_run_id = $1 ORDER BY e.id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(workflow_id.as_uuid())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(events)
+    }
+
+    pub async fn list_approval_history(
+        &self,
+        approval_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<super::models::ApprovalEventRecord>, PersistenceError> {
+        validate_approval_page(limit, offset)?;
+        let exists: bool =
+            query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_approvals WHERE id = $1)")
+                .bind(approval_id)
+                .fetch_one(&self.pool)
+                .await?;
+        if !exists {
+            return Err(PersistenceError::ApprovalNotFound);
+        }
+        self.expire_due_approvals().await?;
+        let events = query_as::<_, super::models::ApprovalEventRecord>(
+            "SELECT id, approval_id, event_type, from_status, to_status, actor_credential_id, decision_id, occurred_at, metadata FROM workflow_approval_events WHERE approval_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(approval_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(events)
+    }
+
+    /// Apply one authenticated operator decision. The supplied actor ID must
+    /// come from operator credential verification, not request content.
+    pub async fn decide_approval(
+        &self,
+        approval_id: Uuid,
+        decision_id: Uuid,
+        expected_version: i64,
+        action: super::models::ApprovalAction,
+        actor_credential_id: Uuid,
+        actor_generation: i64,
+    ) -> Result<super::models::ApprovalDecisionReceipt, PersistenceError> {
+        if expected_version <= 0 || actor_generation <= 0 {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        let decision_fingerprint = approval_decision_fingerprint(
+            approval_id,
+            decision_id,
+            expected_version,
+            action,
+            actor_generation,
+        );
+        let mut transaction = self.pool.begin().await?;
+        let identity = query_as::<_, (Uuid, Uuid)>(
+            "SELECT workflow_run_id, step_id FROM workflow_approvals WHERE id = $1",
+        )
+        .bind(approval_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(PersistenceError::ApprovalNotFound)?;
+        let workflow_id = identity.0;
+        let step_id = identity.1;
+
+        let workflow_status: String =
+            query_scalar("SELECT status FROM workflow_runs WHERE id = $1 FOR UPDATE")
+                .bind(workflow_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .ok_or(PersistenceError::ApprovalNotFound)?;
+        let current_operator: (Uuid, i64) = query_as(
+            "SELECT credential_id, generation FROM local_operator_authority WHERE singleton = TRUE FOR SHARE",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(PersistenceError::OperatorAuthorityMissing)?;
+        if current_operator.0 != actor_credential_id || current_operator.1 != actor_generation {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        let step_status: String = query_scalar(
+            "SELECT status FROM workflow_steps WHERE id = $1 AND workflow_run_id = $2 FOR UPDATE",
+        )
+        .bind(step_id)
+        .bind(workflow_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(PersistenceError::ApprovalNotFound)?;
+        let approval = query_as::<_, ApprovalDecisionRow>(
+            "SELECT status, version, expires_at <= clock_timestamp() AS expired, decision_id, decision_fingerprint, decision_action, policy_fingerprint, request_fingerprint, operation_key, policy_id, policy_version FROM workflow_approvals WHERE id = $1 FOR UPDATE",
+        )
+        .bind(approval_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(PersistenceError::ApprovalNotFound)?;
+
+        if approval.decision_id == Some(decision_id) {
+            let stored = approval
+                .decision_fingerprint
+                .as_deref()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or(PersistenceError::CorruptState)?;
+            if stored.ct_eq(&decision_fingerprint).unwrap_u8() == 1 {
+                let record = approval_record_in_transaction(&mut transaction, approval_id).await?;
+                transaction.commit().await?;
+                return Ok(super::models::ApprovalDecisionReceipt {
+                    approval: record,
+                    duplicate: true,
+                });
+            }
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        let reused_id: Option<Uuid> =
+            query_scalar("SELECT id FROM workflow_approvals WHERE decision_id = $1 AND id <> $2")
+                .bind(decision_id)
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if reused_id.is_some() {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        if approval.status != "PENDING" || approval.version != expected_version {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+
+        if approval.expired {
+            transition_approval_status(
+                &mut transaction,
+                approval_id,
+                "PENDING",
+                "EXPIRED",
+                None,
+                None,
+                json!({"reason":"approval_expired_before_decision"}),
+            )
+            .await?;
+            if step_status == "WAITING_APPROVAL"
+                && !matches!(
+                    workflow_status.as_str(),
+                    "COMPLETED" | "FAILED" | "CANCELLED"
+                )
+            {
+                sqlx::query("UPDATE workflow_steps SET status = 'PENDING', error_code = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 AND status = 'WAITING_APPROVAL'")
+                    .bind(step_id)
+                    .bind(workflow_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            transaction.commit().await?;
+            return Err(PersistenceError::ApprovalConflict);
+        }
+
+        let current = current_approval_binding(&mut transaction, workflow_id, step_id).await?;
+        let policy: crate::policy::WorkflowPolicy =
+            serde_json::from_value(current.policy.ok_or(PersistenceError::CorruptState)?)
+                .map_err(|_| PersistenceError::CorruptState)?;
+        policy
+            .validate()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        let effective_input = current.input.unwrap_or(Value::Null);
+        let current_fingerprint = crate::policy::operation_fingerprint(
+            workflow_id,
+            step_id,
+            current.operation_key,
+            current.handler_id.as_deref(),
+            &effective_input,
+            &policy,
+        )
+        .map_err(|_| PersistenceError::CorruptState)?;
+        let stored_fingerprint: [u8; 32] = approval
+            .request_fingerprint
+            .as_slice()
+            .try_into()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        let current_policy_fingerprint = policy
+            .fingerprint()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        let stored_policy_fingerprint: [u8; 32] = approval
+            .policy_fingerprint
+            .as_slice()
+            .try_into()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        if current_fingerprint.ct_eq(&stored_fingerprint).unwrap_u8() != 1
+            || current_policy_fingerprint
+                .ct_eq(&stored_policy_fingerprint)
+                .unwrap_u8()
+                != 1
+            || policy.policy_id != approval.policy_id
+            || i32::try_from(policy.version).ok() != Some(approval.policy_version)
+            || approval.operation_key != current.operation_key
+        {
+            transition_approval_status(
+                &mut transaction,
+                approval_id,
+                "PENDING",
+                "SUPERSEDED",
+                None,
+                None,
+                json!({"reason":"operation_binding_changed"}),
+            )
+            .await?;
+            if step_status == "WAITING_APPROVAL"
+                && !matches!(
+                    workflow_status.as_str(),
+                    "COMPLETED" | "FAILED" | "CANCELLED"
+                )
+            {
+                sqlx::query("UPDATE workflow_steps SET status = 'PENDING', error_code = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 AND status = 'WAITING_APPROVAL'")
+                    .bind(step_id)
+                    .bind(workflow_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            transaction.commit().await?;
+            return Err(PersistenceError::ApprovalConflict);
+        }
+
+        if matches!(
+            workflow_status.as_str(),
+            "COMPLETED" | "FAILED" | "CANCELLED"
+        ) || step_status != "WAITING_APPROVAL"
+        {
+            transition_approval_status(
+                &mut transaction,
+                approval_id,
+                "PENDING",
+                "SUPERSEDED",
+                None,
+                None,
+                json!({"reason":"workflow_or_step_no_longer_waiting"}),
+            )
+            .await?;
+            transaction.commit().await?;
+            return Err(PersistenceError::ApprovalConflict);
+        }
+
+        let next_status = action.status().as_str();
+        let updated = sqlx::query(
+            "UPDATE workflow_approvals SET status = $2, version = version + 1, updated_at = clock_timestamp(), decision_id = $3, decision_fingerprint = $4, decision_action = $5, actor_credential_id = $6, decided_at = clock_timestamp() WHERE id = $1 AND status = 'PENDING' AND version = $7",
+        )
+        .bind(approval_id)
+        .bind(next_status)
+        .bind(decision_id)
+        .bind(decision_fingerprint.to_vec())
+        .bind(action.as_str())
+        .bind(actor_credential_id)
+        .bind(expected_version)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        insert_approval_event(
+            &mut transaction,
+            approval_id,
+            next_status,
+            Some("PENDING"),
+            next_status,
+            Some(actor_credential_id),
+            Some(decision_id),
+            json!({"policy_id":approval.policy_id,"policy_version":approval.policy_version,"authority_generation":actor_generation}),
+        )
+        .await?;
+
+        if action == super::models::ApprovalAction::Approve {
+            sqlx::query("UPDATE workflow_steps SET status = 'PENDING', error_code = NULL, completed_at = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 AND status = 'WAITING_APPROVAL'")
+                .bind(step_id)
+                .bind(workflow_id)
+                .execute(&mut *transaction)
+                .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_execution_event(
+                &mut transaction,
+                ExecutionEvent {
+                    run_id: workflow_id,
+                    step_id: Some(step_id),
+                    sequence,
+                    event_type: "approval.granted",
+                    previous_status: Some("WAITING_APPROVAL"),
+                    new_status: Some("PENDING"),
+                    metadata: json!({"approval_id":approval_id,"policy_id":approval.policy_id,"policy_version":approval.policy_version}),
+                },
+            )
+            .await?;
+        } else {
+            sqlx::query("UPDATE workflow_steps SET status = 'FAILED', error_code = 'approval_rejected', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2 AND status = 'WAITING_APPROVAL'")
+                .bind(step_id)
+                .bind(workflow_id)
+                .execute(&mut *transaction)
+                .await?;
+            cancel_pending_steps(&mut transaction, workflow_id, "workflow_failed").await?;
+            sqlx::query("UPDATE workflow_runs SET status = 'FAILED', error_code = 'approval_rejected', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status IN ('PENDING', 'RUNNING')")
+                .bind(workflow_id)
+                .execute(&mut *transaction)
+                .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_execution_event(
+                &mut transaction,
+                ExecutionEvent {
+                    run_id: workflow_id,
+                    step_id: Some(step_id),
+                    sequence,
+                    event_type: "approval.rejected",
+                    previous_status: Some("WAITING_APPROVAL"),
+                    new_status: Some("FAILED"),
+                    metadata: json!({"approval_id":approval_id,"policy_id":approval.policy_id,"policy_version":approval.policy_version}),
+                },
+            )
+            .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_event(
+                &mut transaction,
+                workflow_id,
+                None,
+                sequence,
+                "workflow.failed",
+                Some(&workflow_status),
+                Some("FAILED"),
+            )
+            .await?;
+        }
+
+        let record = approval_record_in_transaction(&mut transaction, approval_id).await?;
+        transaction.commit().await?;
+        Ok(super::models::ApprovalDecisionReceipt {
+            approval: record,
+            duplicate: false,
+        })
+    }
+
+    async fn expire_due_approvals(&self) -> Result<(), PersistenceError> {
+        let mut transaction = self.pool.begin().await?;
+        let due = query_as::<_, ExpiredApprovalRow>(
+            "SELECT a.id, a.workflow_run_id, a.step_id, a.status, a.decision_id, a.actor_credential_id, s.status AS step_status, w.status AS workflow_status FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id = w.id JOIN workflow_approvals a ON a.workflow_run_id = w.id AND a.step_id = s.id WHERE a.status IN ('PENDING', 'APPROVED') AND a.expires_at <= clock_timestamp() ORDER BY w.id, s.id, a.id LIMIT 100 FOR UPDATE OF w, s, a",
+        )
+        .fetch_all(&mut *transaction)
+        .await?;
+        for row in due {
+            let old_status = row.status.as_str();
+            sqlx::query("UPDATE workflow_approvals SET status = 'EXPIRED', version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = $2")
+                .bind(row.id)
+                .bind(old_status)
+                .execute(&mut *transaction)
+                .await?;
+            insert_approval_event(
+                &mut transaction,
+                row.id,
+                "EXPIRED",
+                Some(old_status),
+                "EXPIRED",
+                row.actor_credential_id,
+                row.decision_id,
+                json!({"reason":"approval_ttl_elapsed"}),
+            )
+            .await?;
+            if old_status == "PENDING"
+                && row.step_status == "WAITING_APPROVAL"
+                && !matches!(
+                    row.workflow_status.as_str(),
+                    "COMPLETED" | "FAILED" | "CANCELLED"
+                )
+            {
+                sqlx::query("UPDATE workflow_steps SET status = 'PENDING', error_code = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = 'WAITING_APPROVAL'")
+                    .bind(row.step_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub async fn list_workflows(
@@ -959,9 +1514,9 @@ impl WorkflowRepository {
             return Ok(None);
         }
         let workflow_sql = if eligible_handler_ids.is_some() {
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'REMOTE' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+            "SELECT w.id, w.status, w.policy FROM workflow_runs w WHERE w.execution_mode = 'REMOTE' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
         } else {
-            "SELECT w.id, w.status FROM workflow_runs w WHERE w.execution_mode = 'LOCAL' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
+            "SELECT w.id, w.status, w.policy FROM workflow_runs w WHERE w.execution_mode = 'LOCAL' AND w.status IN ('PENDING', 'RUNNING') AND EXISTS (SELECT 1 FROM workflow_steps s WHERE s.workflow_run_id = w.id AND (s.status = 'PENDING' OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = w.id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp())) ORDER BY w.created_at, w.id LIMIT 1 FOR UPDATE OF w SKIP LOCKED"
         };
         let workflow_query = sqlx::query(workflow_sql);
         let workflow_query = if let Some(handler_ids) = &eligible_handler_ids {
@@ -976,6 +1531,7 @@ impl WorkflowRepository {
         };
         let workflow_id: Uuid = workflow.try_get("id")?;
         let workflow_status: String = workflow.try_get("status")?;
+        let policy_json: Option<Value> = workflow.try_get("policy")?;
 
         let candidate_sql = if eligible_handler_ids.is_some() {
             "SELECT s.id, s.ordinal, s.name, s.handler_id, s.status, s.input, s.fencing_token, s.current_attempt_id, s.retry_policy, s.operation_key, s.next_eligible_at FROM workflow_steps s WHERE s.workflow_run_id = $1 AND ((s.status = 'PENDING') OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= clock_timestamp()) OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= clock_timestamp()))) AND s.handler_id = ANY($2) AND NOT EXISTS (SELECT 1 FROM workflow_step_dependencies dependency JOIN workflow_steps prerequisite ON prerequisite.workflow_run_id = dependency.workflow_run_id AND prerequisite.id = dependency.depends_on_step_id WHERE dependency.workflow_run_id = s.workflow_run_id AND dependency.step_id = s.id AND prerequisite.status <> 'COMPLETED') AND NOT EXISTS (SELECT 1 FROM workflow_steps active WHERE active.workflow_run_id = s.workflow_run_id AND active.id <> s.id AND active.status = 'RUNNING' AND active.lease_expires_at > clock_timestamp()) ORDER BY s.ordinal LIMIT 1 FOR UPDATE OF s"
@@ -1222,13 +1778,44 @@ impl WorkflowRepository {
             .await?;
         }
 
+        if let Some(policy_value) = policy_json.as_ref() {
+            let policy: crate::policy::WorkflowPolicy =
+                serde_json::from_value(policy_value.clone())
+                    .map_err(|_| PersistenceError::CorruptState)?;
+            policy
+                .validate()
+                .map_err(|_| PersistenceError::CorruptState)?;
+            if !gate_claim_for_policy(
+                &mut transaction,
+                workflow_id,
+                WorkflowStatus::Running.as_str(),
+                &candidate,
+                &policy,
+            )
+            .await?
+            {
+                transaction.commit().await?;
+                return Ok(None);
+            }
+        }
+
         let attempt_number = query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM workflow_step_attempts WHERE step_id = $1",
         )
         .bind(candidate.id)
         .fetch_one(&mut *transaction)
         .await?;
-        if attempt_number > i64::from(retry_policy.max_attempts) {
+        let attempt_budget_used = if policy_json.is_some() {
+            query_scalar::<_, i64>(
+                "SELECT count(*) FROM workflow_step_attempts WHERE step_id = $1 AND handler_started_at IS NOT NULL",
+            )
+            .bind(candidate.id)
+            .fetch_one(&mut *transaction)
+            .await?
+        } else {
+            attempt_number.saturating_sub(1)
+        };
+        if attempt_budget_used >= i64::from(retry_policy.max_attempts) {
             let operation_status: Option<String> =
                 query_scalar("SELECT status FROM workflow_external_operations WHERE step_id = $1")
                     .bind(candidate.id)
@@ -1560,12 +2147,59 @@ impl WorkflowRepository {
                 .await?;
         }
         lock_valid_claim(&mut transaction, claim).await?;
-        let started = sqlx::query("UPDATE workflow_step_attempts SET handler_started_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING' AND handler_started_at IS NULL")
+        let authorization = validate_handler_authorization(&mut transaction, claim).await?;
+        if matches!(&authorization, HandlerAuthorization::Reparked) {
+            transaction.commit().await?;
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        let (
+            policy_fingerprint,
+            request_fingerprint,
+            approval_id,
+            policy_id,
+            policy_version,
+            decision,
+        ) = match authorization {
+            HandlerAuthorization::Unprotected => (None, None, None, None, None, None),
+            HandlerAuthorization::Authorized {
+                policy_fingerprint,
+                request_fingerprint,
+                approval_id,
+                policy_id,
+                policy_version,
+                decision,
+            } => (
+                Some(policy_fingerprint.to_vec()),
+                Some(request_fingerprint.to_vec()),
+                approval_id,
+                Some(policy_id),
+                Some(policy_version),
+                Some(decision),
+            ),
+            HandlerAuthorization::Reparked => unreachable!("handled above"),
+        };
+        let started = sqlx::query("UPDATE workflow_step_attempts SET handler_started_at = clock_timestamp(), authorization_policy_fingerprint = $2, authorization_request_fingerprint = $3, authorization_approval_id = $4 WHERE id = $1 AND status = 'RUNNING' AND handler_started_at IS NULL")
             .bind(claim.attempt_id)
+            .bind(policy_fingerprint)
+            .bind(request_fingerprint)
+            .bind(approval_id)
             .execute(&mut *transaction)
             .await?;
         if started.rows_affected() > 0 {
             let sequence = next_sequence(&mut transaction, claim.workflow_run_id.as_uuid()).await?;
+            let mut metadata = claim_event_metadata(claim);
+            if let Some(object) = metadata.as_object_mut() {
+                if let (Some(policy_id), Some(policy_version), Some(decision)) =
+                    (policy_id, policy_version, decision)
+                {
+                    object.insert("policy_id".to_owned(), Value::String(policy_id));
+                    object.insert("policy_version".to_owned(), json!(policy_version));
+                    object.insert("policy_decision".to_owned(), Value::String(decision));
+                }
+                if let Some(approval_id) = approval_id {
+                    object.insert("approval_id".to_owned(), json!(approval_id));
+                }
+            }
             insert_execution_event(
                 &mut transaction,
                 ExecutionEvent {
@@ -1575,7 +2209,7 @@ impl WorkflowRepository {
                     event_type: "step.handler_invocation_started",
                     previous_status: Some("RUNNING"),
                     new_status: Some("RUNNING"),
-                    metadata: claim_event_metadata(claim),
+                    metadata,
                 },
             )
             .await?;
@@ -1665,6 +2299,14 @@ impl WorkflowRepository {
         validate_error_code(Some(error_code))?;
         let mut transaction = self.pool.begin().await?;
         lock_valid_claim(&mut transaction, claim).await?;
+        ensure_authorized_attempt(
+            &mut transaction,
+            claim.workflow_run_id.as_uuid(),
+            claim.step_id.as_uuid(),
+            claim.attempt_id,
+            true,
+        )
+        .await?;
         let attempt = sqlx::query(
             "UPDATE workflow_step_attempts SET status = $2, completed_at = clock_timestamp(), error_code = $3 WHERE id = $1 AND status = 'RUNNING' AND worker_id = $4 AND fencing_token = $5",
         )
@@ -2370,6 +3012,17 @@ impl WorkflowRepository {
         if step.status != StepStatus::NeedsAttention.as_str() {
             return Err(PersistenceError::ExternalOperationConflict);
         }
+        if operation.operation_key != step.operation_key {
+            return Err(PersistenceError::ExternalOperationConflict);
+        }
+        ensure_authorized_attempt(
+            &mut transaction,
+            run_id.as_uuid(),
+            step_id.as_uuid(),
+            operation.last_attempt_id,
+            true,
+        )
+        .await?;
         let retry_policy: RetryPolicy = serde_json::from_value(step.retry_policy.clone())
             .map_err(|_| PersistenceError::CorruptState)?;
         let target_step_status = if status == ExternalOperationStatus::ConfirmedApplied {
@@ -2490,7 +3143,7 @@ impl WorkflowRepository {
             .map_err(|_| PersistenceError::InvalidTransition)?;
 
         let running_steps = query_as::<_, ClaimCandidateRow>(
-            "SELECT id, ordinal, name, handler_id, status, input, fencing_token, current_attempt_id, retry_policy, operation_key, next_eligible_at FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'NEEDS_ATTENTION') ORDER BY ordinal FOR UPDATE",
+            "SELECT id, ordinal, name, handler_id, status, input, fencing_token, current_attempt_id, retry_policy, operation_key, next_eligible_at FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'NEEDS_ATTENTION', 'WAITING_APPROVAL') ORDER BY ordinal FOR UPDATE",
         )
         .bind(run_id.as_uuid())
         .fetch_all(&mut *transaction)
@@ -2503,6 +3156,13 @@ impl WorkflowRepository {
             status
                 .transition_to(StepStatus::Cancelled)
                 .map_err(|_| PersistenceError::InvalidTransition)?;
+            supersede_unused_step_approvals(
+                &mut transaction,
+                run_id.as_uuid(),
+                step.id,
+                "workflow_cancelled",
+            )
+            .await?;
             if let Some(attempt_id) = step.current_attempt_id {
                 let handler_started: bool = query_scalar(
                     "SELECT handler_started_at IS NOT NULL FROM workflow_step_attempts WHERE id = $1 FOR UPDATE",
@@ -2701,6 +3361,352 @@ fn trace_completeness_from_evidence(
     }
 }
 
+async fn validate_handler_authorization(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &ClaimedStep,
+) -> Result<HandlerAuthorization, PersistenceError> {
+    use crate::policy::{PolicyDecision, WorkflowPolicy};
+
+    type HandlerStartReceiptRow = (
+        Option<DateTime<Utc>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Uuid>,
+    );
+    let started: Option<HandlerStartReceiptRow> = query_as(
+        "SELECT handler_started_at, authorization_policy_fingerprint, authorization_request_fingerprint, authorization_approval_id FROM workflow_step_attempts WHERE id = $1 AND status = 'RUNNING' FOR UPDATE",
+    )
+    .bind(claim.attempt_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let (handler_started_at, receipt_fingerprint, receipt_request_fingerprint, receipt_approval_id) =
+        started.ok_or(PersistenceError::LeaseLost)?;
+    let policy_json =
+        query_scalar::<_, Option<Value>>("SELECT policy FROM workflow_runs WHERE id = $1")
+            .bind(claim.workflow_run_id.as_uuid())
+            .fetch_one(&mut **transaction)
+            .await?;
+    let Some(policy_json) = policy_json else {
+        if handler_started_at.is_some() {
+            return Ok(HandlerAuthorization::Unprotected);
+        }
+        return Ok(HandlerAuthorization::Unprotected);
+    };
+    let policy: WorkflowPolicy =
+        serde_json::from_value(policy_json).map_err(|_| PersistenceError::CorruptState)?;
+    policy
+        .validate()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    if let Some(receipt) = receipt_fingerprint {
+        let receipt: [u8; 32] = receipt
+            .try_into()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        let expected = policy
+            .fingerprint()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        if receipt.ct_eq(&expected).unwrap_u8() != 1 {
+            return Err(PersistenceError::ApprovalConflict);
+        }
+        let request_fingerprint: [u8; 32] = receipt_request_fingerprint
+            .ok_or(PersistenceError::ApprovalConflict)?
+            .try_into()
+            .map_err(|_| PersistenceError::CorruptState)?;
+        return Ok(HandlerAuthorization::Authorized {
+            policy_fingerprint: expected,
+            request_fingerprint,
+            approval_id: receipt_approval_id,
+            policy_id: policy.policy_id,
+            policy_version: policy.version,
+            decision: if receipt_approval_id.is_some() {
+                "REQUIRE_APPROVAL".to_owned()
+            } else {
+                "ALLOW".to_owned()
+            },
+        });
+    }
+    if handler_started_at.is_some() {
+        return Err(PersistenceError::ApprovalConflict);
+    }
+
+    let current = current_approval_binding(
+        transaction,
+        claim.workflow_run_id.as_uuid(),
+        claim.step_id.as_uuid(),
+    )
+    .await?;
+    let effective_input = current.input.unwrap_or(Value::Null);
+    let operation_fingerprint = crate::policy::operation_fingerprint(
+        claim.workflow_run_id.as_uuid(),
+        claim.step_id.as_uuid(),
+        current.operation_key,
+        current.handler_id.as_deref(),
+        &effective_input,
+        &policy,
+    )
+    .map_err(|_| PersistenceError::CorruptState)?;
+    let policy_fingerprint = policy
+        .fingerprint()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    match policy.decision_for_handler(current.handler_id.as_deref()) {
+        PolicyDecision::Deny => Err(PersistenceError::ApprovalConflict),
+        PolicyDecision::Allow => Ok(HandlerAuthorization::Authorized {
+            policy_fingerprint,
+            request_fingerprint: operation_fingerprint,
+            approval_id: None,
+            policy_id: policy.policy_id,
+            policy_version: policy.version,
+            decision: "ALLOW".to_owned(),
+        }),
+        PolicyDecision::RequireApproval => {
+            let approval = query_as::<_, (Uuid, bool)>(
+                "SELECT id, expires_at > clock_timestamp() AS valid FROM workflow_approvals WHERE step_id = $1 AND request_fingerprint = $2 AND policy_fingerprint = $3 AND status = 'APPROVED' FOR UPDATE",
+            )
+            .bind(claim.step_id.as_uuid())
+            .bind(operation_fingerprint.to_vec())
+            .bind(policy_fingerprint.to_vec())
+            .fetch_optional(&mut **transaction)
+            .await?;
+            if let Some((approval_id, true)) = approval {
+                return Ok(HandlerAuthorization::Authorized {
+                    policy_fingerprint,
+                    request_fingerprint: operation_fingerprint,
+                    approval_id: Some(approval_id),
+                    policy_id: policy.policy_id,
+                    policy_version: policy.version,
+                    decision: "REQUIRE_APPROVAL".to_owned(),
+                });
+            }
+            repark_claim_for_approval(
+                transaction,
+                claim,
+                &policy,
+                operation_fingerprint,
+                policy_fingerprint,
+            )
+            .await?;
+            Ok(HandlerAuthorization::Reparked)
+        }
+    }
+}
+
+async fn repark_claim_for_approval(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &ClaimedStep,
+    policy: &crate::policy::WorkflowPolicy,
+    request_fingerprint: [u8; 32],
+    policy_fingerprint: [u8; 32],
+) -> Result<(), PersistenceError> {
+    let active = query_as::<_, ApprovalGateRow>(
+        "SELECT id, status, request_fingerprint, policy_fingerprint, expires_at <= clock_timestamp() AS expired FROM workflow_approvals WHERE step_id = $1 AND status IN ('PENDING', 'APPROVED') ORDER BY created_at, id FOR UPDATE",
+    )
+    .bind(claim.step_id.as_uuid())
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut matching_pending = false;
+    for approval in active {
+        let matches = approval.request_fingerprint.as_slice() == request_fingerprint
+            && approval.policy_fingerprint.as_slice() == policy_fingerprint;
+        if matches && !approval.expired && approval.status == "PENDING" {
+            matching_pending = true;
+            continue;
+        }
+        let status = if approval.expired {
+            "EXPIRED"
+        } else {
+            "SUPERSEDED"
+        };
+        transition_approval_status(
+            transaction,
+            approval.id,
+            &approval.status,
+            status,
+            None,
+            None,
+            json!({"reason":if approval.expired {"approval_ttl_elapsed"} else {"operation_binding_changed"}}),
+        )
+        .await?;
+    }
+    if !matching_pending {
+        let approval_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO workflow_approvals (id, workflow_run_id, step_id, operation_key, policy_id, policy_version, policy_fingerprint, request_fingerprint, status, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', clock_timestamp() + ($9 * INTERVAL '1 second'))")
+            .bind(approval_id)
+            .bind(claim.workflow_run_id.as_uuid())
+            .bind(claim.step_id.as_uuid())
+            .bind(claim.operation_key)
+            .bind(&policy.policy_id)
+            .bind(i32::try_from(policy.version).map_err(|_| PersistenceError::InvalidPolicy)?)
+            .bind(policy_fingerprint.to_vec())
+            .bind(request_fingerprint.to_vec())
+            .bind(validate_approval_ttl_seconds(DEFAULT_APPROVAL_TTL_SECONDS)?)
+            .execute(&mut **transaction)
+            .await?;
+        insert_approval_event(
+            transaction,
+            approval_id,
+            "REQUESTED",
+            None,
+            "PENDING",
+            None,
+            None,
+            json!({"policy_id":policy.policy_id,"policy_version":policy.version}),
+        )
+        .await?;
+    }
+    AttemptStatus::Running
+        .transition_to(AttemptStatus::Abandoned)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    sqlx::query("UPDATE workflow_step_attempts SET status = 'ABANDONED', outcome_category = 'NOT_INVOKED', retry_decision = 'NOT_RETRYABLE', lease_lost_at = clock_timestamp(), completed_at = clock_timestamp(), error_code = 'approval_expired' WHERE id = $1 AND status = 'RUNNING' AND handler_started_at IS NULL")
+        .bind(claim.attempt_id)
+        .execute(&mut **transaction)
+        .await?;
+    StepStatus::Running
+        .transition_to(StepStatus::WaitingApproval)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    sqlx::query("UPDATE workflow_steps SET status = 'WAITING_APPROVAL', error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1 AND workflow_run_id = $2 AND status = 'RUNNING'")
+        .bind(claim.step_id.as_uuid())
+        .bind(claim.workflow_run_id.as_uuid())
+        .execute(&mut **transaction)
+        .await?;
+    let sequence = next_sequence(transaction, claim.workflow_run_id.as_uuid()).await?;
+    insert_execution_event(
+        transaction,
+        ExecutionEvent {
+            run_id: claim.workflow_run_id.as_uuid(),
+            step_id: Some(claim.step_id.as_uuid()),
+            sequence,
+            event_type: "step.waiting_for_approval",
+            previous_status: Some("RUNNING"),
+            new_status: Some("WAITING_APPROVAL"),
+            metadata: json!({"policy_id":policy.policy_id,"policy_version":policy.version,"reason":"approval_expired_before_handler_start"}),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+enum HandlerAuthorization {
+    Unprotected,
+    Authorized {
+        policy_fingerprint: [u8; 32],
+        request_fingerprint: [u8; 32],
+        approval_id: Option<Uuid>,
+        policy_id: String,
+        policy_version: u32,
+        decision: String,
+    },
+    Reparked,
+}
+
+async fn ensure_authorized_attempt(
+    transaction: &mut Transaction<'_, Postgres>,
+    workflow_id: Uuid,
+    step_id: Uuid,
+    attempt_id: Uuid,
+    require_started: bool,
+) -> Result<(), PersistenceError> {
+    use crate::policy::{PolicyDecision, WorkflowPolicy};
+
+    let attempt = query_as::<
+        _,
+        (
+            Option<DateTime<Utc>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Uuid>,
+        ),
+    >(
+        "SELECT handler_started_at, authorization_policy_fingerprint, authorization_request_fingerprint, authorization_approval_id FROM workflow_step_attempts WHERE id = $1 AND workflow_run_id = $2 AND step_id = $3",
+    )
+    .bind(attempt_id)
+    .bind(workflow_id)
+    .bind(step_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(PersistenceError::LeaseLost)?;
+    let (handler_started_at, receipt, request_receipt, approval_id) = attempt;
+    let policy_json =
+        query_scalar::<_, Option<Value>>("SELECT policy FROM workflow_runs WHERE id = $1")
+            .bind(workflow_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    let Some(policy_json) = policy_json else {
+        return Ok(());
+    };
+    if handler_started_at.is_none() {
+        return if require_started {
+            Err(PersistenceError::ApprovalConflict)
+        } else {
+            Ok(())
+        };
+    }
+    let receipt = receipt.ok_or(PersistenceError::ApprovalConflict)?;
+    let receipt: [u8; 32] = receipt
+        .try_into()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    let policy: WorkflowPolicy =
+        serde_json::from_value(policy_json).map_err(|_| PersistenceError::CorruptState)?;
+    policy
+        .validate()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    let policy_fingerprint = policy
+        .fingerprint()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    if receipt.ct_eq(&policy_fingerprint).unwrap_u8() != 1 {
+        return Err(PersistenceError::ApprovalConflict);
+    }
+    let binding = current_approval_binding(transaction, workflow_id, step_id).await?;
+    let effective_input = binding.input.unwrap_or(Value::Null);
+    let request_fingerprint = crate::policy::operation_fingerprint(
+        workflow_id,
+        step_id,
+        binding.operation_key,
+        binding.handler_id.as_deref(),
+        &effective_input,
+        &policy,
+    )
+    .map_err(|_| PersistenceError::CorruptState)?;
+    let request_receipt: [u8; 32] = request_receipt
+        .ok_or(PersistenceError::ApprovalConflict)?
+        .try_into()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    if request_receipt.ct_eq(&request_fingerprint).unwrap_u8() != 1 {
+        return Err(PersistenceError::ApprovalConflict);
+    }
+    match policy.decision_for_handler(binding.handler_id.as_deref()) {
+        PolicyDecision::Deny => Err(PersistenceError::ApprovalConflict),
+        PolicyDecision::Allow if approval_id.is_none() => Ok(()),
+        PolicyDecision::RequireApproval => {
+            let Some(approval_id) = approval_id else {
+                return Err(PersistenceError::ApprovalConflict);
+            };
+            // A durable immutable attempt receipt records that this specific
+            // handler start was authorized. Expiration after that start does
+            // not cancel an already-running invocation; no expired request can
+            // pass the start-time gate that writes this receipt.
+            let authorized: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM workflow_approvals a WHERE a.id = $1 AND a.workflow_run_id = $2 AND a.step_id = $3 AND a.operation_key = $4 AND a.policy_id = $5 AND a.policy_version = $6 AND a.policy_fingerprint = $7 AND a.request_fingerprint = $8 AND a.decision_action = 'APPROVE' AND a.decided_at <= $9 AND a.expires_at >= $9 AND EXISTS (SELECT 1 FROM workflow_approval_events e WHERE e.approval_id = a.id AND e.event_type = 'APPROVED' AND e.actor_credential_id = a.actor_credential_id AND e.occurred_at <= $9))",
+            )
+            .bind(approval_id)
+            .bind(workflow_id)
+            .bind(step_id)
+            .bind(binding.operation_key)
+            .bind(&policy.policy_id)
+            .bind(i32::try_from(policy.version).map_err(|_| PersistenceError::InvalidPolicy)?)
+            .bind(policy_fingerprint.to_vec())
+            .bind(request_fingerprint.to_vec())
+            .bind(handler_started_at)
+            .fetch_one(&mut **transaction)
+            .await?;
+            if authorized {
+                Ok(())
+            } else {
+                Err(PersistenceError::ApprovalConflict)
+            }
+        }
+        PolicyDecision::Allow => Err(PersistenceError::ApprovalConflict),
+    }
+}
+
 async fn lock_valid_claim(
     transaction: &mut Transaction<'_, Postgres>,
     claim: &ClaimedStep,
@@ -2730,7 +3736,366 @@ async fn lock_valid_claim(
     {
         return Err(PersistenceError::LeaseLost);
     }
+    ensure_authorized_attempt(
+        transaction,
+        claim.workflow_run_id.as_uuid(),
+        claim.step_id.as_uuid(),
+        claim.attempt_id,
+        false,
+    )
+    .await?;
     Ok(())
+}
+
+async fn approval_record_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+) -> Result<super::models::ApprovalRecord, PersistenceError> {
+    query_as::<_, super::models::ApprovalRecord>(APPROVAL_RECORD_SELECT_BY_ID)
+        .bind(approval_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(PersistenceError::ApprovalNotFound)
+}
+
+async fn current_approval_binding(
+    transaction: &mut Transaction<'_, Postgres>,
+    workflow_id: Uuid,
+    step_id: Uuid,
+) -> Result<CurrentApprovalBinding, PersistenceError> {
+    query_as::<_, CurrentApprovalBinding>(
+        "SELECT w.policy, s.input, s.handler_id, s.operation_key FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id = w.id WHERE w.id = $1 AND s.id = $2",
+    )
+    .bind(workflow_id)
+    .bind(step_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(PersistenceError::ApprovalNotFound)
+}
+
+async fn gate_claim_for_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+    workflow_id: Uuid,
+    workflow_status: &str,
+    candidate: &ClaimCandidateRow,
+    policy: &crate::policy::WorkflowPolicy,
+) -> Result<bool, PersistenceError> {
+    use crate::policy::PolicyDecision;
+
+    let decision = policy.decision_for_handler(candidate.handler_id.as_deref());
+    if decision == PolicyDecision::Deny {
+        fail_policy_denied(transaction, workflow_id, candidate, workflow_status, policy).await?;
+        return Ok(false);
+    }
+    if decision == PolicyDecision::Allow {
+        return Ok(true);
+    }
+
+    let effective_input = candidate.input.clone().unwrap_or(Value::Null);
+    let policy_fingerprint = policy
+        .fingerprint()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    let request_fingerprint = crate::policy::operation_fingerprint(
+        workflow_id,
+        candidate.id,
+        candidate.operation_key,
+        candidate.handler_id.as_deref(),
+        &effective_input,
+        policy,
+    )
+    .map_err(|_| PersistenceError::CorruptState)?;
+    let existing = query_as::<_, ApprovalGateRow>(
+        "SELECT id, status, request_fingerprint, policy_fingerprint, expires_at <= clock_timestamp() AS expired FROM workflow_approvals WHERE step_id = $1 AND status IN ('PENDING', 'APPROVED') ORDER BY created_at, id FOR UPDATE",
+    )
+    .bind(candidate.id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut matching_pending = false;
+    let mut matching_approved = false;
+    for approval in existing {
+        let matches = approval.request_fingerprint.as_slice() == request_fingerprint
+            && approval.policy_fingerprint.as_slice() == policy_fingerprint;
+        if matches && !approval.expired {
+            if approval.status == "PENDING" {
+                matching_pending = true;
+            } else if approval.status == "APPROVED" {
+                matching_approved = true;
+            }
+            continue;
+        }
+        let next = if approval.expired {
+            "EXPIRED"
+        } else {
+            "SUPERSEDED"
+        };
+        transition_approval_status(
+            transaction,
+            approval.id,
+            &approval.status,
+            next,
+            None,
+            None,
+            json!({"reason":if approval.expired {"approval_ttl_elapsed"} else {"operation_binding_changed"}}),
+        )
+        .await?;
+    }
+    if matching_approved {
+        return Ok(true);
+    }
+
+    if !matching_pending {
+        let approval_id = Uuid::new_v4();
+        let ttl = validate_approval_ttl_seconds(DEFAULT_APPROVAL_TTL_SECONDS)?;
+        sqlx::query("INSERT INTO workflow_approvals (id, workflow_run_id, step_id, operation_key, policy_id, policy_version, policy_fingerprint, request_fingerprint, status, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', clock_timestamp() + ($9 * INTERVAL '1 second'))")
+            .bind(approval_id)
+            .bind(workflow_id)
+            .bind(candidate.id)
+            .bind(candidate.operation_key)
+            .bind(&policy.policy_id)
+            .bind(i32::try_from(policy.version).map_err(|_| PersistenceError::InvalidPolicy)?)
+            .bind(policy_fingerprint.to_vec())
+            .bind(request_fingerprint.to_vec())
+            .bind(ttl)
+            .execute(&mut **transaction)
+            .await?;
+        insert_approval_event(
+            transaction,
+            approval_id,
+            "REQUESTED",
+            None,
+            "PENDING",
+            None,
+            None,
+            json!({"policy_id":policy.policy_id,"policy_version":policy.version}),
+        )
+        .await?;
+    }
+
+    let previous_status: StepStatus = candidate
+        .status
+        .parse()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    previous_status
+        .transition_to(StepStatus::WaitingApproval)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    sqlx::query("UPDATE workflow_steps SET status = 'WAITING_APPROVAL', error_code = NULL, next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1 AND workflow_run_id = $2")
+        .bind(candidate.id)
+        .bind(workflow_id)
+        .execute(&mut **transaction)
+        .await?;
+    let sequence = next_sequence(transaction, workflow_id).await?;
+    insert_execution_event(
+        transaction,
+        ExecutionEvent {
+            run_id: workflow_id,
+            step_id: Some(candidate.id),
+            sequence,
+            event_type: "step.waiting_for_approval",
+            previous_status: Some(previous_status.as_str()),
+            new_status: Some(StepStatus::WaitingApproval.as_str()),
+            metadata: json!({"policy_id":policy.policy_id,"policy_version":policy.version}),
+        },
+    )
+    .await?;
+    let _ = workflow_status;
+    Ok(false)
+}
+
+async fn fail_policy_denied(
+    transaction: &mut Transaction<'_, Postgres>,
+    workflow_id: Uuid,
+    candidate: &ClaimCandidateRow,
+    workflow_status: &str,
+    policy: &crate::policy::WorkflowPolicy,
+) -> Result<(), PersistenceError> {
+    let previous_status: StepStatus = candidate
+        .status
+        .parse()
+        .map_err(|_| PersistenceError::CorruptState)?;
+    previous_status
+        .transition_to(StepStatus::Failed)
+        .map_err(|_| PersistenceError::InvalidTransition)?;
+    sqlx::query("UPDATE workflow_steps SET status = 'FAILED', error_code = 'policy_denied', next_eligible_at = NULL, lease_owner = NULL, lease_expires_at = NULL, current_attempt_id = NULL, heartbeat_at = NULL, fencing_token = fencing_token + 1, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND workflow_run_id = $2")
+        .bind(candidate.id)
+        .bind(workflow_id)
+        .execute(&mut **transaction)
+        .await?;
+    let sequence = next_sequence(transaction, workflow_id).await?;
+    insert_execution_event(
+        transaction,
+        ExecutionEvent {
+            run_id: workflow_id,
+            step_id: Some(candidate.id),
+            sequence,
+            event_type: "policy.denied",
+            previous_status: Some(previous_status.as_str()),
+            new_status: Some("FAILED"),
+            metadata: json!({"policy_id":policy.policy_id,"policy_version":policy.version,"decision":"DENY"}),
+        },
+    )
+    .await?;
+    cancel_pending_steps(transaction, workflow_id, "workflow_failed").await?;
+    sqlx::query("UPDATE workflow_runs SET status = 'FAILED', error_code = 'policy_denied', version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1 AND status = 'RUNNING'")
+        .bind(workflow_id)
+        .execute(&mut **transaction)
+        .await?;
+    let sequence = next_sequence(transaction, workflow_id).await?;
+    insert_event(
+        transaction,
+        workflow_id,
+        None,
+        sequence,
+        "workflow.failed",
+        Some(workflow_status),
+        Some("FAILED"),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn transition_approval_status(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+    expected_status: &str,
+    status: &str,
+    actor_credential_id: Option<Uuid>,
+    decision_id: Option<Uuid>,
+    metadata: Value,
+) -> Result<(), PersistenceError> {
+    let changed = sqlx::query(
+        "UPDATE workflow_approvals SET status = $3, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = $2",
+    )
+    .bind(approval_id)
+    .bind(expected_status)
+    .bind(status)
+    .execute(&mut **transaction)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(PersistenceError::ApprovalConflict);
+    }
+    insert_approval_event(
+        transaction,
+        approval_id,
+        status,
+        Some(expected_status),
+        status,
+        actor_credential_id,
+        decision_id,
+        metadata,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_approval_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    approval_id: Uuid,
+    event_type: &str,
+    from_status: Option<&str>,
+    to_status: &str,
+    actor_credential_id: Option<Uuid>,
+    decision_id: Option<Uuid>,
+    metadata: Value,
+) -> Result<(), PersistenceError> {
+    sqlx::query("INSERT INTO workflow_approval_events (approval_id, event_type, from_status, to_status, actor_credential_id, decision_id, metadata) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        .bind(approval_id)
+        .bind(event_type)
+        .bind(from_status)
+        .bind(to_status)
+        .bind(actor_credential_id)
+        .bind(decision_id)
+        .bind(metadata)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+fn approval_decision_fingerprint(
+    approval_id: Uuid,
+    decision_id: Uuid,
+    expected_version: i64,
+    action: super::models::ApprovalAction,
+    actor_generation: i64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"agentrix:approval-decision:v1\0");
+    hasher.update(approval_id.as_bytes());
+    hasher.update(decision_id.as_bytes());
+    hasher.update(expected_version.to_be_bytes());
+    hasher.update(action.as_str().as_bytes());
+    hasher.update(actor_generation.to_be_bytes());
+    hasher.finalize().into()
+}
+
+fn validate_approval_page(limit: i64, offset: i64) -> Result<(), PersistenceError> {
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) || !(0..=MAX_OFFSET).contains(&offset) {
+        Err(PersistenceError::InvalidPagination)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_approval_ttl_seconds(value: i64) -> Result<i64, PersistenceError> {
+    if !(60..=MAX_APPROVAL_TTL_SECONDS).contains(&value) {
+        Err(PersistenceError::InvalidPagination)
+    } else {
+        Ok(value)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ApprovalGateRow {
+    id: Uuid,
+    status: String,
+    request_fingerprint: Vec<u8>,
+    policy_fingerprint: Vec<u8>,
+    expired: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ApprovalDecisionRow {
+    status: String,
+    version: i64,
+    expired: bool,
+    decision_id: Option<Uuid>,
+    decision_fingerprint: Option<Vec<u8>>,
+    #[allow(dead_code)]
+    decision_action: Option<String>,
+    policy_fingerprint: Vec<u8>,
+    request_fingerprint: Vec<u8>,
+    operation_key: Uuid,
+    policy_id: String,
+    policy_version: i32,
+}
+
+#[derive(sqlx::FromRow)]
+struct ExpiredApprovalRow {
+    id: Uuid,
+    #[allow(dead_code)]
+    workflow_run_id: Uuid,
+    step_id: Uuid,
+    status: String,
+    decision_id: Option<Uuid>,
+    actor_credential_id: Option<Uuid>,
+    step_status: String,
+    workflow_status: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct CurrentApprovalBinding {
+    policy: Option<Value>,
+    input: Option<Value>,
+    handler_id: Option<String>,
+    operation_key: Uuid,
+}
+
+#[derive(sqlx::FromRow)]
+struct ApprovalExecutionProjection {
+    workflow_status: String,
+    step_status: String,
+    handler_dispatched: bool,
+    handler_ever_dispatched: bool,
+    external_operation_status: Option<String>,
 }
 
 async fn complete_step_in_transaction(
@@ -2739,6 +4104,14 @@ async fn complete_step_in_transaction(
     output: Value,
 ) -> Result<StepRow, PersistenceError> {
     lock_valid_claim(transaction, claim).await?;
+    ensure_authorized_attempt(
+        transaction,
+        claim.workflow_run_id.as_uuid(),
+        claim.step_id.as_uuid(),
+        claim.attempt_id,
+        true,
+    )
+    .await?;
     let operation = sqlx::query(
         "SELECT status FROM workflow_external_operations WHERE step_id = $1 FOR UPDATE",
     )
@@ -3022,7 +4395,7 @@ async fn cancel_pending_steps(
     reason: &str,
 ) -> Result<(), PersistenceError> {
     let pending_steps = query_as::<_, StepRow>(
-        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RETRY_WAIT') ORDER BY ordinal FOR UPDATE",
+        "SELECT id, workflow_run_id, ordinal, name, handler_id, status, input, output, error_code, created_at, updated_at, completed_at, version, retry_policy, next_eligible_at, operation_key FROM workflow_steps WHERE workflow_run_id = $1 AND status IN ('PENDING', 'RETRY_WAIT', 'WAITING_APPROVAL') ORDER BY ordinal FOR UPDATE",
     )
     .bind(run_id)
     .fetch_all(&mut **transaction)
@@ -3035,6 +4408,7 @@ async fn cancel_pending_steps(
         previous_status
             .transition_to(StepStatus::Cancelled)
             .map_err(|_| PersistenceError::InvalidTransition)?;
+        supersede_unused_step_approvals(transaction, run_id, step.id, reason).await?;
         sqlx::query(
             "UPDATE workflow_steps SET status = 'CANCELLED', error_code = $2, next_eligible_at = NULL, version = version + 1, updated_at = clock_timestamp(), completed_at = clock_timestamp() WHERE id = $1",
         )
@@ -3054,6 +4428,34 @@ async fn cancel_pending_steps(
                 new_status: Some("CANCELLED"),
                 metadata: json!({"reason": reason}),
             },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn supersede_unused_step_approvals(
+    transaction: &mut Transaction<'_, Postgres>,
+    workflow_id: Uuid,
+    step_id: Uuid,
+    reason: &str,
+) -> Result<(), PersistenceError> {
+    let rows = query_as::<_, (Uuid, String, Option<Uuid>)>(
+        "SELECT a.id, a.status, a.decision_id FROM workflow_approvals a WHERE a.workflow_run_id = $1 AND a.step_id = $2 AND a.status IN ('PENDING', 'APPROVED') AND NOT EXISTS (SELECT 1 FROM workflow_step_attempts attempt WHERE attempt.step_id = a.step_id AND attempt.authorization_approval_id = a.id AND attempt.handler_started_at IS NOT NULL) ORDER BY a.created_at, a.id FOR UPDATE",
+    )
+    .bind(workflow_id)
+    .bind(step_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    for (approval_id, status, decision_id) in rows {
+        transition_approval_status(
+            transaction,
+            approval_id,
+            &status,
+            "SUPERSEDED",
+            None,
+            decision_id,
+            json!({"reason":reason}),
         )
         .await?;
     }

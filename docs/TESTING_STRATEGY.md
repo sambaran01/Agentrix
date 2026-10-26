@@ -554,3 +554,12 @@ wait and result-submission latency; zero or a guessed duration is incorrect.
 The UI must not display a cost estimate without persisted token usage and a
 versioned price source. The Chroma advisories remain a separate release
 security blocker even when the functional tests pass.
+
+
+## M7 policy and durable-approval acceptance
+
+M7 requires unit/API tests for strict versioned policy parsing, exact-match/default precedence, malformed policy rejection, canonical fingerprints, protected workflow authentication, actor-field rejection, missing/invalid credential handling, safe errors, response cache controls, bounded pages, duplicate decisions, conflicting decisions, and route contracts. Python tests must prove no-policy wire compatibility, versioned policy validation, and separation of operator and worker credentials. Frontend tests must prove memory-only credential handling, server-backed state after reconnect, stage distinctions, approval/rejection interaction, and no credential persistence or automatic decision retry.
+
+The PostgreSQL integration suite must verify request/decision/event atomicity; concurrent approve/reject produces one winner; expiry and changed-input superseding; pending cancellation; `WAITING_APPROVAL` allocates no attempt; an authorized handler-start receipt is immutable; a stale lease/fence cannot start; coordinator and worker restart do not bypass the gate; and protected external-operation records require an authorized start. Run against disposable loopback PostgreSQL/pgvector. Do not use or modify the host PostgreSQL service.
+
+Real-process acceptance must use the actual coordinator, independent worker processes, real persisted approvals, a provider invocation counter, and browser data read from PostgreSQL. Cover pending/no approval, valid approve, reject, expiry, missing and invalid credentials, duplicate and concurrent decisions, coordinator/worker restart, changed payload, stale generation/fence, pending cancellation, unprotected compatibility, protected effect idempotency/reconciliation, and browser disconnect/reconnect. Record approval transitions and provider invocation counts. A passing component mock or compile check is not real-process evidence. M6 1,000-workflow profiles are not repeated unless an execution-critical path or measured requirement makes them necessary; targeted dispatch/recovery regressions are mandatory.

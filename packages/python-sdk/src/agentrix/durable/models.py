@@ -38,6 +38,7 @@ class WorkflowStatus(StrEnum):
 
 class StepStatus(StrEnum):
     PENDING = "PENDING"
+    WAITING_APPROVAL = "WAITING_APPROVAL"
     RUNNING = "RUNNING"
     RETRY_WAIT = "RETRY_WAIT"
     NEEDS_ATTENTION = "NEEDS_ATTENTION"
@@ -98,6 +99,48 @@ class ExternalOperationStatus(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class DurablePolicyDecision(StrEnum):
+    ALLOW = "ALLOW"
+    DENY = "DENY"
+    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
+
+
+class DurablePolicyRule(BaseModel):
+    """One exact registered handler match; policy expressions are not supported."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    handler_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$",
+    )
+    decision: DurablePolicyDecision
+
+
+class DurableWorkflowPolicy(BaseModel):
+    """Immutable versioned data policy for a submitted Rust-handler workflow."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    schema_version: Literal[1] = 1
+    policy_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$",
+    )
+    version: int = Field(ge=1, le=2_147_483_647)
+    default_decision: DurablePolicyDecision
+    rules: list[DurablePolicyRule] = Field(default_factory=list, max_length=128)
+
+    @model_validator(mode="after")
+    def rules_have_unique_handlers(self) -> "DurableWorkflowPolicy":
+        handler_ids = [rule.handler_id for rule in self.rules]
+        if len(handler_ids) != len(set(handler_ids)):
+            raise ValueError("policy rules must not contain duplicate handler IDs")
+        return self
+
+
 class DurableRetryPolicy(DurableModel):
     max_attempts: int = Field(default=3, ge=1, le=10)
     initial_delay_ms: int = Field(default=1000, ge=50, le=300_000)
@@ -150,6 +193,16 @@ class DurableWorkflowInput(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     input: JsonValue = Field(default_factory=dict)
     steps: list[DurableStepInput] = Field(min_length=1, max_length=256)
+    policy: DurableWorkflowPolicy | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_policy(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        if "policy" not in self.model_fields_set:
+            data.pop("policy", None)
+        return data
 
     @model_validator(mode="after")
     def validate_dependencies(self) -> "DurableWorkflowInput":

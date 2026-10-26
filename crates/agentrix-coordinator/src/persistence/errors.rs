@@ -52,6 +52,16 @@ pub enum PersistenceError {
     ExternalOperationNotFound,
     #[error("external operation state conflicts with the requested update")]
     ExternalOperationConflict,
+    #[error("approval request was not found")]
+    ApprovalNotFound,
+    #[error("approval request conflicts with the current state or binding")]
+    ApprovalConflict,
+    #[error("local operator authority is already configured")]
+    OperatorAuthorityExists,
+    #[error("local operator authority is not configured")]
+    OperatorAuthorityMissing,
+    #[error("policy data is invalid or unsupported")]
+    InvalidPolicy,
     #[error("persisted state contains an unsupported status")]
     CorruptState,
 }
@@ -67,6 +77,8 @@ impl From<sqlx::Error> for PersistenceError {
                 Some("workflow_diagnostic_span_attempt_sequence_unique") => {
                     Self::DiagnosticConflict
                 }
+                Some("workflow_approvals_decision_id_unique")
+                | Some("workflow_approvals_active_binding_unique") => Self::ApprovalConflict,
                 _ => Self::Database,
             };
         }

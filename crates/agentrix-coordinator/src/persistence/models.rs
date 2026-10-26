@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::FromRow;
 use std::{collections::HashMap, fmt};
 use uuid::Uuid;
 
+use crate::policy::WorkflowPolicy;
 use agentrix_core::{
     RunId, StepId, WorkerId,
     retry::{AttemptOutcomeCategory, ExternalOperationStatus, RetryDecision, RetryPolicy},
@@ -35,6 +36,7 @@ pub struct WorkflowCreate {
 pub struct WorkflowGraphCreate {
     pub(super) workflow: WorkflowCreate,
     pub(super) dependencies: Vec<(StepId, StepId)>,
+    pub(super) policy: Option<WorkflowPolicy>,
 }
 
 impl WorkflowGraphCreate {
@@ -62,7 +64,18 @@ impl WorkflowGraphCreate {
         Ok(Self {
             workflow,
             dependencies,
+            policy: None,
         })
+    }
+
+    /// Attach an immutable validated policy snapshot to this workflow.
+    pub fn with_policy(
+        mut self,
+        policy: WorkflowPolicy,
+    ) -> Result<Self, crate::policy::PolicyError> {
+        policy.validate()?;
+        self.policy = Some(policy);
+        Ok(self)
     }
 
     pub(super) fn legacy_chain(workflow: WorkflowCreate) -> Self {
@@ -74,8 +87,110 @@ impl WorkflowGraphCreate {
         Self {
             workflow,
             dependencies,
+            policy: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Superseded,
+}
+
+impl ApprovalStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Approved => "APPROVED",
+            Self::Rejected => "REJECTED",
+            Self::Expired => "EXPIRED",
+            Self::Superseded => "SUPERSEDED",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApprovalAction {
+    Approve,
+    Reject,
+}
+
+impl ApprovalAction {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::Reject => "REJECT",
+        }
+    }
+
+    pub(crate) fn status(self) -> ApprovalStatus {
+        match self {
+            Self::Approve => ApprovalStatus::Approved,
+            Self::Reject => ApprovalStatus::Rejected,
+        }
+    }
+}
+
+/// Safe approval projection. Request inputs and opaque operation keys are
+/// intentionally omitted from JSON serialization.
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ApprovalRecord {
+    pub id: Uuid,
+    pub workflow_run_id: Uuid,
+    pub workflow_name: String,
+    pub step_id: Uuid,
+    pub step_name: String,
+    pub handler_id: Option<String>,
+    pub policy_id: String,
+    pub policy_version: i32,
+    pub status: String,
+    pub version: i64,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub decision_id: Option<Uuid>,
+    pub decision_action: Option<String>,
+    pub actor_credential_id: Option<Uuid>,
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ApprovalDetail {
+    pub approval: ApprovalRecord,
+    pub policy: WorkflowPolicy,
+    pub events: Vec<ApprovalEventRecord>,
+    pub workflow_status: String,
+    pub step_status: String,
+    /// Whether the latest persisted attempt crossed the handler-start boundary.
+    pub handler_dispatched: bool,
+    /// Whether any persisted attempt for this step crossed the handler-start boundary.
+    pub handler_ever_dispatched: bool,
+    pub external_operation_status: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ApprovalEventRecord {
+    pub id: i64,
+    pub approval_id: Uuid,
+    pub event_type: String,
+    pub from_status: Option<String>,
+    pub to_status: String,
+    pub actor_credential_id: Option<Uuid>,
+    pub decision_id: Option<Uuid>,
+    pub occurred_at: DateTime<Utc>,
+    pub metadata: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ApprovalDecisionReceipt {
+    pub approval: ApprovalRecord,
+    pub duplicate: bool,
 }
 
 /// A bounded graph node projection without execution payloads.

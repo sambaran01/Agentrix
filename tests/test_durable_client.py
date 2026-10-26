@@ -21,11 +21,15 @@ from agentrix.durable.errors import (
     WorkflowWaitTimeoutError,
 )
 from agentrix.durable.models import (
+    DurablePolicyDecision,
+    DurablePolicyRule,
     DurableRetryPolicy,
     DurableStepInput,
     DurableStepResult,
     DurableWorkflow,
     DurableWorkflowInput,
+    DurableWorkflowPolicy,
+    StepStatus,
     WorkflowStatus,
 )
 
@@ -56,8 +60,89 @@ def test_dependencies_preserve_presence_without_changing_legacy_defaults() -> No
     assert body["steps"][0]["input"] is None
     assert body["steps"][0]["id"] is None
     assert body["steps"][0]["retry_policy"]["max_attempts"] == 3
+    assert "policy" not in body
     restored = DurableWorkflowInput.model_validate_json(json.dumps(body))
     assert "depends_on" not in restored.steps[0].model_fields_set
+
+
+def test_policy_is_versioned_strict_and_serializes_exact_handler_rules() -> None:
+    policy = DurableWorkflowPolicy(
+        policy_id="local-ops",
+        version=1,
+        default_decision=DurablePolicyDecision.DENY,
+        rules=[
+            DurablePolicyRule(
+                handler_id="payment.refund",
+                decision=DurablePolicyDecision.REQUIRE_APPROVAL,
+            )
+        ],
+    )
+    request = DurableWorkflowInput(
+        name="protected",
+        steps=[DurableStepInput(name="refund", handler_id="payment.refund")],
+        policy=policy,
+    )
+    body = request.model_dump(mode="json")
+
+    assert body["policy"] == {
+        "schema_version": 1,
+        "policy_id": "local-ops",
+        "version": 1,
+        "default_decision": "DENY",
+        "rules": [{"handler_id": "payment.refund", "decision": "REQUIRE_APPROVAL"}],
+    }
+    assert body["steps"][0]["handler_id"] == "payment.refund"
+    assert StepStatus.WAITING_APPROVAL.value == "WAITING_APPROVAL"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "schema_version": 2,
+            "policy_id": "p",
+            "version": 1,
+            "default_decision": "DENY",
+        },
+        {"policy_id": "Uppercase", "version": 1, "default_decision": "DENY"},
+        {"policy_id": "p", "version": 0, "default_decision": "DENY"},
+        {
+            "policy_id": "p",
+            "version": 1,
+            "default_decision": "ALLOW",
+            "actor": "operator",
+        },
+        {
+            "policy_id": "p",
+            "version": 1,
+            "default_decision": "DENY",
+            "rules": [
+                {"handler_id": "payment.refund", "decision": "ALLOW"},
+                {"handler_id": "payment.refund", "decision": "DENY"},
+            ],
+        },
+        {
+            "policy_id": "p",
+            "version": 1,
+            "default_decision": "DENY",
+            "rules": [{"handler_id": "payment.Refund", "decision": "ALLOW"}],
+        },
+    ],
+)
+def test_policy_rejects_malformed_or_ambiguous_data(payload: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        DurableWorkflowPolicy.model_validate(payload)
+
+
+def test_workflow_policy_input_rejects_client_actor_identity() -> None:
+    with pytest.raises(ValidationError):
+        DurableWorkflowInput.model_validate(
+            {
+                "name": "spoofed",
+                "steps": [{"name": "identity", "handler_id": "json.identity"}],
+                "actor": "local_operator",
+            }
+        )
 
 
 def test_graph_accepts_multiple_explicit_roots_and_join() -> None:
@@ -150,6 +235,185 @@ def test_client_submits_explicit_graph_roots_and_edges_and_reads_them() -> None:
     assert [step["depends_on"] for step in body["steps"]] == [[], [STEP_ID]]
     assert seen[1].method == "GET"
     assert seen[1].url.path == f"/v1/workflows/{WORKFLOW_ID}/graph"
+
+
+def test_operator_credential_is_used_only_for_policy_workflow_submission() -> None:
+    operator_credential = "agx_op_v1_" + "a" * 64
+    worker_auth_token = "worker-token-" + "w" * 48
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json=workflow_payload())
+        return httpx.Response(200, json={"items": [], "limit": 50, "offset": 0})
+
+    policy = DurableWorkflowPolicy(
+        policy_id="local-ops",
+        version=1,
+        default_decision=DurablePolicyDecision.DENY,
+        rules=[
+            DurablePolicyRule(
+                handler_id="payment.refund",
+                decision=DurablePolicyDecision.REQUIRE_APPROVAL,
+            )
+        ],
+    )
+
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(handler),
+            operator_credential=operator_credential,
+            worker_auth_token=worker_auth_token,
+        ) as client:
+            assert operator_credential not in repr(client)
+            await client.create_workflow(
+                name="legacy",
+                steps=[DurableStepInput(name="identity", handler_id="json.identity")],
+            )
+            await client.create_workflow(
+                name="protected",
+                steps=[DurableStepInput(name="refund", handler_id="payment.refund")],
+                policy=policy,
+            )
+            await client.list_workers()
+
+    asyncio.run(run())
+    assert seen[0].headers.get("authorization") is None
+    assert "policy" not in json.loads(seen[0].content)
+    assert seen[1].headers["authorization"] == f"Bearer {operator_credential}"
+    protected_payload = json.loads(seen[1].content)
+    assert protected_payload["policy"]["policy_id"] == "local-ops"
+    assert "actor" not in protected_payload
+    assert seen[2].headers["authorization"] == f"Bearer {worker_auth_token}"
+
+
+def test_policy_submission_requires_operator_credential_not_worker_credential() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json=workflow_payload())
+
+    policy = DurableWorkflowPolicy(
+        policy_id="local-ops",
+        version=1,
+        default_decision=DurablePolicyDecision.DENY,
+    )
+
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(handler),
+            worker_auth_token="worker-token-" + "w" * 48,
+        ) as client:
+            with pytest.raises(ValueError, match="operator_credential is required"):
+                await client.create_workflow(
+                    name="protected",
+                    steps=[
+                        DurableStepInput(name="refund", handler_id="payment.refund")
+                    ],
+                    policy=policy,
+                )
+
+    asyncio.run(run())
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        "",
+        "agx_op_v1_" + "A" * 64,
+        "agx_op_v1_" + "a" * 63,
+        "Bearer agx_op_v1_" + "a" * 64,
+    ],
+)
+def test_operator_credential_format_is_strict(credential: str) -> None:
+    with pytest.raises(ValueError, match="versioned local operator token"):
+        AsyncDurableClient(operator_credential=credential)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://coordinator.example:8080",
+        "https://203.0.113.10",
+        "http://[2001:db8::1]:8080",
+    ],
+)
+def test_operator_credential_rejects_non_loopback_origins(base_url: str) -> None:
+    with pytest.raises(ValueError, match="loopback coordinator"):
+        AsyncDurableClient(base_url, operator_credential="agx_op_v1_" + "a" * 64)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8080",
+        "https://127.0.0.1:9443",
+        "http://[::1]:8080",
+    ],
+)
+def test_operator_credential_allows_loopback_origins(base_url: str) -> None:
+    client = AsyncDurableClient(base_url, operator_credential="agx_op_v1_" + "a" * 64)
+    asyncio.run(client.aclose())
+
+
+def test_operator_request_rechecks_loopback_origin_before_sending_credential() -> None:
+    requests: list[httpx.Request] = []
+    policy = DurableWorkflowPolicy(
+        policy_id="local-ops",
+        version=1,
+        default_decision=DurablePolicyDecision.DENY,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json=workflow_payload())
+
+    async def run() -> None:
+        async with AsyncDurableClient(
+            transport=httpx.MockTransport(handler),
+            operator_credential="agx_op_v1_" + "a" * 64,
+        ) as client:
+            client._client.base_url = httpx.URL("https://coordinator.example")
+            with pytest.raises(ValueError, match="loopback coordinator"):
+                await client.create_workflow(
+                    name="protected",
+                    steps=[
+                        DurableStepInput(name="refund", handler_id="payment.refund")
+                    ],
+                    policy=policy,
+                )
+
+    asyncio.run(run())
+    assert requests == []
+
+
+def test_remote_unprotected_client_and_worker_auth_remain_supported() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json=workflow_payload())
+        return httpx.Response(200, json={"items": [], "limit": 50, "offset": 0})
+
+    async def run() -> None:
+        async with AsyncDurableClient(
+            "https://coordinator.example",
+            worker_auth_token="worker-token-" + "w" * 48,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            await client.create_workflow(
+                name="legacy",
+                steps=[DurableStepInput(name="identity", handler_id="json.identity")],
+            )
+            await client.list_workers()
+
+    asyncio.run(run())
+    assert seen[0].headers.get("authorization") is None
+    assert seen[1].headers["authorization"] == "Bearer worker-token-" + "w" * 48
 
 
 @pytest.mark.parametrize(

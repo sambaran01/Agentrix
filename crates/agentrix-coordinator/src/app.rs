@@ -1,13 +1,13 @@
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{Request, Response, StatusCode, header::WWW_AUTHENTICATE},
+    http::{HeaderMap, Request, Response, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
@@ -37,12 +37,15 @@ use crate::{
     errors::{self, ApiError},
     execution::{ExecutionConfig, StepHandlerRegistry, WorkerReadiness},
     health,
+    operator_auth::{AuthenticatedOperator, OperatorAuthority},
     persistence::{
-        ConsoleEvaluationActivity, DiagnosticActivitySummary, DiagnosticSpanRecord,
-        ExternalOperationRecord, PersistenceError, RemoteTaskContext, StepCreate, StepRecord,
-        TimelineRecord, WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowListItem,
-        WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository, WorkflowStateCounts,
+        ApprovalAction, ApprovalEventRecord, ApprovalRecord, ConsoleEvaluationActivity,
+        DiagnosticActivitySummary, DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError,
+        RemoteTaskContext, StepCreate, StepRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
+        WorkflowGraphCreate, WorkflowListItem, WorkflowMetricsRecord, WorkflowRecord,
+        WorkflowRepository, WorkflowStateCounts,
     },
+    policy::{PolicyDecision, WorkflowPolicy},
     redis_wake::RedisWakePublisher,
     worker_auth::WorkerCredential,
     worker_registry::{WorkerRegistry, WorkerRegistryError},
@@ -186,6 +189,20 @@ fn build_router_internal_with_redis(
         .route("/v1/console/workers/{id}", get(get_console_worker))
         .route("/v1/console/evaluations", get(list_console_evaluations));
 
+    let operator_routes = Router::new()
+        .route("/v1/approvals", get(list_pending_approvals))
+        .route("/v1/approvals/{id}", get(get_approval))
+        .route("/v1/approvals/{id}/history", get(list_approval_history))
+        .route("/v1/approvals/{id}/approve", post(approve_request))
+        .route("/v1/approvals/{id}/reject", post(reject_request))
+        .route("/v1/workflows/{id}/policy", get(get_workflow_policy))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            operator_authentication,
+        ));
+    router = router.merge(operator_routes);
+
     if let Some(credential) = state.worker_auth.clone() {
         let worker_routes = Router::new()
             .route("/v1/workers/register", post(register_worker))
@@ -256,6 +273,8 @@ struct CreateWorkflowRequest {
     input: Value,
     #[serde(default)]
     steps: Vec<CreateStepRequest>,
+    #[serde(default)]
+    policy: Option<WorkflowPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -298,6 +317,21 @@ struct PageQuery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OffsetPageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalPageQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerPageQuery {
     limit: Option<i64>,
     offset: Option<i64>,
@@ -335,6 +369,46 @@ struct WorkerPage<T> {
     items: Vec<T>,
     limit: i64,
     offset: i64,
+}
+
+#[derive(Serialize)]
+struct ApprovalPage {
+    items: Vec<ApprovalRecord>,
+    limit: i64,
+    offset: i64,
+}
+
+#[derive(Serialize)]
+struct ApprovalHistoryPage {
+    items: Vec<ApprovalEventRecord>,
+    limit: i64,
+    offset: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalDecisionRequest {
+    decision_id: uuid::Uuid,
+    expected_version: i64,
+}
+
+#[derive(Serialize)]
+struct WorkflowPolicyEvidence {
+    workflow_id: RunId,
+    policy: Option<WorkflowPolicy>,
+}
+
+#[derive(Serialize)]
+struct ApprovalDetailResponse {
+    approval: ApprovalRecord,
+    policy: WorkflowPolicy,
+    events: Vec<ApprovalEventRecord>,
+    workflow_status: String,
+    step_status: String,
+    handler_dispatched: bool,
+    handler_ever_dispatched: bool,
+    external_operation_status: Option<String>,
+    decision_reason: String,
 }
 
 #[derive(Serialize)]
@@ -420,7 +494,7 @@ async fn worker_authentication(
         tracing::warn!("worker control-plane authentication rejected");
         (
             StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, "Bearer")],
+            [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(WorkerErrorEnvelope {
                 error: WorkerErrorDetail {
                     code: "worker_unauthorized",
@@ -430,6 +504,48 @@ async fn worker_authentication(
         )
             .into_response()
     }
+}
+
+async fn operator_authentication(
+    State(state): State<AppState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    let repository = match state.repository.as_ref() {
+        Some(repository) => repository,
+        None => return ApiError::OperatorAuthorityUnconfigured.into_response(),
+    };
+    let authority = match repository.operator_authority().await {
+        Ok(Some((credential_id, verifier, generation))) => {
+            OperatorAuthority::new(credential_id, verifier, generation)
+        }
+        Ok(None) => return ApiError::OperatorAuthorityUnconfigured.into_response(),
+        Err(error) => return ApiError::Persistence(error).into_response(),
+    };
+    let Some(operator) = authority.authenticate(request.headers()) else {
+        return ApiError::OperatorUnauthorized.into_response();
+    };
+    request.extensions_mut().insert(operator);
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn authenticate_operator(
+    headers: &HeaderMap,
+    repository: &WorkflowRepository,
+) -> Result<AuthenticatedOperator, ApiError> {
+    let (credential_id, verifier, generation) = repository
+        .operator_authority()
+        .await
+        .map_err(ApiError::Persistence)?
+        .ok_or(ApiError::OperatorAuthorityUnconfigured)?;
+    OperatorAuthority::new(credential_id, verifier, generation)
+        .authenticate(headers)
+        .ok_or(ApiError::OperatorUnauthorized)
 }
 
 async fn register_worker(
@@ -1055,6 +1171,7 @@ async fn get_workflow_graph(
 
 async fn create_workflow(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<CreateWorkflowRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(request) = payload.map_err(|rejection| {
@@ -1066,6 +1183,12 @@ async fn create_workflow(
     })?;
     if request.steps.len() > 256 {
         return Err(ApiError::Persistence(PersistenceError::TooManySteps));
+    }
+    if let Some(policy) = &request.policy {
+        policy
+            .validate()
+            .map_err(|_| ApiError::Persistence(PersistenceError::InvalidPolicy))?;
+        authenticate_operator(&headers, required_repository(&state)?).await?;
     }
     let graph_mode = request.steps.iter().any(|step| step.depends_on.is_some());
     if graph_mode
@@ -1123,9 +1246,29 @@ async fn create_workflow(
         input: request.input,
         steps,
     };
+    let policy = request.policy;
+    let policy_was_configured = policy.is_some();
     let record = if graph_mode {
-        let graph =
+        let mut graph =
             WorkflowGraphCreate::new(workflow, dependencies).map_err(|_| ApiError::BadRequest)?;
+        if let Some(policy) = policy {
+            graph = graph
+                .with_policy(policy)
+                .map_err(|_| ApiError::Persistence(PersistenceError::InvalidPolicy))?;
+        }
+        let repository = required_repository(&state)?;
+        if state.remote_execution_enabled {
+            repository.create_remote_workflow_graph(graph).await
+        } else {
+            repository.create_workflow_graph(graph).await
+        }
+    } else if let Some(policy) = policy {
+        let step_ids: Vec<_> = workflow.steps.iter().map(|step| step.id).collect();
+        let dependencies = step_ids.windows(2).map(|pair| (pair[1], pair[0])).collect();
+        let graph = WorkflowGraphCreate::new(workflow, dependencies)
+            .map_err(|_| ApiError::BadRequest)?
+            .with_policy(policy)
+            .map_err(|_| ApiError::Persistence(PersistenceError::InvalidPolicy))?;
         let repository = required_repository(&state)?;
         if state.remote_execution_enabled {
             repository.create_remote_workflow_graph(graph).await
@@ -1148,7 +1291,170 @@ async fn create_workflow(
     if std::env::var("AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT").is_ok_and(|value| value == "1") {
         std::future::pending::<()>().await;
     }
-    Ok((StatusCode::CREATED, Json(WorkflowSummary::from(record))))
+    let mut response = (StatusCode::CREATED, Json(WorkflowSummary::from(record))).into_response();
+    if policy_was_configured {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    Ok(response)
+}
+
+async fn list_pending_approvals(
+    State(state): State<AppState>,
+    query: Result<Query<ApprovalPageQuery>, QueryRejection>,
+) -> Result<Json<ApprovalPage>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let status = query.status.as_deref().unwrap_or("PENDING");
+    if !matches!(
+        status,
+        "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED" | "SUPERSEDED" | "ALL"
+    ) {
+        return Err(ApiError::BadRequest);
+    }
+    let items = required_repository(&state)?
+        .list_approvals(status, limit, offset)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(ApprovalPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+async fn get_approval(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<ApprovalDetailResponse>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let id = raw_id.parse().map_err(|_| ApiError::BadRequest)?;
+    let detail = required_repository(&state)?
+        .get_approval(id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let decision_reason =
+        policy_decision_reason(&detail.policy, detail.approval.handler_id.as_deref());
+    Ok(Json(ApprovalDetailResponse {
+        approval: detail.approval,
+        policy: detail.policy,
+        events: detail.events,
+        workflow_status: detail.workflow_status,
+        step_status: detail.step_status,
+        handler_dispatched: detail.handler_dispatched,
+        handler_ever_dispatched: detail.handler_ever_dispatched,
+        external_operation_status: detail.external_operation_status,
+        decision_reason,
+    }))
+}
+
+async fn list_approval_history(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OffsetPageQuery>, QueryRejection>,
+) -> Result<Json<ApprovalHistoryPage>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let approval_id = raw_id.parse().map_err(|_| ApiError::BadRequest)?;
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let items = required_repository(&state)?
+        .list_approval_history(approval_id, limit, offset)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(ApprovalHistoryPage {
+        items,
+        limit,
+        offset,
+    }))
+}
+
+async fn get_workflow_policy(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<WorkflowPolicyEvidence>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let workflow_id = parse_run_id(&raw_id)?;
+    let policy = required_repository(&state)?
+        .get_workflow_policy(workflow_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(WorkflowPolicyEvidence {
+        workflow_id,
+        policy,
+    }))
+}
+
+async fn approve_request(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ApprovalDecisionRequest>, JsonRejection>,
+) -> Result<Json<ApprovalRecord>, ApiError> {
+    decide_approval(state, operator, path, payload, ApprovalAction::Approve).await
+}
+
+async fn reject_request(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ApprovalDecisionRequest>, JsonRejection>,
+) -> Result<Json<ApprovalRecord>, ApiError> {
+    decide_approval(state, operator, path, payload, ApprovalAction::Reject).await
+}
+
+async fn decide_approval(
+    state: AppState,
+    operator: AuthenticatedOperator,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ApprovalDecisionRequest>, JsonRejection>,
+    action: ApprovalAction,
+) -> Result<Json<ApprovalRecord>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let approval_id = raw_id.parse().map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let receipt = required_repository(&state)?
+        .decide_approval(
+            approval_id,
+            request.decision_id,
+            request.expected_version,
+            action,
+            operator.credential_id,
+            operator.generation,
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(receipt.approval))
+}
+
+fn policy_decision_reason(policy: &WorkflowPolicy, handler_id: Option<&str>) -> String {
+    if let Some(rule) = policy
+        .rules
+        .iter()
+        .find(|rule| Some(rule.handler_id.as_str()) == handler_id)
+    {
+        format!(
+            "Exact handler rule '{}' selected {}.",
+            rule.handler_id,
+            policy_decision_name(rule.decision)
+        )
+    } else {
+        format!(
+            "No exact handler rule matched; policy default {} applied.",
+            policy_decision_name(policy.default_decision)
+        )
+    }
+}
+
+const fn policy_decision_name(decision: PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Allow => "ALLOW",
+        PolicyDecision::Deny => "DENY",
+        PolicyDecision::RequireApproval => "REQUIRE_APPROVAL",
+    }
 }
 
 async fn get_workflow(
@@ -1621,10 +1927,21 @@ async fn get_external_operation(
 
 async fn resolve_external_operation(
     State(state): State<AppState>,
+    headers: HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
     payload: Result<Json<ResolveExternalOperationRequest>, JsonRejection>,
-) -> Result<Json<StepSummary>, ApiError> {
+) -> Result<Response<Body>, ApiError> {
     let Path((raw_run_id, raw_step_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let run_id = parse_run_id(&raw_run_id)?;
+    let repository = required_repository(&state)?;
+    let protected = repository
+        .get_workflow_policy(run_id)
+        .await
+        .map_err(ApiError::Persistence)?
+        .is_some();
+    if protected {
+        authenticate_operator(&headers, repository).await?;
+    }
     let Json(request) = payload.map_err(|rejection| {
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::Persistence(PersistenceError::PayloadTooLarge)
@@ -1632,9 +1949,8 @@ async fn resolve_external_operation(
             ApiError::BadRequest
         }
     })?;
-    let run_id = parse_run_id(&raw_run_id)?;
     let step_id = raw_step_id.parse().map_err(|_| ApiError::BadRequest)?;
-    let record = required_repository(&state)?
+    let record = repository
         .resolve_external_operation(
             run_id,
             step_id,
@@ -1645,7 +1961,14 @@ async fn resolve_external_operation(
         )
         .await
         .map_err(ApiError::Persistence)?;
-    Ok(Json(record.into()))
+    let mut response = Json(StepSummary::from(record)).into_response();
+    if protected {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    Ok(response)
 }
 
 fn encode_cursor(timestamp: DateTime<Utc>, id: uuid::Uuid) -> String {
@@ -1729,10 +2052,41 @@ fn route_label(path: &str) -> &'static str {
         "/health/ready" => "/health/ready",
         "/version" => "/version",
         "/v1/workflows" => "/v1/workflows",
+        "/v1/approvals" => "/v1/approvals",
         "/v1/workflow-handlers" => "/v1/workflow-handlers",
         "/v1/console/overview" => "/v1/console/overview",
         "/v1/console/evaluations" => "/v1/console/evaluations",
         "/v1/console/workers" => "/v1/console/workers",
+        _ if path
+            .strip_prefix("/v1/workflows/")
+            .is_some_and(|tail| tail.ends_with("/policy") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/workflows/:id/policy"
+        }
+        _ if path
+            .strip_prefix("/v1/approvals/")
+            .is_some_and(|tail| tail.ends_with("/approve") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/approvals/:id/approve"
+        }
+        _ if path
+            .strip_prefix("/v1/approvals/")
+            .is_some_and(|tail| tail.ends_with("/reject") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/approvals/:id/reject"
+        }
+        _ if path
+            .strip_prefix("/v1/approvals/")
+            .is_some_and(|tail| tail.ends_with("/history") && tail.matches('/').count() == 1) =>
+        {
+            "/v1/approvals/:id/history"
+        }
+        _ if path
+            .strip_prefix("/v1/approvals/")
+            .is_some_and(|tail| !tail.contains('/')) =>
+        {
+            "/v1/approvals/:id"
+        }
         _ if path
             .strip_prefix("/v1/workflows/")
             .is_some_and(|tail| tail.ends_with("/graph") && tail.matches('/').count() == 1) =>
@@ -1811,6 +2165,39 @@ mod tests {
     #[test]
     fn unknown_paths_are_not_reflected_in_trace_labels() {
         assert_eq!(route_label("/token/secret-value"), "/unmatched");
+    }
+
+    #[test]
+    fn approval_routes_do_not_reflect_identifiers_in_trace_labels() {
+        assert_eq!(route_label("/v1/approvals"), "/v1/approvals");
+        assert_eq!(
+            route_label("/v1/approvals/8e04c6ea-3c56-442b-88f0-a451a906af93/approve"),
+            "/v1/approvals/:id/approve"
+        );
+        assert_eq!(
+            route_label("/v1/approvals/8e04c6ea-3c56-442b-88f0-a451a906af93/history"),
+            "/v1/approvals/:id/history"
+        );
+        assert_eq!(
+            route_label("/v1/workflows/8e04c6ea-3c56-442b-88f0-a451a906af93/policy"),
+            "/v1/workflows/:id/policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_routes_fail_closed_when_authority_is_unconfigured() {
+        let app = build_router(AppConfig::default());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/approvals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
     }
 
     #[test]

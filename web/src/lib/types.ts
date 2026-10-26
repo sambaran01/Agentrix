@@ -9,6 +9,7 @@ export type WorkflowStatus =
 
 export type StepStatus =
   | "PENDING"
+  | "WAITING_APPROVAL"
   | "RUNNING"
   | "COMPLETED"
   | "FAILED"
@@ -81,6 +82,85 @@ export interface WorkflowCreateRequest {
   name: string;
   input: Record<string, unknown>;
   steps: WorkflowCreateStep[];
+  policy?: WorkflowPolicy;
+}
+
+export type PolicyDecision = "ALLOW" | "DENY" | "REQUIRE_APPROVAL";
+
+export interface WorkflowPolicyRule {
+  handler_id: string;
+  decision: PolicyDecision;
+}
+
+export interface WorkflowPolicy {
+  schema_version: 1;
+  policy_id: string;
+  version: number;
+  default_decision: PolicyDecision;
+  rules: WorkflowPolicyRule[];
+}
+
+export type ApprovalStatus = "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED" | "SUPERSEDED";
+
+export interface ApprovalRecord {
+  id: string;
+  workflow_run_id: string;
+  workflow_name: string;
+  step_id: string;
+  step_name: string;
+  handler_id: string | null;
+  policy_id: string;
+  policy_version: number;
+  status: ApprovalStatus | (string & {});
+  version: number;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+  decision_id: string | null;
+  decision_action: "APPROVE" | "REJECT" | null;
+  actor_credential_id: string | null;
+  decided_at: string | null;
+}
+
+export interface ApprovalPage {
+  items: ApprovalRecord[];
+  limit: number;
+  offset: number;
+}
+
+export interface ApprovalEvent {
+  id: number;
+  approval_id: string;
+  event_type: string;
+  from_status: ApprovalStatus | null;
+  to_status: ApprovalStatus;
+  actor_credential_id: string | null;
+  decision_id: string | null;
+  occurred_at: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface ApprovalHistoryPage {
+  items: ApprovalEvent[];
+  limit: number;
+  offset: number;
+}
+
+export interface ApprovalDetail {
+  approval: ApprovalRecord;
+  policy: WorkflowPolicy;
+  events: ApprovalEvent[];
+  workflow_status: WorkflowStatus;
+  step_status: StepStatus;
+  handler_dispatched: boolean;
+  handler_ever_dispatched: boolean;
+  external_operation_status: ExternalOperationRecord["status"] | null;
+  decision_reason: string;
+}
+
+export interface WorkflowPolicyEvidence {
+  workflow_id: string;
+  policy: WorkflowPolicy | null;
 }
 
 export interface WorkflowGraphNode {

@@ -35,6 +35,7 @@ param(
     [switch]$RunM461DatabaseAcceptance,
     [switch]$RunM62RedisAcceptance,
     [switch]$RunM62EffectAcceptance,
+    [switch]$RunM7ApprovalEffectAcceptance,
     [switch]$RequireRedis,
     [switch]$RunM51ConsoleApiTests,
     [switch]$RunFullAcceptance,
@@ -476,6 +477,10 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
         if ($RunM62EffectAcceptance) {
             Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
             Invoke-Checked "uv" @("run", "python", "benchmarks/distributed/run_effect_cohort.py", "--workflows", "10", "--warmups", "1", "--concurrency", "2", "--delay-after-commit-ms", "5000", "--restart-after-commits", "1", "--output", "target/distributed/m6-effect-cohort.json")
+        }
+        if ($RunM7ApprovalEffectAcceptance) {
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
+            Invoke-Checked "uv" @("run", "python", "benchmarks/distributed/run_effect_cohort.py", "--m7-protected", "--workflows", "10", "--warmups", "1", "--concurrency", "2", "--delay-after-commit-ms", "5000", "--restart-after-commits", "1", "--output", "target/distributed/m7-approval-effect-cohort.json")
         }
     } finally {
         Pop-Location

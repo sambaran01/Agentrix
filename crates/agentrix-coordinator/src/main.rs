@@ -6,6 +6,7 @@ use agentrix_coordinator::{
     execution::{WorkerPool, reference_handlers},
     lifecycle::{ShutdownOutcome, serve_with_shutdown},
     logging::initialize_tracing,
+    operator_auth::GeneratedOperatorCredential,
     persistence::{MigrationMode, WorkflowRepository, create_pool},
     redis_wake::RedisWakePublisher,
     retention::{DiagnosticRetentionConfig, run_diagnostic_retention},
@@ -17,6 +18,10 @@ use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(command) = operator_credential_command()? {
+        return run_operator_credential_command(command).await;
+    }
+
     let config = AppConfig::from_env()?;
     config.validate()?;
     let telemetry = initialize_tracing(&config)?;
@@ -187,6 +192,89 @@ async fn main() -> anyhow::Result<()> {
     };
     telemetry.shutdown();
     shutdown_result
+}
+
+#[derive(Clone, Copy)]
+enum OperatorCredentialCommand {
+    Setup,
+    Rotate,
+}
+
+fn operator_credential_command() -> anyhow::Result<Option<OperatorCredentialCommand>> {
+    let mut arguments = std::env::args_os().skip(1);
+    let Some(command) = arguments.next() else {
+        return Ok(None);
+    };
+    if command != "operator-credential" {
+        anyhow::bail!(
+            "unexpected command; use `agentrix-coordinator operator-credential setup|rotate`"
+        );
+    }
+    let action = arguments
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("expected `setup` or `rotate`"))?;
+    if arguments.next().is_some() {
+        anyhow::bail!(
+            "unexpected arguments; use `agentrix-coordinator operator-credential setup|rotate`"
+        );
+    }
+    match action.to_str() {
+        Some("setup") => Ok(Some(OperatorCredentialCommand::Setup)),
+        Some("rotate") => Ok(Some(OperatorCredentialCommand::Rotate)),
+        _ => anyhow::bail!("expected `setup` or `rotate`"),
+    }
+}
+
+async fn run_operator_credential_command(command: OperatorCredentialCommand) -> anyhow::Result<()> {
+    let config = AppConfig::from_env()?;
+    config.validate()?;
+    if config.persistence_mode != PersistenceMode::Postgres {
+        anyhow::bail!("operator credential management requires PostgreSQL persistence");
+    }
+    let database = config
+        .database
+        .as_ref()
+        .context("operator credential management requires PostgreSQL persistence")?;
+    let pool = create_pool(database)
+        .await
+        .context("connect to required PostgreSQL persistence")?;
+    let repository = WorkflowRepository::new(pool);
+    repository
+        .apply_migrations()
+        .await
+        .context("apply PostgreSQL migrations")?;
+
+    let credential = GeneratedOperatorCredential::generate();
+    let credential_id = credential.credential_id();
+    let verifier = credential.verifier();
+    match command {
+        OperatorCredentialCommand::Setup => {
+            // The repository operation is an atomic create-if-absent, avoiding
+            // two racing setup commands invalidating the token printed by one.
+            repository
+                .provision_operator_authority(credential_id, verifier)
+                .await
+                .context("provision local operator authority")?;
+        }
+        OperatorCredentialCommand::Rotate => {
+            repository
+                .rotate_operator_authority(credential_id, verifier)
+                .await
+                .context("rotate local operator authority")?;
+        }
+    }
+    repository.close().await;
+    let token = credential.into_token();
+
+    println!(
+        "Local operator credential {}. Save this token now; it will not be shown again:\n{}",
+        match command {
+            OperatorCredentialCommand::Setup => "configured",
+            OperatorCredentialCommand::Rotate => "rotated",
+        },
+        token
+    );
+    Ok(())
 }
 
 async fn shutdown_signal() {

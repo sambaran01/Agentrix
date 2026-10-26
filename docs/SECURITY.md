@@ -512,3 +512,21 @@ untrusted source as confidential or authoritative proof. A trusted Python
 plugin remains trusted executable code, not an operating-system sandbox;
 strict replay does not block that code's direct network calls. See
 `docs/M5_STUDIO_ACCEPTANCE.md` for the implemented boundaries and evidence.
+
+
+## M7 local operator and policy authorization
+
+The console's loopback bind is not human approval authority. Operator setup is an explicit local CLI action, `agentrix-coordinator operator-credential setup`; rotation uses `operator-credential rotate`. The command generates a versioned bearer token from operating-system CSPRNG UUID values, persists only a domain-separated SHA-256 verifier, credential ID, and generation in PostgreSQL, and prints the token once after the transaction commits. Setup does not overwrite an existing authority; rotation does not create a missing one. The operator credential is distinct from every worker credential. If PostgreSQL or the verifier is unavailable, approval routes and policy workflow creation fail closed.
+
+Approval endpoints require exactly one well-formed Bearer header. Verification is constant-time after strict format validation. Actor identity comes from the matched persisted credential record, never from request JSON. Decision bodies reject unknown fields. Verifier and token debug formatting is redacted; request tracing omits headers/bodies; responses are no-store. Browser code keeps the token in active view memory only, sends it only through a dedicated operator API client, clears it after authentication failure/lock, and does not write it to localStorage/sessionStorage. The Vite proxy accepts only credential-free loopback coordinator targets and forwards caller-supplied authorization only on explicit operator/policy routes; it never injects a credential.
+
+This credential authenticates one local operator authority. It does not identify a hosted user, provide multi-user RBAC, MFA, tenant isolation, or defend against a compromised local account, browser extension, trusted local process, or database administrator. The coordinator remains loopback-only. Do not expose it or the console proxy to a network.
+
+Policies are strict versioned data, exact handler-ID rules, and an explicit default. They cannot run code. Malformed or unsupported policies fail closed. PostgreSQL stores immutable workflow policy snapshots, approval bindings, decisions, append-only transition events, and attempt authorization receipts. A transaction validates the current persisted operation, approval state/expiry, and lease/fence before handler start. DB constraints guard protected starts and external-operation evidence against missing authorization receipts. Approval does not establish provider effect success. M6 idempotency/reconciliation and ambiguous-effect behavior remain in force; remote effectful Python handlers remain unsupported.
+
+
+The approval console deliberately does not expose arbitrary protected input
+values or fingerprint bytes. No schema-aware redaction contract currently
+exists for handler payloads. The local operator must review the trusted
+workflow definition/source separately, and the approval UI alone may not convey
+the business meaning of the operation's full input.

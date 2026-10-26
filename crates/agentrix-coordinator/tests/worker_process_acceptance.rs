@@ -2,6 +2,7 @@ mod support;
 
 use std::{net::TcpListener as StdTcpListener, path::PathBuf, process::Stdio, time::Duration};
 
+use agentrix_coordinator::operator_auth::GeneratedOperatorCredential;
 use agentrix_core::WorkerId;
 use agentrix_protocol::worker::WORKER_PROTOCOL_V1;
 use reqwest::{Client, StatusCode};
@@ -131,6 +132,663 @@ async fn two_workers_register_heartbeat_expire_restart_and_reconnect() {
     worker_b_process.kill().await;
     coordinator.kill().await;
     database.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "real M7 approval/restart acceptance; run explicitly with an isolated PostgreSQL database"]
+async fn authenticated_approval_survives_coordinator_and_worker_restarts() {
+    let database = support::TestDatabase::migrated().await;
+    let database_url = database.connection_url();
+    let authority = GeneratedOperatorCredential::generate();
+    let credential_id = authority.credential_id();
+    let verifier = authority.verifier();
+    let operator_token = authority.into_token();
+    database
+        .repository
+        .provision_operator_authority(credential_id, verifier)
+        .await
+        .unwrap();
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let coordinator_url = format!("http://{address}");
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let mut coordinator = spawn_remote_coordinator(&database_url, &address.to_string());
+    wait_ready(&client, &coordinator_url).await;
+    let worker_id = WorkerId::new();
+    let mut worker = spawn_execution_worker(worker_id, &coordinator_url);
+    wait_for_active_count(&client, &coordinator_url, 1).await;
+
+    let policy = json!({
+        "schema_version": 1,
+        "policy_id": "m7-worker-approval",
+        "version": 1,
+        "default_decision": "DENY",
+        "rules": [{"handler_id": "json.identity", "decision": "REQUIRE_APPROVAL"}]
+    });
+    let workflow_request = json!({
+        "name": "m7-persisted-approval-restart",
+        "input": {},
+        "steps": [{"name": "protected identity", "handler_id": "json.identity", "input": {"value": 42}}],
+        "policy": policy
+    });
+    let unauthenticated = client
+        .post(format!("{coordinator_url}/v1/workflows"))
+        .json(&workflow_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    let forged = client
+        .post(format!("{coordinator_url}/v1/workflows"))
+        .bearer_auth("agx_op_v1_0000000000000000000000000000000000000000000000000000000000000000")
+        .json(&workflow_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+    let created = client
+        .post(format!("{coordinator_url}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&workflow_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let workflow_id = created.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let approvals = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("{coordinator_url}/v1/approvals?limit=10&offset=0"))
+                .bearer_auth(&operator_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let page = response.json::<Value>().await.unwrap();
+            if page["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                break page;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("worker claim creates a persisted approval request");
+    let approval_id = approvals["items"][0]["id"].as_str().unwrap().to_owned();
+    let steps_response = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{workflow_id}/steps"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(steps_response.status(), StatusCode::OK);
+    let steps = steps_response.json::<Value>().await.unwrap();
+    let step_id = steps[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(steps[0]["status"], "WAITING_APPROVAL");
+    let attempts = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{workflow_id}/steps/{step_id}/attempts?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(attempts.as_array().unwrap().is_empty());
+
+    let missing_auth = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/approve"
+        ))
+        .json(&json!({"decision_id": Uuid::new_v4(), "expected_version": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+    let forged_actor = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/approve"
+        ))
+        .bearer_auth(&operator_token)
+        .json(&json!({
+            "decision_id": Uuid::new_v4(),
+            "expected_version": 1,
+            "actor_credential_id": Uuid::new_v4()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_actor.status(), StatusCode::BAD_REQUEST);
+
+    worker.kill().await;
+    coordinator.kill().await;
+    coordinator = spawn_remote_coordinator(&database_url, &address.to_string());
+    wait_ready(&client, &coordinator_url).await;
+    worker = spawn_execution_worker(worker_id, &coordinator_url);
+    wait_for_generation(&client, &coordinator_url, worker_id, 2).await;
+
+    let persisted = client
+        .get(format!("{coordinator_url}/v1/approvals/{approval_id}"))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(persisted.status(), StatusCode::OK);
+    let persisted = persisted.json::<Value>().await.unwrap();
+    assert_eq!(persisted["approval"]["status"], "PENDING");
+    assert_eq!(persisted["step_status"], "WAITING_APPROVAL");
+    assert_eq!(persisted["handler_dispatched"], false);
+
+    let decision_id = Uuid::new_v4();
+    let decision = json!({"decision_id": decision_id, "expected_version": 1});
+    let approved = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/approve"
+        ))
+        .bearer_auth(&operator_token)
+        .json(&decision)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+    assert_eq!(
+        approved.json::<Value>().await.unwrap()["status"],
+        "APPROVED"
+    );
+    let duplicate = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/approve"
+        ))
+        .bearer_auth(&operator_token)
+        .json(&decision)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    let conflict = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/reject"
+        ))
+        .bearer_auth(&operator_token)
+        .json(&json!({"decision_id": Uuid::new_v4(), "expected_version": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    wait_for_workflow_status(&client, &coordinator_url, &workflow_id, "COMPLETED").await;
+    let detail = client
+        .get(format!("{coordinator_url}/v1/approvals/{approval_id}"))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(detail["handler_dispatched"], true);
+    assert_eq!(detail["step_status"], "COMPLETED");
+    let history = client
+        .get(format!(
+            "{coordinator_url}/v1/approvals/{approval_id}/history?limit=10&offset=0"
+        ))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(history["items"].as_array().unwrap().len(), 2);
+    assert_eq!(history["items"][0]["event_type"], "APPROVED");
+    assert_eq!(history["items"][1]["event_type"], "REQUESTED");
+
+    let cancelled_request = json!({
+        "name": "m7-cancel-pending-approval",
+        "input": {},
+        "steps": [{"name": "protected identity", "handler_id": "json.identity", "input": {"value": 7}}],
+        "policy": {
+            "schema_version": 1,
+            "policy_id": "m7-worker-approval",
+            "version": 1,
+            "default_decision": "DENY",
+            "rules": [{"handler_id": "json.identity", "decision": "REQUIRE_APPROVAL"}]
+        }
+    });
+    let created_cancelled = client
+        .post(format!("{coordinator_url}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&cancelled_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_cancelled.status(), StatusCode::CREATED);
+    let cancelled_workflow_id = created_cancelled.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cancelled_page = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("{coordinator_url}/v1/approvals?limit=10&offset=0"))
+                .bearer_auth(&operator_token)
+                .send()
+                .await
+                .unwrap();
+            let page = response.json::<Value>().await.unwrap();
+            if let Some(item) = page["items"].as_array().and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["workflow_run_id"] == cancelled_workflow_id)
+            }) {
+                break item["id"].as_str().unwrap().to_owned();
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("cancellation test request waits for approval persistence");
+    let cancelled_approval_id = cancelled_page;
+    let cancelled = client
+        .post(format!(
+            "{coordinator_url}/v1/workflows/{cancelled_workflow_id}/cancel"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    wait_for_workflow_status(
+        &client,
+        &coordinator_url,
+        &cancelled_workflow_id,
+        "CANCELLED",
+    )
+    .await;
+    let invalidated = client
+        .get(format!(
+            "{coordinator_url}/v1/approvals/{cancelled_approval_id}"
+        ))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(invalidated["approval"]["status"], "SUPERSEDED");
+    let cancelled_steps = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{cancelled_workflow_id}/steps"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cancelled_steps[0]["status"], "CANCELLED");
+
+    worker.kill().await;
+    coordinator.kill().await;
+    database.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "real M7 stale-worker-fence acceptance; run explicitly with an isolated PostgreSQL database"]
+async fn stale_worker_generation_cannot_start_or_complete_an_approved_remote_operation() {
+    let database = support::TestDatabase::migrated().await;
+    let database_url = database.connection_url();
+    let authority = GeneratedOperatorCredential::generate();
+    let credential_id = authority.credential_id();
+    let verifier = authority.verifier();
+    let operator_token = authority.into_token();
+    database
+        .repository
+        .provision_operator_authority(credential_id, verifier)
+        .await
+        .unwrap();
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let coordinator_url = format!("http://{address}");
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let mut coordinator = spawn_remote_coordinator(&database_url, &address.to_string());
+    wait_ready(&client, &coordinator_url).await;
+
+    let worker_id = WorkerId::new();
+    let instance_one = Uuid::new_v4();
+    let registration_one =
+        register_protocol_worker(&client, &coordinator_url, worker_id, instance_one).await;
+    let generation_one = registration_one["registration_generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(generation_one, 1);
+    heartbeat_protocol_worker(
+        &client,
+        &coordinator_url,
+        worker_id,
+        instance_one,
+        generation_one,
+        1,
+        "ACTIVE",
+    )
+    .await;
+
+    let workflow_request = json!({
+        "name": "m7-stale-worker-generation",
+        "input": {},
+        "steps": [{
+            "name": "protected pure operation",
+            "handler_id": "json.identity",
+            "input": {"value": 42}
+        }],
+        "policy": {
+            "schema_version": 1,
+            "policy_id": "m7-stale-worker-generation",
+            "version": 1,
+            "default_decision": "DENY",
+            "rules": [{"handler_id": "json.identity", "decision": "REQUIRE_APPROVAL"}]
+        }
+    });
+    let created = client
+        .post(format!("{coordinator_url}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&workflow_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let workflow_id = created.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let claim_url = format!("{coordinator_url}/v1/workers/{worker_id}/tasks/claim");
+    let pending_claim = client
+        .post(&claim_url)
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "registration_generation": generation_one,
+            "max_tasks": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    let pending_claim_body =
+        response_body_with_status(pending_claim, StatusCode::OK, "pending task claim").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&pending_claim_body).unwrap()["status"],
+        "no_work_available",
+        "the protected operation must remain unclaimable before approval"
+    );
+
+    let approvals = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!("{coordinator_url}/v1/approvals?limit=10&offset=0"))
+                .bearer_auth(&operator_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let page = response.json::<Value>().await.unwrap();
+            if let Some(item) = page["items"].as_array().and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["workflow_run_id"] == workflow_id)
+            }) {
+                break item["id"].as_str().unwrap().to_owned();
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("claiming a protected workflow persists its approval request");
+
+    let approved = client
+        .post(format!(
+            "{coordinator_url}/v1/approvals/{approvals}/approve"
+        ))
+        .bearer_auth(&operator_token)
+        .json(&json!({"decision_id": Uuid::new_v4(), "expected_version": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    let assigned = client
+        .post(&claim_url)
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "registration_generation": generation_one,
+            "max_tasks": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    let assigned_body =
+        response_body_with_status(assigned, StatusCode::OK, "approved task claim").await;
+    let assignment = serde_json::from_str::<Value>(&assigned_body).unwrap()["task"].clone();
+    let attempt_id = assignment["attempt_id"].as_str().unwrap();
+    let fencing_token = assignment["fencing_token"].as_i64().unwrap();
+    assert_eq!(assignment["registration_generation"], generation_one);
+    assert_eq!(assignment["handler_id"], "json.identity");
+
+    heartbeat_protocol_worker(
+        &client,
+        &coordinator_url,
+        worker_id,
+        instance_one,
+        generation_one,
+        2,
+        "STOPPED",
+    )
+    .await;
+    let instance_two = Uuid::new_v4();
+    let registration_two =
+        register_protocol_worker(&client, &coordinator_url, worker_id, instance_two).await;
+    let generation_two = registration_two["registration_generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(generation_two, generation_one + 1);
+    heartbeat_protocol_worker(
+        &client,
+        &coordinator_url,
+        worker_id,
+        instance_two,
+        generation_two,
+        1,
+        "ACTIVE",
+    )
+    .await;
+
+    let stale_start = client
+        .post(format!(
+            "{coordinator_url}/v1/workers/{worker_id}/tasks/{attempt_id}/start"
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "registration_generation": generation_one,
+            "attempt_id": attempt_id,
+            "fencing_token": fencing_token
+        }))
+        .send()
+        .await
+        .unwrap();
+    response_body_with_status(stale_start, StatusCode::CONFLICT, "stale worker start").await;
+
+    let stale_result = client
+        .post(format!(
+            "{coordinator_url}/v1/workers/{worker_id}/tasks/{attempt_id}/result"
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "registration_generation": generation_one,
+            "attempt_id": attempt_id,
+            "fencing_token": fencing_token,
+            "outcome": {"outcome": "succeeded", "output": {"value": 42}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    response_body_with_status(stale_result, StatusCode::CONFLICT, "stale worker result").await;
+
+    let workflow_steps = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{workflow_id}/steps"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    let step_id = workflow_steps[0]["id"].as_str().unwrap();
+    let attempts = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{workflow_id}/steps/{step_id}/attempts?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 1, "stale submissions must not add attempts");
+    assert_eq!(attempts[0]["id"], attempt_id);
+    assert!(
+        attempts[0]["handler_started_at"].is_null(),
+        "stale start must not create an authoritative handler-start receipt"
+    );
+    let approval_detail = client
+        .get(format!("{coordinator_url}/v1/approvals/{approvals}"))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(approval_detail["approval"]["status"], "APPROVED");
+    assert_eq!(approval_detail["handler_dispatched"], false);
+    assert_eq!(approval_detail["handler_ever_dispatched"], false);
+    assert_eq!(approval_detail["external_operation_status"], Value::Null);
+    assert_eq!(workflow_steps[0]["status"], "RUNNING");
+
+    // Remote worker capabilities intentionally contain only pure handlers. This test proves the stale
+    // generation is rejected before the authoritative start receipt and no external operation is
+    // recorded; remote effectful/provider handlers remain unsupported.
+    let provider_operation = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{workflow_id}/steps/{step_id}/external-operation"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(provider_operation.status(), StatusCode::NOT_FOUND);
+
+    coordinator.kill().await;
+    database.cleanup().await;
+}
+
+async fn register_protocol_worker(
+    client: &Client,
+    coordinator_url: &str,
+    worker_id: WorkerId,
+    instance_id: Uuid,
+) -> Value {
+    let response = client
+        .post(format!("{coordinator_url}/v1/workers/register"))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "worker_id": worker_id,
+            "instance_id": instance_id,
+            "runtime_version": "agentrix-stale-generation-test/1",
+            "capabilities": {
+                "runtime": "rust",
+                "handler_ids": ["json.identity"],
+                "protocol_features": [
+                    "registration_v1",
+                    "heartbeats_v1",
+                    "graceful_stop_v1",
+                    "task_execution_v1"
+                ],
+                "max_concurrency": 1
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let body = response_body_with_status(
+        response,
+        StatusCode::OK,
+        "protocol-level worker registration",
+    )
+    .await;
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn heartbeat_protocol_worker(
+    client: &Client,
+    coordinator_url: &str,
+    worker_id: WorkerId,
+    instance_id: Uuid,
+    registration_generation: u64,
+    sequence: u64,
+    status: &str,
+) {
+    let response = client
+        .post(format!(
+            "{coordinator_url}/v1/workers/{worker_id}/heartbeat"
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "protocol_version": WORKER_PROTOCOL_V1,
+            "instance_id": instance_id,
+            "registration_generation": registration_generation,
+            "sequence": sequence,
+            "status": status
+        }))
+        .send()
+        .await
+        .unwrap();
+    response_body_with_status(response, StatusCode::OK, "worker heartbeat").await;
+}
+
+async fn response_body_with_status(
+    response: reqwest::Response,
+    expected: StatusCode,
+    description: &str,
+) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, expected, "{description} response body: {body}");
+    body
 }
 
 #[tokio::test]

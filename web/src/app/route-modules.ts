@@ -1,4 +1,5 @@
 import type { ConsoleRouteModule } from "@/app/console-app";
+import { approvalNavigation, approvalRoutes } from "@/features/approvals/routes";
 import { authoringRoutes } from "@/features/authoring/routes";
 import { evaluationRoutes } from "@/features/evaluations/routes";
 import { overviewRoutes } from "@/features/overview/routes";
@@ -13,10 +14,17 @@ const workflowModule: ConsoleRouteModule = {
   navigation: workflowNavigation,
 };
 
+const approvalModule: ConsoleRouteModule = {
+  id: "approvals",
+  routes: approvalRoutes,
+  navigation: approvalNavigation,
+};
+
 /** Each visible page is backed by a live coordinator API. */
 export const appRouteModules: readonly ConsoleRouteModule[] = [
   overviewRoutes,
   workflowModule,
+  approvalModule,
   authoringRoutes,
   workerRoutes,
   evaluationRoutes,

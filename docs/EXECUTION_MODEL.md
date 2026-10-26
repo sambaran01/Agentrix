@@ -622,3 +622,16 @@ Workflow metrics remain a query over one workflow's persisted attempts and
 retained diagnostic spans. Queue-wait and result-submission boundaries are not
 recorded, so their metrics remain null. Cost is unavailable because durable
 model token usage and a versioned pricing source are absent.
+
+
+## M7 policy-gated durable execution
+
+A workflow may opt into a schema-v1 `WorkflowPolicy` containing a policy ID, positive policy revision, an explicit default decision, and at most 128 exact handler-ID rules. Each decision is `ALLOW`, `DENY`, or `REQUIRE_APPROVAL`. Exact rules override the explicit default; duplicate handler rules, unknown fields/versions, malformed identifiers, and over-limit policies fail closed. There is no expression evaluation. Workflows without a policy use the existing M6 execution path.
+
+The coordinator persists the immutable policy snapshot with the workflow. An operation fingerprint covers a versioned domain, workflow ID, step ID, stable operation key, exact handler ID (or null), effective persisted step input, policy ID/version, and canonical policy fingerprint. Rule ordering is normalized because it has no precedence. A changed input, handler, operation key, or policy snapshot cannot reuse an old decision.
+
+For `DENY`, the coordinator marks the protected step failed without invoking its handler. For `REQUIRE_APPROVAL`, a request and `REQUESTED` event are committed to PostgreSQL and the step moves to `WAITING_APPROVAL` without an active lease or attempt. An authenticated decision atomically changes the request once; a repeated identical decision ID/fingerprint returns the original decision, while a conflicting or stale version conflicts. Expiry and changed bindings become durable `EXPIRED` or `SUPERSEDED` transitions. Cancellation supersedes a pending request. PostgreSQL history, not browser state or workflow completion, is authoritative.
+
+After approval, a claim can be issued, but the coordinator revalidates the persisted policy and operation binding in the transaction that marks handler start. It validates the current lease and execution fence before writing an immutable attempt authorization receipt. A stale claim cannot write that receipt. Once an authorized handler has started, expiration does not retroactively erase that attempt's authorization; completion still requires its valid lease/fence. Retries require a fresh claim/start check. Remote Python handlers remain limited to the existing explicitly trusted pure-handler path; M7 does not add remote external-effect support.
+
+An approval grants permission to attempt one bound operation. It is distinct from handler dispatch/start, step completion, provider effect commit, response, and acknowledgment. If a supported effectful handler commits externally and loses its acknowledgment, M6 reconciliation/idempotency rules still apply; approval never proves effect success and does not permit automatic retry of an ambiguous non-repeatable operation.

@@ -2,9 +2,9 @@
 
 **Build agents. Break them. Trust them.**
 
-Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and durably executing supported AI-agent workflows**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; the Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; M4 adds authenticated distributed workers, while permissioned tools and approvals remain future work.
+Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and durably executing supported AI-agent workflows**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; the Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; M4 adds authenticated distributed workers, M7 adds local authorization and durable approvals for supported sensitive operations.
 
-> **Status: M1–M4.6 and M5.1–M5.2 technically accepted locally; hosted CI unverified.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a PostgreSQL-backed Rust coordinator with bounded retries, stable operation identities, explicit external-effect reconciliation, and authenticated independent workers. M5.1 adds a loopback-only developer console; M5.2 adds workflow DAG authoring and local M2 regression-artifact inspection. Effectful remote Python handlers remain unsupported. Local acceptance does not imply release-security approval or production readiness; Chroma extras remain security-blocked. See [M5 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md), [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md), [M4.6 reliability acceptance](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md), [M2 release readiness](docs/M2_RELEASE_READINESS.md), and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+> **Status: M1–M4.6, defined M5.1–M5.2, and M6 technically accepted locally; M7 implementation in progress; hosted CI unverified.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a PostgreSQL-backed Rust coordinator with bounded retries, stable operation identities, explicit external-effect reconciliation, and authenticated independent workers. M5.1 adds a loopback-only developer console; M5.2 adds workflow DAG authoring and local M2 regression-artifact inspection. Effectful remote Python handlers remain unsupported. Local acceptance does not imply release-security approval or production readiness; Chroma extras remain security-blocked. See [M5 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md), [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md), [M4.6 reliability acceptance](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md), [M6 distributed acceptance](docs/M6_DISTRIBUTED_ACCEPTANCE.md), [M2 release readiness](docs/M2_RELEASE_READINESS.md), and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
 
 ## Who it serves
 
@@ -38,6 +38,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.6 technically accepted locally; release-security blocked by Chroma; hosted CI unverified |
 | M5 | Developer studio | M5.1–M5.2 technically accepted locally; release security blocked by Chroma |
 | M6 | Redis Streams, distributed workers, scale benchmarks | Technically accepted locally; release security remains blocked by Chroma; hosted CI unverified |
+| M7 | Local authorization, policy enforcement, durable human approval | Implementation in progress; technical acceptance pending |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
 See [M2 release readiness](docs/M2_RELEASE_READINESS.md) for audited limitations and verification evidence.
@@ -813,3 +814,24 @@ baseline/candidate metrics, answer checks, and fault-recovery evidence, then
 persist with write_rag_report. Missing categories remain UNAVAILABLE; reports
 are bounded local evidence, not a durable run system. See docs/API_DESIGN.md
 for contracts and limitations.
+
+## M7 — Local authorization, policy enforcement, and durable human approval
+
+M7 adds an approval queue and persisted decision history for opt-in,
+policy-bearing workflows. Protected execution remains blocked until a locally
+provisioned operator credential authorizes the specific persisted operation.
+The console keeps that credential in memory for the active approval view; it
+does not store it in localStorage. Approval is permission to attempt execution,
+not evidence that a handler was dispatched or an external effect committed.
+M7 is under implementation and is not technically accepted yet. The trust
+model and current contract are recorded in [docs/DECISIONS.md](docs/DECISIONS.md)
+and will be captured with evidence in
+[docs/M7_APPROVAL_ACCEPTANCE.md](docs/M7_APPROVAL_ACCEPTANCE.md).
+
+To provision the single local operator, first set the coordinator's PostgreSQL
+environment as described above, then run
+`cargo run --locked -p agentrix-coordinator -- operator-credential setup`. The high-entropy credential
+is displayed once after it is committed; the browser uses it only in memory.
+Use `operator-credential rotate` to replace an existing credential. Keep this
+credential separate from worker tokens. Loopback access alone does not authorize
+an approval, and this local mode does not provide multi-user identity or RBAC.

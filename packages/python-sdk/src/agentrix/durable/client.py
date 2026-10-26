@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import math
 import re
@@ -48,6 +49,7 @@ from agentrix.durable.models import (
     DurableWorkflowGraph,
     DurableWorkflowInput,
     DurableWorkflowMetricsResponse,
+    DurableWorkflowPolicy,
     WorkflowStatus,
 )
 from agentrix.scenarios.models import JsonValue
@@ -59,6 +61,7 @@ MAX_OFFSET = 1_000_000
 MIN_POLL_INTERVAL = 0.05
 MAX_POLL_INTERVAL = 60.0
 _SAFE_ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_OPERATOR_CREDENTIAL = re.compile(r"^agx_op_v1_[0-9a-f]{64}$")
 
 
 class _UnsetInput:
@@ -80,6 +83,7 @@ class AsyncDurableClient:
         total_timeout: float = 35.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         worker_auth_token: str | None = None,
+        operator_credential: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         parsed_url = httpx.URL(base_url)
@@ -123,6 +127,15 @@ class AsyncDurableClient:
                 "worker_auth_token must be visible ASCII of bounded length"
             )
         self._worker_auth_token = worker_auth_token
+        if operator_credential is not None and not _OPERATOR_CREDENTIAL.fullmatch(
+            operator_credential
+        ):
+            raise ValueError(
+                "operator_credential must be a versioned local operator token"
+            )
+        if operator_credential is not None:
+            _require_loopback_operator_origin(parsed_url)
+        self._operator_credential = operator_credential
         self._client = httpx.AsyncClient(
             base_url=str(parsed_url).rstrip("/"),
             timeout=phase_timeout,
@@ -147,18 +160,28 @@ class AsyncDurableClient:
         name: str,
         steps: Sequence[DurableStepInput],
         input: JsonValue | _UnsetInput = _UNSET_INPUT,
+        policy: DurableWorkflowPolicy | None = None,
     ) -> DurableWorkflow:
         """Submit a Rust-handler workflow once; a transport timeout is ambiguous."""
-        request = DurableWorkflowInput(
-            name=name,
-            input={} if isinstance(input, _UnsetInput) else input,
-            steps=list(steps),
-        )
+        if policy is None:
+            request = DurableWorkflowInput(
+                name=name,
+                input={} if isinstance(input, _UnsetInput) else input,
+                steps=list(steps),
+            )
+        else:
+            request = DurableWorkflowInput(
+                name=name,
+                input={} if isinstance(input, _UnsetInput) else input,
+                steps=list(steps),
+                policy=policy,
+            )
         response = await self._request(
             "POST",
             "/v1/workflows",
             payload=request.model_dump(mode="json"),
             mutation="create",
+            operator_auth=policy is not None,
         )
         return _parse_model(response, DurableWorkflow)
 
@@ -390,12 +413,21 @@ class AsyncDurableClient:
         payload: dict[str, object] | None = None,
         mutation: str | None = None,
         worker_auth: bool = False,
+        operator_auth: bool = False,
     ) -> bytes:
         headers: dict[str, str] = {}
+        if worker_auth and operator_auth:
+            raise ValueError("worker and operator authorization are separate")
         if worker_auth:
             if self._worker_auth_token is None:
                 raise WorkerInspectionAuthError()
             headers["authorization"] = f"Bearer {self._worker_auth_token}"
+        if operator_auth:
+            if self._operator_credential is None:
+                raise ValueError(
+                    "operator_credential is required for policy workflow submission"
+                )
+            headers["authorization"] = f"Bearer {self._operator_credential}"
         content: bytes | None = None
         if payload is not None:
             try:
@@ -415,6 +447,8 @@ class AsyncDurableClient:
 
         try:
             async with asyncio.timeout(self._total_timeout):
+                if operator_auth:
+                    _require_loopback_operator_origin(self._client.base_url)
                 async with self._client.stream(
                     method,
                     path,
@@ -446,6 +480,29 @@ class AsyncDurableClient:
             if mutation is not None:
                 raise AmbiguousMutationError() from None
             raise CoordinatorUnavailableError() from None
+
+
+def _require_loopback_operator_origin(url: httpx.URL) -> None:
+    """Prevent the local approval credential from being sent to remote hosts."""
+    if (
+        url.scheme not in {"http", "https"}
+        or url.host is None
+        or url.username
+        or url.password
+    ):
+        raise ValueError(
+            "operator_credential may only be sent to a loopback coordinator"
+        )
+    if url.host.casefold() == "localhost":
+        return
+    try:
+        is_loopback = ipaddress.ip_address(url.host).is_loopback
+    except ValueError:
+        is_loopback = False
+    if not is_loopback:
+        raise ValueError(
+            "operator_credential may only be sent to a loopback coordinator"
+        )
 
 
 async def _read_bounded(response: httpx.Response, maximum: int) -> bytes:

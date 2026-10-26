@@ -1,4 +1,8 @@
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode, header},
+    response::IntoResponse,
+};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::error;
@@ -24,6 +28,10 @@ pub enum ApiError {
     WorkerControlDisabled,
     #[error("remote execution is disabled")]
     WorkerExecutionDisabled,
+    #[error("operator credential is invalid")]
+    OperatorUnauthorized,
+    #[error("local operator authority is not configured")]
+    OperatorAuthorityUnconfigured,
 }
 
 impl ApiError {
@@ -34,6 +42,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
+        let unauthorized = matches!(&self, Self::OperatorUnauthorized);
         let (status, code, message) = match self {
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
@@ -70,15 +79,34 @@ impl IntoResponse for ApiError {
                 "not_found",
                 "The requested resource was not found.",
             ),
+            Self::OperatorUnauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "operator_unauthorized",
+                "A valid local operator credential is required.",
+            ),
+            Self::OperatorAuthorityUnconfigured => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "operator_authority_unavailable",
+                "Local operator authority is not configured.",
+            ),
         };
 
-        (
+        let mut response = (
             status,
             Json(ErrorEnvelope {
                 error: ErrorDetail { code, message },
             }),
         )
-            .into_response()
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if unauthorized {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
     }
 }
 
@@ -168,6 +196,7 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
         | PersistenceError::InvalidLeaseDuration
         | PersistenceError::InvalidErrorCode
         | PersistenceError::InvalidRetryPolicy
+        | PersistenceError::InvalidPolicy
         | PersistenceError::InvalidTransition => (
             StatusCode::BAD_REQUEST,
             "invalid_workflow",
@@ -212,6 +241,18 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             StatusCode::NOT_FOUND,
             "not_found",
             "The requested external operation was not found.",
+        ),
+        PersistenceError::ApprovalNotFound => (
+            StatusCode::NOT_FOUND,
+            "approval_not_found",
+            "The requested approval was not found.",
+        ),
+        PersistenceError::ApprovalConflict
+        | PersistenceError::OperatorAuthorityExists
+        | PersistenceError::OperatorAuthorityMissing => (
+            StatusCode::CONFLICT,
+            "approval_conflict",
+            "The approval or authority state changed; reload and try again.",
         ),
         PersistenceError::ExternalOperationConflict => (
             StatusCode::CONFLICT,
