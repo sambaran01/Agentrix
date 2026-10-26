@@ -208,6 +208,7 @@ client.
 ## M3–M4 controls
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.
 - SQLx state transitions and event writes use explicit PostgreSQL transactions; lease fencing is checked on every worker completion. Redis Streams never authorizes work or replaces PostgreSQL truth.
+- M6 Redis URLs are restricted to loopback `redis://` endpoints. Stream entries carry only a generic wake kind; worker identity, attempt IDs, fencing tokens, workflow inputs, and credentials are never read as authority from Redis. Redis outage or dropped hints fall back to authenticated HTTP claims backed by PostgreSQL. Remote Redis and TLS deployment are unsupported by this local-only transport.
 - Authenticate/authorize any remotely reachable API.
 - Tool gateway denies unregistered/unauthorized tools by default.
 - Sensitive actions require server-side approval state before dispatch.

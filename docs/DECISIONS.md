@@ -1262,3 +1262,47 @@ code is not OS-sandboxed and may make direct network calls during replay.
 Queue-wait, result-submission latency, and cost remain unavailable. See
 `docs/M5_STUDIO_ACCEPTANCE.md` for verified behavior and separate security,
 CI, and production-readiness verdicts.
+
+## ADR-039 — M6 Redis hints and separate effect-audit cohort (2026-10-26)
+
+### Status
+
+Implementation in progress. Real-process M6 acceptance is not yet established.
+
+### Context
+
+M6 requires Redis Streams coordination without moving workflow authority out of
+PostgreSQL, plus a 1,000-workflow fault experiment and provider-side duplicate
+committed-effect evidence. Existing independent Rust and Python workers claim
+through the coordinator's fenced PostgreSQL transactions. Remote Python
+handlers are restricted to pure, trusted registrations.
+
+### Decision
+
+Use optional, payload-free Redis Stream wake hints to reduce Rust worker claim
+latency. The coordinator publishes after commits that can make work runnable.
+Rust workers may wake and then make their existing authenticated HTTP claim;
+PostgreSQL alone decides ownership, attempt identity, and fencing. Timed polling
+remains active so lost, delayed, duplicate, or unavailable hints do not block
+execution. Bound the publisher queue, stream length, read batch/block duration,
+command timeout, reconnect delay, and shutdown. Redis content carries no
+workflow data or credentials and never authorizes completion. This first
+local-only transport accepts loopback `redis://` endpoints; remote Redis/TLS
+deployment needs a separate design and verification.
+
+For the benchmark, use a separate local Rust idempotent-effect cohort backed by
+an independent simulated provider audit alongside the 1,000-workflow Python
+worker load. The provider audit counts commits rather than handler invocations
+or PostgreSQL external-operation records. Unsafe effects are reported as
+ambiguous where no idempotency or reconciliation proves an outcome. Do not
+enable remote effectful Python handlers or describe the cohorts as one workload.
+
+### Consequences
+
+Redis improves wake-up latency only when reachable; it does not replace the
+claim poll or provide exactly-once execution. The effect cohort is an explicit
+simulated-provider test of supported idempotency semantics, not a claim about
+arbitrary external services. M6 technical acceptance still requires real
+Redis/PostgreSQL runs, the measured fault/restart experiment, baseline
+comparisons, and independent security and CI evidence. The existing Chroma
+release blocker and unverified hosted CI status remain separate.

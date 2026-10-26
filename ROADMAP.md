@@ -64,7 +64,7 @@
 **M5.1 exit:** Dashboard pages use persisted evidence, missing telemetry stays explicit, and local browser access remains loopback-only. M5 as a whole remains in progress until later scope is accepted.
 **Risks:** sensitive trace data; misleading unsupported metrics. Hosted multi-user access is outside M5.1.
 
-## M6 — Distributed workers and benchmarking [NOT STARTED]
+## M6 — Distributed workers and benchmarking [IN PROGRESS]
 **Tasks:** Rust distributed coordination with Redis Streams and PostgreSQL truth; horizontal worker claims; duplicate delivery tests; backpressure; load generator; 1,000-workflow fault/restart experiment; baseline comparisons; CI gates.
 **Exit:** Reproducible report of completion, throughput, recovery, p95/p99, peak resources, and duplicate committed effects **for supported idempotent tools**. Publish failures and limitations.
 **Risks:** non-idempotent external services; environment-dependent benchmarks.

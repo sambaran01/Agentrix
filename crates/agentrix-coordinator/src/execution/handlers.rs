@@ -483,7 +483,113 @@ fn register_test_support_handlers(
             ))
         },
     )?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProviderEffectInput {
+        delay_after_commit_ms: u64,
+    }
+
+    handlers.register_with_context::<ProviderEffectInput, Value, _, _>(
+        "test.provider_effect_idempotent",
+        HandlerRetrySafety::ProviderIdempotent,
+        |input: ProviderEffectInput, context: ExecutionContext| async move {
+            if input.delay_after_commit_ms > 30_000 {
+                return Err(HandlerError::new("invalid_input"));
+            }
+            let endpoint = test_provider_endpoint()?;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .map_err(|_| HandlerError::new("invalid_context"))?;
+            context
+                .declare_external_operation()
+                .await
+                .map_err(|_| HandlerError::new("external_operation_failed"))?;
+            let operation_id = context.operation_key().to_string();
+            let response = client
+                .post(endpoint)
+                .json(&serde_json::json!({
+                    "operation_id": operation_id,
+                    "idempotency_key": operation_id,
+                }))
+                .send()
+                .await;
+            let response = match response {
+                Ok(response) if response.status().is_success() => response,
+                _ => {
+                    let _ = context
+                        .record_external_outcome(
+                            ExternalOperationStatus::Unknown,
+                            None,
+                            serde_json::json!({"source": "benchmark_provider"}),
+                        )
+                        .await;
+                    return Err(HandlerError::classified(
+                        "external_outcome_unknown",
+                        ExecutionErrorCategory::Unavailable,
+                        AttemptOutcomeCategory::Ambiguous,
+                    ));
+                }
+            };
+            let provider_result: Value = response.json().await.unwrap_or(Value::Null);
+            if !provider_result
+                .get("effect_id")
+                .is_some_and(Value::is_string)
+                || !provider_result
+                    .get("committed")
+                    .is_some_and(Value::is_boolean)
+            {
+                let _ = context
+                    .record_external_outcome(
+                        ExternalOperationStatus::Unknown,
+                        None,
+                        serde_json::json!({"source": "benchmark_provider"}),
+                    )
+                    .await;
+                return Err(HandlerError::classified(
+                    "external_outcome_unknown",
+                    ExecutionErrorCategory::Unavailable,
+                    AttemptOutcomeCategory::Ambiguous,
+                ));
+            }
+            context
+                .record_external_outcome(
+                    ExternalOperationStatus::ConfirmedApplied,
+                    Some(provider_result.clone()),
+                    serde_json::json!({"source": "benchmark_provider"}),
+                )
+                .await
+                .map_err(|_| HandlerError::new("external_operation_failed"))?;
+            tokio::time::sleep(Duration::from_millis(input.delay_after_commit_ms)).await;
+            Ok(provider_result)
+        },
+    )?;
     Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn test_provider_endpoint() -> Result<reqwest::Url, HandlerError> {
+    let raw = std::env::var("AGENTRIX_TEST_EFFECT_PROVIDER_URL")
+        .map_err(|_| HandlerError::new("invalid_context"))?;
+    parse_test_provider_endpoint(&raw)
+}
+
+#[cfg(feature = "test-support")]
+fn parse_test_provider_endpoint(raw: &str) -> Result<reqwest::Url, HandlerError> {
+    let mut url = reqwest::Url::parse(raw).map_err(|_| HandlerError::new("invalid_context"))?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+        || url.port().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(HandlerError::new("invalid_context"));
+    }
+    url.set_path("/effect");
+    Ok(url)
 }
 
 fn valid_identifier(identifier: &str) -> bool {
@@ -498,7 +604,7 @@ fn valid_identifier(identifier: &str) -> bool {
 
 #[cfg(all(test, feature = "test-support"))]
 mod test_support_tests {
-    use super::reference_handlers;
+    use super::{parse_test_provider_endpoint, reference_handlers};
 
     #[test]
     fn reference_registry_includes_only_expected_test_support_handlers() {
@@ -507,5 +613,26 @@ mod test_support_tests {
         assert!(handlers.contains("test.delay"));
         assert!(handlers.contains("test.confirmed_then_wait"));
         assert!(handlers.contains("test.ambiguous"));
+        assert!(handlers.contains("test.provider_effect_idempotent"));
+    }
+
+    #[test]
+    fn test_provider_is_fixed_to_loopback_http_without_embedded_credentials() {
+        assert_eq!(
+            parse_test_provider_endpoint("http://127.0.0.1:8912/")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8912/effect"
+        );
+        for url in [
+            "http://example.com:8912/",
+            "https://127.0.0.1:8912/",
+            "http://127.0.0.1/",
+            "http://user:secret@127.0.0.1:8912/",
+            "http://127.0.0.1:8912/other",
+            "http://127.0.0.1:8912/?target=other",
+        ] {
+            assert!(parse_test_provider_endpoint(url).is_err(), "{url}");
+        }
     }
 }

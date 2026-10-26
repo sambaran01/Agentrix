@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:reqwest"]
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
@@ -29,6 +29,8 @@ tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+redis.workspace = true
+reqwest = { workspace = true, optional = true }
 uuid.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }

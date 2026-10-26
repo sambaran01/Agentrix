@@ -214,8 +214,18 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     env:
       AGENTRIX_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
+      AGENTRIX_REDIS_URL: redis://127.0.0.1:6379/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -248,6 +258,8 @@ jobs:
           cargo test --locked -p agentrix-worker --features otel
       - name: Run real multi-process worker control-plane acceptance
         run: cargo test --locked -p agentrix-coordinator --features test-support --test worker_process_acceptance -- --ignored --test-threads=1
+      - name: Verify Redis hints cannot authorize results or block PostgreSQL polling
+        run: cargo test --locked -p agentrix-coordinator --features test-support --test redis_hint_security -- --ignored --test-threads=1
       - name: Install Python for cross-language acceptance
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
@@ -266,3 +278,63 @@ jobs:
         env:
           AGENTRIX_DURABLE_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
         run: uv run pytest -q tests/test_durable_e2e.py::test_distributed_langgraph_rag_fault_matrix -ra
+
+  m6-smoke:
+    name: M6 Redis and distributed benchmark smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      pgvector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: agentrix_m6
+          POSTGRES_PASSWORD: agentrix_m6_ci_password
+          POSTGRES_DB: agentrix_m6_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agentrix_m6 -d agentrix_m6_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      AGENTRIX_DURABLE_TEST_DATABASE_URL: postgresql://agentrix_m6:agentrix_m6_ci_password@127.0.0.1:5432/agentrix_m6_test
+      AGENTRIX_TEST_DATABASE_URL: postgresql://agentrix_m6:agentrix_m6_ci_password@127.0.0.1:5432/agentrix_m6_test
+      AGENTRIX_REDIS_URL: redis://127.0.0.1:6379/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          cache: true
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install locked Python workspace and benchmark tooling
+        run: uv sync --locked --all-packages --all-extras
+      - name: Build coordinator and worker with provider fixture support
+        run: cargo build --locked -p agentrix-coordinator -p agentrix-worker --features agentrix-coordinator/test-support
+      - name: Run bounded real-process Redis and PostgreSQL load smoke
+        run: >-
+          uv run python benchmarks/distributed/run_stress.py
+          --workflows 30 --warmups-per-workload 1 --concurrency 10
+          --require-redis
+          --output target/distributed/m6-ci-smoke.json
+      - name: Run separate audited Rust idempotent-effect restart smoke
+        run: >-
+          uv run python benchmarks/distributed/run_effect_cohort.py
+          --workflows 10 --warmups 1 --concurrency 2
+          --delay-after-commit-ms 5000 --restart-after-commits 1
+          --output target/distributed/m6-effect-ci-smoke.json

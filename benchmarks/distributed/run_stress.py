@@ -13,15 +13,17 @@ import importlib
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -33,6 +35,10 @@ if str(ROOT) not in sys.path:
 
 # Imports below need the repository root when this file is run by path.
 from agentrix.durable import AsyncDurableClient  # noqa: E402
+from agentrix.durable.errors import (  # noqa: E402
+    CoordinatorTimeoutError,
+    CoordinatorUnavailableError,
+)
 from agentrix.durable.models import WorkflowStatus  # noqa: E402
 from benchmarks.distributed.workloads import (  # noqa: E402
     SEED,
@@ -161,6 +167,101 @@ class PostgresConnectionSampler:
             self.errors += 1
 
 
+class ProcessResourceSampler:
+    """Record sampled process peaks during the measured interval."""
+
+    def __init__(
+        self,
+        processes: list[tuple[str, Process]],
+        interval_seconds: float = 0.1,
+    ) -> None:
+        self.processes = processes
+        self.interval_seconds = interval_seconds
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.samples = 0
+        self.errors = 0
+        self.peak_rss_by_role: dict[str, dict[int, int]] = {}
+        self.peak_aggregate_rss_by_role: dict[str, int] = {}
+        self.cpu_by_role: dict[str, dict[int, tuple[float, float]]] = {}
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self.stop_event.set()
+        self.thread.join(timeout=3)
+        if self.thread.is_alive() or not self.samples:
+            return {
+                "status": "unavailable",
+                "reason": (
+                    "Resource sampler did not stop within 3 seconds."
+                    if self.thread.is_alive()
+                    else "No process resource samples were collected."
+                ),
+                "sample_count": self.samples,
+                "collection_errors": self.errors,
+            }
+        by_role: dict[str, Any] = {}
+        for role in sorted(self.peak_rss_by_role):
+            rss = self.peak_rss_by_role[role]
+            cpu = self.cpu_by_role.get(role, {})
+            by_role[role] = {
+                "sampled_process_count": len(rss),
+                "sampled_peak_rss_bytes_by_process": rss,
+                "sampled_peak_aggregate_rss_bytes": (
+                    self.peak_aggregate_rss_by_role[role]
+                ),
+                "sampled_cpu_seconds": sum(
+                    max(0.0, last - first) for first, last in cpu.values()
+                ),
+            }
+        return {
+            "status": "measured",
+            "sample_count": self.samples,
+            "sample_interval_seconds": self.interval_seconds,
+            "collection_errors": self.errors,
+            "rss_semantics": (
+                "Peak of periodic RSS samples during the measured interval; "
+                "shorter spikes may be missed."
+            ),
+            "cpu_semantics": (
+                "Difference between first and last sampled cumulative process CPU "
+                "times; activity after the last sample may be missed."
+            ),
+            "unit": {"cpu": "seconds", "rss": "bytes"},
+            "by_role": by_role,
+        }
+
+    def _run(self) -> None:
+        try:
+            psutil = importlib.import_module("psutil")
+        except ImportError:
+            return
+        while not self.stop_event.is_set():
+            self.samples += 1
+            aggregate_rss: dict[str, int] = {}
+            for role, wrapper in self.processes:
+                try:
+                    process = psutil.Process(wrapper.process.pid)
+                    memory = int(process.memory_info().rss)
+                    cpu_seconds = sum(process.cpu_times()[:2])
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    self.errors += 1
+                    continue
+                role_rss = self.peak_rss_by_role.setdefault(role, {})
+                role_rss[process.pid] = max(role_rss.get(process.pid, 0), memory)
+                aggregate_rss[role] = aggregate_rss.get(role, 0) + memory
+                role_cpu = self.cpu_by_role.setdefault(role, {})
+                first, _last = role_cpu.get(process.pid, (cpu_seconds, cpu_seconds))
+                role_cpu[process.pid] = (first, cpu_seconds)
+            for role, memory in aggregate_rss.items():
+                self.peak_aggregate_rss_by_role[role] = max(
+                    self.peak_aggregate_rss_by_role.get(role, 0), memory
+                )
+            self.stop_event.wait(self.interval_seconds)
+
+
 def percentile_summary(samples: list[float], unit: str) -> dict[str, Any]:
     """Summarize variability while avoiding statistical-significance claims."""
     summary = summarize_samples(samples, unit)
@@ -186,6 +287,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("AGENTRIX_DURABLE_TEST_DATABASE_URL"),
         help="isolated loopback PostgreSQL URL; defaults to the durable E2E variable",
     )
+    parser.add_argument(
+        "--redis-url",
+        default=os.environ.get("AGENTRIX_REDIS_URL"),
+        help="isolated loopback Redis URL; defaults to AGENTRIX_REDIS_URL",
+    )
+    parser.add_argument(
+        "--require-redis",
+        action="store_true",
+        help="fail unless Redis is configured and reachable before starting the run",
+    )
     parser.add_argument("--workflows", type=int, default=100)
     parser.add_argument("--duration-seconds", type=int)
     parser.add_argument("--max-workflows", type=int)
@@ -194,6 +305,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rust-workers", type=int, default=2)
     parser.add_argument("--python-workers", type=int, default=2)
     parser.add_argument("--worker-concurrency", type=int, default=1)
+    parser.add_argument(
+        "--restart-coordinator-after",
+        type=int,
+        help=(
+            "restart coordinator during the first in-flight batch after "
+            "this many measured submissions"
+        ),
+    )
+    parser.add_argument(
+        "--crash-python-worker-after",
+        type=int,
+        help=(
+            "crash the first Python worker during its in-flight attempt "
+            "after this many submissions"
+        ),
+    )
     parser.add_argument("--command-timeout-seconds", type=int, default=1800)
     parser.add_argument(
         "--output", type=Path, default=Path("target/distributed/m46-stress.json")
@@ -250,18 +377,93 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("at least two and at most 64 Rust and Python workers are required")
     if not 1 <= args.worker_concurrency <= 64:
         parser.error("--worker-concurrency must be between 1 and 64")
+    for name in ("restart_coordinator_after", "crash_python_worker_after"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+        if (
+            value is not None
+            and args.duration_seconds is None
+            and value >= args.workflows
+        ):
+            parser.error(f"--{name.replace('_', '-')} must be less than --workflows")
     if not 60 <= args.command_timeout_seconds <= 7200:
         parser.error("--command-timeout-seconds must be between 60 and 7200")
     try:
         validate_database_url(args.database_url)
     except ValueError as error:
         parser.error(str(error))
+    if args.redis_url is not None:
+        try:
+            validate_redis_url(args.redis_url)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.require_redis:
+        parser.error("--require-redis requires --redis-url or AGENTRIX_REDIS_URL")
     return args
+
+
+def validate_redis_url(redis_url: str) -> tuple[str, int]:
+    try:
+        parsed = urlsplit(redis_url)
+        host = parsed.hostname
+        port = parsed.port or 6379
+    except ValueError as error:
+        raise ValueError("Redis URL must identify a loopback Redis endpoint") from error
+    if (
+        parsed.scheme != "redis"
+        or host not in {"localhost", "127.0.0.1", "::1"}
+        or not 1 <= port <= 65535
+        or parsed.query
+        or parsed.fragment
+        or (parsed.path.strip("/") and not parsed.path.strip("/").isdigit())
+    ):
+        raise ValueError("Redis URL must identify a loopback Redis endpoint")
+    return host, port
+
+
+def _preflight_redis(redis_url: str, address: tuple[str, int]) -> None:
+    parsed = urlsplit(redis_url)
+
+    def command(connection: socket.socket, *parts: str) -> bytes:
+        encoded = [part.encode("utf-8") for part in parts]
+        request = b"*" + str(len(encoded)).encode() + b"\r\n"
+        request += b"".join(
+            b"$" + str(len(part)).encode() + b"\r\n" + part + b"\r\n"
+            for part in encoded
+        )
+        connection.sendall(request)
+        return connection.recv(4096).split(b"\r\n", 1)[0]
+
+    try:
+        with socket.create_connection(address, timeout=2) as connection:
+            connection.settimeout(2)
+            if parsed.password is not None:
+                password = unquote(parsed.password)
+                username = unquote(parsed.username or "")
+                auth = ("AUTH", username, password) if username else ("AUTH", password)
+                if command(connection, *auth) != b"+OK":
+                    raise RuntimeError
+            database = parsed.path.strip("/")
+            if database and command(connection, "SELECT", database) != b"+OK":
+                raise RuntimeError
+            if command(connection, "PING") != b"+PONG":
+                raise RuntimeError
+    except (OSError, RuntimeError):
+        raise RuntimeError(
+            "configured loopback Redis did not pass the bounded PING preflight"
+        ) from None
 
 
 async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
     database_url = str(args.database_url)
     _require_pgvector(database_url)
+    redis_address = None
+    if args.redis_url is not None:
+        redis_address = validate_redis_url(args.redis_url)
+        _preflight_redis(args.redis_url, redis_address)
+    elif args.require_redis:
+        raise ValueError("Redis is required for this M6 run")
     coordinator_binary = (
         args.otel_coordinator_binary if args.otlp else args.coordinator_binary
     )
@@ -284,6 +486,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
     worker_ids = set(rust_ids + python_ids)
     processes: list[Process] = []
     process_roles: list[tuple[str, Process]] = []
+    fault_events: list[dict[str, Any]] = []
     receiver: Any | None = None
     output_path = Path(args.output)
     if not output_path.is_absolute():
@@ -331,11 +534,16 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
             "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "2",
         }
+        coordinator_environment.pop("AGENTRIX_REDIS_URL", None)
+        if args.redis_url is not None:
+            coordinator_environment["AGENTRIX_REDIS_URL"] = args.redis_url
         if args.otlp:
             assert receiver is not None
             coordinator_environment["AGENTRIX_OTEL_ENDPOINT"] = receiver.http_endpoint
 
-        secrets = (database_url, scoped_url, token)
+        secrets = (database_url, scoped_url, token) + (
+            (args.redis_url,) if args.redis_url is not None else ()
+        )
         coordinator = Process(
             [str(coordinator_binary)],
             coordinator_environment,
@@ -361,6 +569,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             "AGENTRIX_OTEL_MAX_BATCH_SIZE": "16",
             "AGENTRIX_OTEL_EXPORT_TIMEOUT_SECS": "2",
         }
+        worker_environment.pop("AGENTRIX_REDIS_URL", None)
+        if args.redis_url is not None:
+            worker_environment["AGENTRIX_REDIS_URL"] = args.redis_url
         existing_pythonpath = worker_environment.get("PYTHONPATH")
         worker_environment["PYTHONPATH"] = os.pathsep.join(
             value for value in (str(ROOT), existing_pythonpath) if value
@@ -440,7 +651,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             storage_before = _storage_snapshot(scoped_url)
             process_before = _process_snapshot(process_roles)
             connection_sampler = PostgresConnectionSampler(scoped_url)
+            resource_sampler = ProcessResourceSampler(process_roles)
             connection_sampler.start()
+            resource_sampler.start()
             measurement_started = time.perf_counter()
             deadline = (
                 measurement_started + args.duration_seconds
@@ -449,6 +662,8 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             )
             next_sample_index = 0
             measured_target = args.workflows
+            coordinator_restarted = False
+            python_worker_crashed = False
             while True:
                 if deadline is None and next_sample_index >= measured_target:
                     break
@@ -470,16 +685,64 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                     break
                 _ensure_alive(processes, "workflow submission")
                 indices = range(next_sample_index, next_sample_index + batch_size)
+                inject_coordinator = (
+                    args.restart_coordinator_after is not None
+                    and not coordinator_restarted
+                    and next_sample_index >= args.restart_coordinator_after
+                )
+                inject_worker = (
+                    args.crash_python_worker_after is not None
+                    and not python_worker_crashed
+                    and next_sample_index >= args.crash_python_worker_after
+                )
+                submissions_complete = asyncio.Event()
+                mark_submitted = _submission_notifier(batch_size, submissions_complete)
+
+                fault_tasks: list[asyncio.Task[dict[str, Any]]] = []
+                if inject_coordinator:
+                    fault_tasks.append(
+                        asyncio.create_task(
+                            _restart_coordinator_during_claim(
+                                submissions_complete,
+                                scoped_url,
+                                processes,
+                                process_roles,
+                                coordinator_environment,
+                                coordinator_binary,
+                                base_url,
+                                temp_dir,
+                                secrets,
+                            )
+                        )
+                    )
+                    coordinator_restarted = True
+                if inject_worker:
+                    fault_tasks.append(
+                        asyncio.create_task(
+                            _crash_python_worker_during_claim(
+                                submissions_complete,
+                                scoped_url,
+                                processes,
+                                python_ids[0],
+                                processes[1 + args.rust_workers],
+                            )
+                        )
+                    )
+                    python_worker_crashed = True
                 batch = await asyncio.gather(
                     *(
                         _run_sample(
                             client,
                             workload=WORKLOADS[index % len(WORKLOADS)],
                             sample_index=index,
+                            on_submitted=mark_submitted if fault_tasks else None,
+                            tolerate_coordinator_outage=bool(fault_tasks),
                         )
                         for index in indices
                     )
                 )
+                if fault_tasks:
+                    fault_events.extend(await asyncio.gather(*fault_tasks))
                 workflow_results.extend(batch)
                 for sample in batch:
                     if sample.workflow_id is not None:
@@ -488,6 +751,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
 
             measurement_ended = time.perf_counter()
             connection_metrics = connection_sampler.stop()
+            sampled_resources = resource_sampler.stop()
             process_after = _process_snapshot(process_roles)
             storage_after = _storage_snapshot(scoped_url)
 
@@ -526,12 +790,21 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             for sample in workflow_results
             if sample.status != WorkflowStatus.COMPLETED.value
         )
+        requested_faults = sum(
+            value is not None
+            for value in (
+                args.restart_coordinator_after,
+                args.crash_python_worker_after,
+            )
+        )
         report = {
             "schema_version": "agentrix-distributed-stress/v1",
             "generated_at_utc": datetime.now(UTC).isoformat(),
             "status": (
                 "passed"
-                if failures == 0 and _all_invariants_passed(violations)
+                if failures == 0
+                and _all_invariants_passed(violations)
+                and len(fault_events) == requested_faults
                 else "failed"
             ),
             "seed": SEED,
@@ -564,6 +837,23 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 "workloads": list(WORKLOADS),
                 "paid_external_llm_calls": 0,
             },
+            "redis_wake_hints": {
+                "mode": "loopback_streams" if redis_address is not None else "disabled",
+                "preflight": "passed" if redis_address is not None else "not_run",
+                "host": None if redis_address is None else redis_address[0],
+                "port": None if redis_address is None else redis_address[1],
+            },
+            "fault_events": fault_events,
+            "fault_schedule": {
+                "restart_coordinator_after_submissions": (
+                    args.restart_coordinator_after
+                ),
+                "crash_python_worker_after_submissions": (
+                    args.crash_python_worker_after
+                ),
+                "requested_fault_count": requested_faults,
+                "observed_fault_count": len(fault_events),
+            },
             "metrics": metrics,
             "postgres_connection_usage": connection_metrics,
             "postgres_storage": {
@@ -586,6 +876,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             "process_resources": _resource_delta(
                 process_roles, process_before, process_after
             ),
+            "sampled_process_resources": sampled_resources,
             "exporter": {
                 "queue_capacity": 64 if args.otlp else None,
                 "batch_capacity": 16 if args.otlp else None,
@@ -639,11 +930,140 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
         temp.cleanup()
 
 
+def _submission_notifier(expected: int, event: asyncio.Event) -> Callable[[], None]:
+    submitted = 0
+
+    def mark() -> None:
+        nonlocal submitted
+        submitted += 1
+        if submitted == expected:
+            event.set()
+
+    return mark
+
+
+def _wait_for_running_attempt(database_url: str, worker_id: UUID | None) -> str:
+    deadline = time.monotonic() + 30
+    query = """
+        SELECT id::text
+        FROM workflow_step_attempts
+        WHERE status = 'RUNNING'
+          AND (%s::uuid IS NULL OR worker_id = %s::uuid)
+        ORDER BY started_at DESC
+        LIMIT 1
+    """
+    with psycopg.connect(
+        database_url,
+        connect_timeout=3,
+        autocommit=True,
+        options="-c statement_timeout=1000",
+    ) as connection:
+        while time.monotonic() < deadline:
+            row = connection.execute(
+                query, (str(worker_id) if worker_id else None,) * 2
+            ).fetchone()
+            if row is not None:
+                return str(row[0])
+            time.sleep(0.05)
+    raise TimeoutError("no active attempt observed for deterministic process fault")
+
+
+def _crash_process(wrapper: Process) -> None:
+    wrapper.process.kill()
+    wrapper.process.wait(timeout=5)
+    wrapper.log.close()
+    wrapper.stopped = True
+
+
+async def _restart_coordinator_during_claim(
+    submissions_complete: asyncio.Event,
+    database_url: str,
+    processes: list[Process],
+    process_roles: list[tuple[str, Process]],
+    environment: dict[str, str],
+    binary: Path,
+    base_url: str,
+    temp_dir: Path,
+    secrets: tuple[str, ...],
+) -> dict[str, Any]:
+    await asyncio.wait_for(submissions_complete.wait(), timeout=30)
+    attempt_id = await asyncio.to_thread(_wait_for_running_attempt, database_url, None)
+    previous = processes[0]
+    old_pid = previous.process.pid
+    started = time.perf_counter()
+    await asyncio.to_thread(_crash_process, previous)
+    replacement = Process(
+        [str(binary)], environment, temp_dir / "coordinator-restarted.log", secrets
+    )
+    processes[0] = replacement
+    process_roles[0] = ("coordinator", replacement)
+    await asyncio.to_thread(wait_for_coordinator, base_url, replacement, 30)
+    return {
+        "type": "coordinator_crash_restart",
+        "trigger": "persisted_running_attempt_after_batch_submission",
+        "observed_attempt_id": attempt_id,
+        "old_pid": old_pid,
+        "new_pid": replacement.process.pid,
+        "coordinator_ready_after_ms": (time.perf_counter() - started) * 1000,
+        "workflow_recovery_latency_ms": None,
+        "workflow_recovery_latency_status": "not_measured_by_this_hook",
+    }
+
+
+async def _crash_python_worker_during_claim(
+    submissions_complete: asyncio.Event,
+    database_url: str,
+    processes: list[Process],
+    worker_id: UUID,
+    target: Process,
+) -> dict[str, Any]:
+    await asyncio.wait_for(submissions_complete.wait(), timeout=30)
+    attempt_id = await asyncio.to_thread(
+        _wait_for_running_attempt, database_url, worker_id
+    )
+    await asyncio.to_thread(_crash_process, target)
+    processes.remove(target)
+    return {
+        "type": "python_worker_crash",
+        "trigger": "persisted_running_attempt_after_batch_submission",
+        "observed_attempt_id": attempt_id,
+        "worker_id": str(worker_id),
+        "pid": target.process.pid,
+        "recovery_latency_ms": None,
+        "recovery_latency_status": "not_measured_by_this_hook",
+    }
+
+
+async def _wait_during_coordinator_restart(
+    client: AsyncDurableClient,
+    workflow_id: UUID,
+    timeout_seconds: float = WORKFLOW_WAIT_TIMEOUT_SECONDS,
+) -> Any:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            workflow = await client.get_workflow(workflow_id)
+        except (CoordinatorUnavailableError, CoordinatorTimeoutError):
+            await asyncio.sleep(0.05)
+            continue
+        if (
+            workflow.status.is_terminal
+            or workflow.status is WorkflowStatus.NEEDS_ATTENTION
+        ):
+            return workflow
+        await asyncio.sleep(0.05)
+    raise TimeoutError(
+        "workflow did not reach terminal state after coordinator restart"
+    )
+
+
 async def _run_sample(
     client: AsyncDurableClient,
     *,
     workload: str,
     sample_index: int,
+    on_submitted: Callable[[], None] | None = None,
+    tolerate_coordinator_outage: bool = False,
 ) -> SampleResult:
     steps = make_steps(workload, sample_index)
     started = time.perf_counter_ns()
@@ -655,11 +1075,16 @@ async def _run_sample(
             input={"fixture_seed": SEED, "sample_index": sample_index},
         )
         workflow_id = workflow.id
-        completed = await client.wait_for_workflow(
-            workflow.id,
-            timeout=WORKFLOW_WAIT_TIMEOUT_SECONDS,
-            poll_interval=0.05,
-        )
+        if on_submitted is not None:
+            on_submitted()
+        if tolerate_coordinator_outage:
+            completed = await _wait_during_coordinator_restart(client, workflow.id)
+        else:
+            completed = await client.wait_for_workflow(
+                workflow.id,
+                timeout=WORKFLOW_WAIT_TIMEOUT_SECONDS,
+                poll_interval=0.05,
+            )
         elapsed = (time.perf_counter_ns() - started) / 1_000_000
         if completed.status is not WorkflowStatus.COMPLETED:
             return SampleResult(
@@ -688,7 +1113,14 @@ async def _run_sample(
             WorkflowStatus.COMPLETED.value,
             len(steps),
         )
-    except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as error:
+    except (
+        httpx.HTTPError,
+        CoordinatorUnavailableError,
+        CoordinatorTimeoutError,
+        TimeoutError,
+        RuntimeError,
+        ValueError,
+    ) as error:
         elapsed = (time.perf_counter_ns() - started) / 1_000_000
         return SampleResult(
             workflow_id,

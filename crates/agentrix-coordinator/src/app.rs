@@ -43,6 +43,7 @@ use crate::{
         TimelineRecord, WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowListItem,
         WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository, WorkflowStateCounts,
     },
+    redis_wake::RedisWakePublisher,
     worker_auth::WorkerCredential,
     worker_registry::{WorkerRegistry, WorkerRegistryError},
 };
@@ -62,6 +63,7 @@ pub struct AppState {
     pub(crate) remote_execution_enabled: bool,
     pub(crate) python_remote_handler_ids: Vec<String>,
     pub(crate) execution: ExecutionConfig,
+    pub(crate) redis_wake: Option<RedisWakePublisher>,
 }
 
 pub fn build_router(config: AppConfig) -> Router {
@@ -84,11 +86,37 @@ pub fn build_router_with_execution(
     build_router_internal(config, repository, Some(handlers), Some(workers))
 }
 
+pub fn build_router_with_execution_and_redis(
+    config: AppConfig,
+    repository: Option<WorkflowRepository>,
+    handlers: StepHandlerRegistry,
+    workers: WorkerReadiness,
+    redis_wake: Option<RedisWakePublisher>,
+) -> Router {
+    build_router_internal_with_redis(
+        config,
+        repository,
+        Some(handlers),
+        Some(workers),
+        redis_wake,
+    )
+}
+
 fn build_router_internal(
     config: AppConfig,
     repository: Option<WorkflowRepository>,
     handlers: Option<StepHandlerRegistry>,
     workers: Option<WorkerReadiness>,
+) -> Router {
+    build_router_internal_with_redis(config, repository, handlers, workers, None)
+}
+
+fn build_router_internal_with_redis(
+    config: AppConfig,
+    repository: Option<WorkflowRepository>,
+    handlers: Option<StepHandlerRegistry>,
+    workers: Option<WorkerReadiness>,
+    redis_wake: Option<RedisWakePublisher>,
 ) -> Router {
     let worker_registry = if config.worker_control.enabled {
         repository.as_ref().map(|repository| {
@@ -122,6 +150,7 @@ fn build_router_internal(
         remote_execution_enabled: config.execution_mode == WorkflowExecutionMode::Remote,
         python_remote_handler_ids: config.worker_control.python_handler_allowlist.clone(),
         execution: config.execution.clone(),
+        redis_wake,
     };
 
     let mut router = Router::new()
@@ -648,6 +677,9 @@ async fn submit_remote_result(
     };
     let acknowledgement =
         serde_json::from_value(acknowledgement).map_err(|_| ApiError::internal())?;
+    if let Some(publisher) = &state.redis_wake {
+        publisher.notify();
+    }
     Ok(Json(acknowledgement))
 }
 
@@ -1109,6 +1141,9 @@ async fn create_workflow(
         }
     }
     .map_err(ApiError::Persistence)?;
+    if let Some(publisher) = &state.redis_wake {
+        publisher.notify();
+    }
     #[cfg(feature = "test-support")]
     if std::env::var("AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT").is_ok_and(|value| value == "1") {
         std::future::pending::<()>().await;

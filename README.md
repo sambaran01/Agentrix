@@ -37,7 +37,7 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
 | M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.6 technically accepted locally; release-security blocked by Chroma; hosted CI unverified |
 | M5 | Developer studio | M5.1–M5.2 technically accepted locally; release security blocked by Chroma |
-| M6 | Redis Streams, distributed workers, scale benchmarks | Not started |
+| M6 | Redis Streams, distributed workers, scale benchmarks | In progress; local acceptance blocked on Redis/pgvector benchmark infrastructure |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
 See [M2 release readiness](docs/M2_RELEASE_READINESS.md) for audited limitations and verification evidence.
@@ -519,9 +519,13 @@ structured evidence using `POST /v1/workflows/{id}/steps/{step_id}/resolve`.
 That unauthenticated administrative route is available only on the loopback
 local-development API. M5.2 adds dependency-gated DAG scheduling with serial
 dispatch inside each workflow. The Python worker protocol and distributed
-worker execution are available for supported pure handlers; Redis Streams
-remains future non-authoritative coordination. Custom Rust handlers are
-trusted code, not a sandbox.
+worker execution are available for supported pure handlers. The M6 Redis
+implementation publishes payload-free loopback wake hints to Rust workers;
+PostgreSQL remains the only claim authority and timed HTTP polling handles lost
+hints or Redis outages. Remote Redis/TLS is unsupported. Custom Rust handlers
+are trusted code, not a sandbox. M6 is in progress and has not passed its
+1,000-workflow acceptance experiment; see
+[M6 acceptance evidence](docs/M6_DISTRIBUTED_ACCEPTANCE.md).
 
 In persistent mode /health/live remains independent of PostgreSQL, while
 /health/ready returns 503 when the database cannot be reached. Execution mode

@@ -12,7 +12,7 @@ historical effects never recommitted; CLI exit behavior and plugin trust boundar
 **Recovery (M3):** crash at every state/effect boundary, stale leases, duplicate delivery, coordinator restart.
 **Security (M4):** unauthorized tool blocked, approval persisted/expired/rejected, input injection and redaction.
 **End-to-end (M5):** UI backed by actual run records, safe local bind, trace-to-assertion navigation.
-**Performance (M6):** reproducible concurrency, fault rate, latency, resource usage, effect safety.
+**Performance (M6):** reproducible concurrency, fault rate, latency, sampled peak process resources, and provider-audited effect safety. Run `benchmarks/distributed/run_stress.py` for the 1,000-workflow Python-worker load, and `run_effect_cohort.py` separately for local Rust provider-idempotency recovery. Both require disposable loopback infrastructure; the load harness requires pgvector, and Redis hint acceptance requires a real Redis service. The M6 CI smoke job runs bounded profiles against disposable pgvector and Redis services.
 
 ## Mandatory M1 cases
 1. Invalid schema version and unknown keys rejected.
@@ -167,7 +167,8 @@ confirmed-applied recovery, query-only reconciliation, timeout-after-commit,
 pre-invocation lease expiry, event evidence, and sanitized evidence. All tests
 use disposable `agentrix_test[_suffix]` schemas. M3.5+ will cover Python worker
 protocol compatibility; M6 tests additionally cover duplicate Redis Streams
-delivery against PostgreSQL truth.
+delivery against PostgreSQL truth, bounded hint/poll behavior, a 1,000-workflow
+fault/restart experiment, and comparable baselines.
 
 M3.5 adds mocked HTTPX contract tests for strict response models, unknown enum
 rejection, additive fields, UUID/datetime parsing, pagination, timeout and

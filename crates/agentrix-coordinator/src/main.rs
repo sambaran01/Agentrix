@@ -1,12 +1,13 @@
 use std::future::pending;
 
 use agentrix_coordinator::{
-    app::{build_router_with_execution, build_router_with_repository},
+    app::{build_router_with_execution_and_redis, build_router_with_repository},
     config::{AppConfig, PersistenceMode, WorkflowExecutionMode},
     execution::{WorkerPool, reference_handlers},
     lifecycle::{ShutdownOutcome, serve_with_shutdown},
     logging::initialize_tracing,
     persistence::{MigrationMode, WorkflowRepository, create_pool},
+    redis_wake::RedisWakePublisher,
     retention::{DiagnosticRetentionConfig, run_diagnostic_retention},
     worker_registry::{WorkerRegistry, run_expiration_scanner},
 };
@@ -115,6 +116,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let shutdown_timeout = config.shutdown_timeout;
+    let (redis_wake, redis_task) = match std::env::var("AGENTRIX_REDIS_URL") {
+        Ok(url) => {
+            let (publisher, task) = RedisWakePublisher::start(&url)?;
+            (Some(publisher), Some(task))
+        }
+        Err(std::env::VarError::NotPresent) => (None, None),
+        Err(_) => anyhow::bail!("invalid AGENTRIX_REDIS_URL"),
+    };
     let service_name = config.service_name.clone();
     let worker_shutdown = worker_pool.as_ref().map(WorkerPool::shutdown_sender);
     let worker_control_shutdown_signal = worker_control_shutdown.clone();
@@ -126,12 +135,19 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let app = match (handler_registry, worker_readiness) {
-        (Some(handlers), Some(readiness)) => {
-            build_router_with_execution(config.clone(), repository.clone(), handlers, readiness)
-        }
+        (Some(handlers), Some(readiness)) => build_router_with_execution_and_redis(
+            config.clone(),
+            repository.clone(),
+            handlers,
+            readiness,
+            redis_wake,
+        ),
         _ => build_router_with_repository(config, repository),
     };
     let result = serve_with_shutdown(listener, app, shutdown_signal, shutdown_timeout).await;
+    if let Some(task) = redis_task {
+        task.abort();
+    }
 
     worker_control_shutdown.send_replace(true);
     if let Some(scanner) = retention_scanner.take()

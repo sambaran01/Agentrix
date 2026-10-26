@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod handlers;
+mod redis_wake;
 
 use std::{
     env, fmt,
@@ -46,6 +47,7 @@ const REQUEST_TIMEOUT_MAX_SECONDS: u64 = 30;
 const SHUTDOWN_TIMEOUT_MAX_SECONDS: u64 = 30;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+const MIN_REDIS_WAKE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 struct WorkerConfig {
@@ -62,6 +64,7 @@ struct WorkerConfig {
     execution_enabled: bool,
     diagnostics_enabled: bool,
     handler_registry: WorkerHandlerRegistry,
+    redis_url: Option<String>,
 }
 
 impl fmt::Debug for WorkerConfig {
@@ -80,6 +83,7 @@ impl fmt::Debug for WorkerConfig {
             .field("retry_max_delay", &self.retry_max_delay)
             .field("execution_enabled", &self.execution_enabled)
             .field("diagnostics_enabled", &self.diagnostics_enabled)
+            .field("redis_url", &self.redis_url.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -98,6 +102,11 @@ impl WorkerConfig {
         validate_auth_token(&credential)?;
         let execution_enabled = parse_bool("AGENTRIX_WORKER_EXECUTION_ENABLED", false)?;
         let diagnostics_enabled = parse_bool("AGENTRIX_DIAGNOSTICS_ENABLED", true)?;
+        let redis_url = match env::var("AGENTRIX_REDIS_URL") {
+            Ok(url) => Some(url),
+            Err(env::VarError::NotPresent) => None,
+            Err(_) => bail!("invalid AGENTRIX_REDIS_URL"),
+        };
         let handler_registry = WorkerHandlerRegistry::reference();
         let supported_handlers = handler_registry.identifiers();
         let configured_handler_ids = env::var("AGENTRIX_WORKER_HANDLER_IDS")
@@ -196,6 +205,7 @@ impl WorkerConfig {
             execution_enabled,
             diagnostics_enabled,
             handler_registry,
+            redis_url,
         })
     }
 }
@@ -229,13 +239,32 @@ async fn main() -> anyhow::Result<()> {
         .context("build coordinator HTTP client")?;
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     tokio::spawn(shutdown_signal(shutdown_sender));
+    let (redis_receiver, redis_task) = if config.execution_enabled {
+        match config.redis_url.as_deref() {
+            Some(url) => {
+                let (receiver, task) = redis_wake::start(url, shutdown_receiver.clone())?;
+                (Some(receiver), Some(task))
+            }
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let result = async {
-        let final_registration =
-            run_control_loop(config.clone(), client.clone(), shutdown_receiver.clone()).await?;
+        let final_registration = run_control_loop(
+            config.clone(),
+            client.clone(),
+            shutdown_receiver.clone(),
+            redis_receiver,
+        )
+        .await?;
         notify_stopped(&config, &client, final_registration).await;
         Ok(())
     }
     .await;
+    if let Some(task) = redis_task {
+        task.abort();
+    }
     telemetry.shutdown();
     result
 }
@@ -244,9 +273,10 @@ async fn run_control_loop(
     config: WorkerConfig,
     client: Client,
     shutdown: watch::Receiver<bool>,
+    redis_wake: Option<watch::Receiver<u64>>,
 ) -> anyhow::Result<Option<(WorkerInstanceId, u64, u64)>> {
     if config.execution_enabled {
-        run_execution_control_loop(config, client, shutdown).await
+        run_execution_control_loop(config, client, shutdown, redis_wake).await
     } else {
         run_registration_control_loop(config, client, shutdown).await
     }
@@ -361,6 +391,7 @@ async fn run_execution_control_loop(
     config: WorkerConfig,
     client: Client,
     mut shutdown: watch::Receiver<bool>,
+    mut redis_wake: Option<watch::Receiver<u64>>,
 ) -> anyhow::Result<Option<(WorkerInstanceId, u64, u64)>> {
     let instance_id = WorkerInstanceId::new();
     let mut registration_request = WorkerRegisterRequest {
@@ -377,6 +408,8 @@ async fn run_execution_control_loop(
     let mut retry_round = 0_u32;
     let mut next_registration_heartbeat = Instant::now();
     let mut next_claim = Instant::now();
+    let mut hint_wake_allowed = true;
+    let mut last_hint_trigger: Option<Instant> = None;
     let mut active_tasks = tokio::task::JoinSet::new();
     let concurrency = usize::from(config.capabilities.max_concurrency);
 
@@ -395,6 +428,7 @@ async fn run_execution_control_loop(
                     );
                     next_registration_heartbeat = Instant::now();
                     next_claim = Instant::now();
+                    hint_wake_allowed = true;
                     retry_round = 0;
                     registration = Some(accepted);
                 }
@@ -466,6 +500,7 @@ async fn run_execution_control_loop(
             match claim_task(&config, &client, &claim_request).await {
                 Ok(TaskClaimResponse::Assigned { task }) => {
                     next_claim = Instant::now();
+                    hint_wake_allowed = true;
                     retry_round = 0;
                     let task_config = config.clone();
                     let task_client = client.clone();
@@ -483,12 +518,14 @@ async fn run_execution_control_loop(
                 Ok(TaskClaimResponse::NoWorkAvailable { retry_after_ms }) => {
                     next_claim =
                         Instant::now() + Duration::from_millis(retry_after_ms.clamp(50, 5_000));
+                    hint_wake_allowed = true;
                     retry_round = 0;
                 }
                 Err(error) if error.code.as_deref() == Some("worker_generation_stale") => {
                     warn!(worker_id = %config.worker_id, "claim rejected for stale generation; re-registering");
                     registration = None;
                     sequence = 1;
+                    hint_wake_allowed = false;
                     continue;
                 }
                 Err(error) if error.permanent => return Err(error.into()),
@@ -497,11 +534,16 @@ async fn run_execution_control_loop(
                     retry_round = retry_round.saturating_add(1);
                     next_claim = Instant::now()
                         + backoff(retry_round, config.retry_base_delay, config.retry_max_delay);
+                    hint_wake_allowed = false;
                 }
             }
         }
 
-        let wake_at = next_registration_heartbeat.min(next_claim);
+        let wake_at = if active_tasks.len() < concurrency {
+            next_registration_heartbeat.min(next_claim)
+        } else {
+            next_registration_heartbeat
+        };
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { break; }
@@ -509,6 +551,22 @@ async fn run_execution_control_loop(
             completed = active_tasks.join_next(), if !active_tasks.is_empty() => {
                 if let Some(Err(error)) = completed {
                     warn!(error = %error, "remote task worker task failed");
+                }
+            }
+            changed = async {
+                match &mut redis_wake {
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_ok() {
+                    let now = Instant::now();
+                    if accept_redis_wake(hint_wake_allowed, last_hint_trigger, now) {
+                        next_claim = now;
+                        last_hint_trigger = Some(now);
+                    }
+                } else {
+                    redis_wake = None;
                 }
             }
             _ = tokio::time::sleep_until(wake_at) => {}
@@ -522,6 +580,10 @@ async fn run_execution_control_loop(
         }
     }
     Ok(registration.map(|accepted| (instance_id, accepted.registration_generation, sequence)))
+}
+
+fn accept_redis_wake(allowed: bool, last_trigger: Option<Instant>, now: Instant) -> bool {
+    allowed && last_trigger.is_none_or(|last| now >= last + MIN_REDIS_WAKE_INTERVAL)
 }
 
 async fn claim_task(
@@ -1340,6 +1402,19 @@ mod tests {
     }
 
     #[test]
+    fn redis_hints_respect_error_backoff_and_rate_limit() {
+        let now = Instant::now();
+        assert!(!accept_redis_wake(false, None, now));
+        assert!(accept_redis_wake(true, None, now));
+        assert!(!accept_redis_wake(true, Some(now), now));
+        assert!(accept_redis_wake(
+            true,
+            Some(now),
+            now + MIN_REDIS_WAKE_INTERVAL,
+        ));
+    }
+
+    #[test]
     fn worker_debug_output_omits_credentials_and_metadata() {
         let config = WorkerConfig {
             worker_id: WorkerId::new(),
@@ -1360,10 +1435,12 @@ mod tests {
             execution_enabled: false,
             diagnostics_enabled: true,
             handler_registry: WorkerHandlerRegistry::reference(),
+            redis_url: Some("redis://secret@127.0.0.1/".to_owned()),
         };
         let debug = format!("{config:?}");
         assert!(!debug.contains("do-not-log-this-worker-secret"));
         assert!(!debug.contains("metadata-secret"));
+        assert!(!debug.contains("secret@"));
         assert!(debug.contains("[REDACTED]"));
     }
 

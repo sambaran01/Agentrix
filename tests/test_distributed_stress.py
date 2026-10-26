@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from benchmarks.distributed.provider import AuditProvider  # noqa: E402
 from benchmarks.distributed.run_stress import (  # noqa: E402
     PYTHON_HANDLER_IDS,
+    ProcessResourceSampler,
     SampleResult,
     _all_invariants_passed,
     _build_metrics,
+    _submission_notifier,
+    validate_redis_url,
 )
 from benchmarks.distributed.workers import (  # noqa: E402
     build_distributed_stress_registry,
@@ -25,6 +31,89 @@ from benchmarks.distributed.workloads import (  # noqa: E402
 
 from agentrix.durable.models import WorkflowStatus  # noqa: E402
 from agentrix.worker.registry import WorkerExecutionContext  # noqa: E402
+
+
+def test_resource_sampler_reports_simultaneous_peak_not_sum_of_pid_peaks(
+    monkeypatch: object,
+) -> None:
+    class StopAfterTwoSamples:
+        sample = 0
+
+        def is_set(self) -> bool:
+            return self.sample >= 2
+
+        def wait(self, _interval: float) -> None:
+            self.sample += 1
+
+    stop = StopAfterTwoSamples()
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def memory_info(self) -> SimpleNamespace:
+            values = {0: {1: 100, 2: 20}, 1: {1: 20, 2: 100}}
+            return SimpleNamespace(rss=values[stop.sample][self.pid])
+
+        def cpu_times(self) -> tuple[float, float]:
+            return (float(stop.sample), 0.0)
+
+    original_import = importlib.import_module
+
+    def fake_import(name: str) -> object:
+        return (
+            SimpleNamespace(Process=FakeProcess)
+            if name == "psutil"
+            else original_import(name)
+        )
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)  # type: ignore[attr-defined]
+    wrappers = [
+        ("worker", SimpleNamespace(process=SimpleNamespace(pid=1))),
+        ("worker", SimpleNamespace(process=SimpleNamespace(pid=2))),
+    ]
+    sampler = ProcessResourceSampler(wrappers)  # type: ignore[arg-type]
+    sampler.stop_event = stop  # type: ignore[assignment]
+    sampler._run()
+
+    assert sampler.samples == 2
+    assert sampler.peak_aggregate_rss_by_role["worker"] == 120
+    assert sampler.peak_rss_by_role["worker"] == {1: 100, 2: 100}
+
+
+def test_provider_audit_counts_commits_separately_from_idempotent_replays(
+    tmp_path: Path,
+) -> None:
+    provider = AuditProvider.__new__(AuditProvider)
+    provider.audit_path = tmp_path / "provider-audit.jsonl"
+    provider.commits = []
+    provider.by_key = {}
+    provider.replays = 0
+    _status, first = provider.commit("op-1", "idem-1")
+    _status, replay = provider.commit("op-1", "idem-1")
+    _status, unsafe = provider.commit("op-2", None)
+    _status, duplicate_unsafe = provider.commit("op-2", None)
+    audit = provider.snapshot()
+
+    assert first["committed"] is True
+    assert replay == {"effect_id": first["effect_id"], "committed": False}
+    assert unsafe["committed"] is True
+    assert duplicate_unsafe["committed"] is True
+    assert audit["committed_effect_count"] == 3
+    assert audit["duplicate_committed_effect_count"] == 1
+    assert audit["idempotent_replay_count"] == 1
+    assert len((tmp_path / "provider-audit.jsonl").read_text().splitlines()) == 3
+
+
+def test_fault_trigger_waits_for_all_batch_submissions() -> None:
+    event = asyncio.Event()
+    submitted = _submission_notifier(3, event)
+
+    submitted()
+    submitted()
+    assert not event.is_set()
+    submitted()
+    assert event.is_set()
 
 
 def test_stress_workloads_are_deterministic_and_cover_required_classes() -> None:
@@ -132,6 +221,22 @@ def test_report_passes_only_when_every_invariant_passes() -> None:
         {"fencing": {"passed": True}, "attribution": {"passed": False}}
     )
     assert not _all_invariants_passed({"fencing": {"status": "unknown"}})
+
+
+def test_redis_benchmark_target_is_loopback_only() -> None:
+    assert validate_redis_url("redis://127.0.0.1:6379/0") == ("127.0.0.1", 6379)
+    assert validate_redis_url("redis://localhost/") == ("localhost", 6379)
+    for url in (
+        "rediss://127.0.0.1:6379/0",
+        "redis://redis.example:6379/0",
+        "redis://127.0.0.1:6379/not-a-database",
+        "redis://127.0.0.1:6379/0?option=value",
+    ):
+        try:
+            validate_redis_url(url)
+        except ValueError:
+            continue
+        raise AssertionError(f"unsafe Redis benchmark URL accepted: {url}")
 
 
 def test_throughput_uses_total_measurement_window_not_longest_sample() -> None:
