@@ -142,7 +142,7 @@ describe("workflow detail inspection", () => {
     vi.spyOn(api, "getWorkflowListItem").mockResolvedValue(listItem);
   });
 
-  it("shows persisted timeline evidence and leaves the missing start time unavailable", async () => {
+  it("shows persisted timeline evidence and keeps start-derived duration unavailable when no start event exists", async () => {
     vi.spyOn(api, "getTimeline").mockResolvedValue(timelinePage([
       {
         event_id: "event-completed",
@@ -172,7 +172,8 @@ describe("workflow detail inspection", () => {
     renderPage();
 
     expect(await screen.findByRole("heading", { name: "dispatch run" })).toBeInTheDocument();
-    expect(screen.getByText("Unavailable · no separate timestamp persisted")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable · no workflow.started evidence loaded")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable · start or completion evidence is missing")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /workflow · completed/i }));
     expect(await screen.findByRole("region", { name: "Selected timeline evidence" })).toBeInTheDocument();
     expect(screen.getByText("event-completed")).toBeInTheDocument();
@@ -233,6 +234,31 @@ describe("workflow detail inspection", () => {
     expect(await screen.findByText("Span hierarchy")).toBeInTheDocument();
     expect(api.getTrace).toHaveBeenCalledWith(workflowId, { limit: 100, offset: 0 }, expect.any(AbortSignal));
   });
+
+  it("opens a directly linked persisted attempt in the trace inspector", async () => {
+    vi.spyOn(api, "listAttempts").mockResolvedValue([attempt]);
+    vi.spyOn(api, "getTrace").mockResolvedValue(tracePage());
+
+    renderPage(`/workflows/${workflowId}?tab=trace&step=${step.id}&attempt=${attempt.id}`);
+
+    expect(await screen.findByRole("region", { name: "Attempt 1 details" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Attempt 1 details" })).getByText("python-worker-7")).toBeInTheDocument();
+    expect(api.listAttempts).toHaveBeenCalledWith(workflowId, step.id, { limit: 100 }, expect.any(AbortSignal));
+  });
+
+  it("derives workflow duration from the persisted workflow.started projection, never creation time", async () => {
+    vi.mocked(api.getWorkflowListItem).mockResolvedValue({
+      ...listItem,
+      started_at: "2026-10-25T10:00:01Z",
+      duration_ms: 3_000,
+    });
+
+    renderPage();
+
+    const summary = await screen.findByRole("region", { name: "Workflow summary" });
+    expect(within(summary).getByText("Started").nextElementSibling).not.toHaveTextContent("Unavailable");
+    expect(within(summary).getByText("Duration").nextElementSibling).toHaveTextContent("3.00 s");
+  });
 });
 
 describe("persisted workflow graph inspection", () => {
@@ -267,7 +293,7 @@ describe("persisted workflow graph inspection", () => {
     await user.click(screen.getByRole("button", { name: "Execution graph" }));
 
     const panel = await screen.findByRole("region", { name: "Execution graph" });
-    const diagram = await within(panel).findByRole("img", { name: "Persisted dependency diagram" });
+    const diagram = await within(panel).findByRole("group", { name: "Persisted dependency diagram" });
     expect(within(diagram).getByText("root-a → join")).toBeInTheDocument();
     expect(within(diagram).queryByText("root-b → join")).not.toBeInTheDocument();
     const table = await within(panel).findByRole("table", { name: "Persisted workflow dependencies" });
@@ -333,6 +359,26 @@ describe("persisted workflow graph inspection", () => {
     expect(screen.queryByRole("table", { name: "Persisted workflow dependencies" })).not.toBeInTheDocument();
     expect(api.listSteps).not.toHaveBeenCalled();
     expect(api.getTimeline).not.toHaveBeenCalled();
+  });
+
+  it("selects a persisted DAG node and inspects its bounded attempt evidence", async () => {
+    vi.spyOn(api, "listAttempts").mockResolvedValue([{ ...attempt, step_id: "join" }]);
+    vi.spyOn(api, "getTrace").mockResolvedValue(tracePage([{ ...span, step_id: "join" }]));
+    const user = userEvent.setup();
+    renderPage(`/workflows/${workflowId}?tab=graph`);
+
+    const diagram = await screen.findByRole("group", { name: "Persisted dependency diagram" });
+    const initialWidth = Number(diagram.getAttribute("width"));
+    await user.click(screen.getByRole("button", { name: "Zoom in dependency graph" }));
+    expect(Number(diagram.getAttribute("width"))).toBeGreaterThan(initialWidth);
+    await user.click(screen.getByRole("button", { name: "Fit to view" }));
+
+    const node = await screen.findByRole("button", { name: "finish, CANCELLED, 1 prerequisites" });
+    await user.click(node);
+    expect(await screen.findByRole("region", { name: "Selected graph step evidence" })).toBeInTheDocument();
+    expect(await screen.findByRole("table", { name: "Selected graph step attempts" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Attempt 1 details" })).toBeInTheDocument();
+    expect(api.listAttempts).toHaveBeenCalledWith(workflowId, "join", { limit: 100 }, expect.any(AbortSignal));
   });
 
   it("keeps unavailable graph evidence explicit and supports retry", async () => {

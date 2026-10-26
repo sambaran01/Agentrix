@@ -39,3 +39,24 @@ Versioned migrations, indexes on active workflow status and lease expiry, backup
 
 ## M1 separation
 Local test reports use `.agentrix/runs/` JSON. Do not introduce PostgreSQL into M1 for architectural symmetry.
+
+## Bounded operational metrics
+
+Dashboard metrics are read-only projections of persisted workflow evidence,
+not a second source of state. Creation counts use `workflow_runs.created_at`;
+terminal outcomes use `completed_at`; elapsed durations pair the earliest
+`workflow.started` event with a valid terminal timestamp; attempt/retry metrics
+use `workflow_step_attempts`; approvals use unexpired M7 approval rows; worker
+capacity uses current registrations and active leases. Time-series activity is
+bucketed by terminal transition time. The DB-ready backlog count mirrors the
+dependency, lease, approval, and one-active-step-per-workflow predicates in
+durable state, but does not join current worker runtime/handler compatibility
+or capacity; it must not be presented as currently dispatchable capacity.
+Pending workflow counts are not queue depth.
+
+Every aggregate is bounded by a validated window, bucket count, or page and
+uses database time. Queries do not read raw payloads. Add indexes only when
+they support measured query plans; no Redis cache is introduced without
+measurement. Historical utilization remains unavailable until durable capacity
+samples exist; current worker state is not projected into the past. See
+`docs/REAL_METRICS_ACCEPTANCE.md` for definitions and query evidence.

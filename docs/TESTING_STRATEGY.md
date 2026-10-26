@@ -563,3 +563,19 @@ M7 requires unit/API tests for strict versioned policy parsing, exact-match/defa
 The PostgreSQL integration suite must verify request/decision/event atomicity; concurrent approve/reject produces one winner; expiry and changed-input superseding; pending cancellation; `WAITING_APPROVAL` allocates no attempt; an authorized handler-start receipt is immutable; a stale lease/fence cannot start; coordinator and worker restart do not bypass the gate; and protected external-operation records require an authorized start. Run against disposable loopback PostgreSQL/pgvector. Do not use or modify the host PostgreSQL service.
 
 Real-process acceptance must use the actual coordinator, independent worker processes, real persisted approvals, a provider invocation counter, and browser data read from PostgreSQL. Cover pending/no approval, valid approve, reject, expiry, missing and invalid credentials, duplicate and concurrent decisions, coordinator/worker restart, changed payload, stale generation/fence, pending cancellation, unprotected compatibility, protected effect idempotency/reconciliation, and browser disconnect/reconnect. Record approval transitions and provider invocation counts. A passing component mock or compile check is not real-process evidence. M6 1,000-workflow profiles are not repeated unless an execution-critical path or measured requirement makes them necessary; targeted dispatch/recovery regressions are mandatory.
+## Real-metrics dashboard acceptance
+
+Dashboard tests must prove formulas at fixed timestamps and window boundaries,
+including terminal outcomes, valid start/terminal durations, minimum percentile
+sample counts, attempt retry denominators, worker registration/lease/capacity,
+pending approvals, and dependency-aware database-ready backlog. Include
+successful empty database results separately from coordinator/PostgreSQL/API
+failures. Historical worker utilization must remain unavailable without stored
+samples. Exercise status/time/sort/pagination filters, deep links, persisted
+DAG/attempt/trace correlation, and absence of raw payloads. The root URL and
+/?demo=true must make equivalent real-data requests; no production fallback
+may use dashboard fixtures. Browser acceptance must cover empty and populated
+real PostgreSQL data, coordinator disconnect/reconnect, Redis outage with
+polling fallback, and navigation from failed-run KPIs to the corresponding
+persisted filter. See docs/REAL_METRICS_ACCEPTANCE.md for the contract and
+recorded evidence.

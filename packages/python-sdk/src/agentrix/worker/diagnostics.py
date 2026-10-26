@@ -17,6 +17,26 @@ from agentrix.worker.protocol import (
 
 _SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _OPAQUE_TOKEN = re.compile(r"^[a-zA-Z0-9]{32,}$")
+_KEY_SHAPED_SECRET_PREFIXES = (
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "sk-proj-",
+    "sk-svcacct-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "ya29.",
+)
 _MAX_SPANS = 128
 
 
@@ -219,22 +239,23 @@ def _safe_error_category(value: str | None) -> str | None:
     safe_value = value.lower().replace("-", "_")
     if re.fullmatch(
         r"[a-z][a-z0-9_]{0,63}", safe_value
-    ) and not _looks_like_opaque_secret(value):
+    ) and not _looks_like_sensitive_diagnostic_label(value):
         return safe_value
     return "operation_error"
 
 
 def _safe_target(value: str | None) -> str | None:
     if value is None or (
-        _SAFE_IDENTIFIER.fullmatch(value) and not _looks_like_opaque_secret(value)
+        _SAFE_IDENTIFIER.fullmatch(value)
+        and not _looks_like_sensitive_diagnostic_label(value)
     ):
         return value
     return None
 
 
-def _looks_like_opaque_secret(value: str) -> bool:
-    """Reject long opaque tokens from diagnostic labels and error categories."""
-    return (
+def _looks_like_sensitive_diagnostic_label(value: str) -> bool:
+    """Reject common key-shaped values and long opaque tokens in diagnostics."""
+    return value.lower().startswith(_KEY_SHAPED_SECRET_PREFIXES) or (
         len(value) >= 32
         and _OPAQUE_TOKEN.fullmatch(value) is not None
         and any(character.isalpha() for character in value)

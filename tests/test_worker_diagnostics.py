@@ -114,6 +114,50 @@ def test_secret_shaped_diagnostic_labels_are_removed_before_recording() -> None:
     assert secret not in repr(telemetry.attributes)
 
 
+def test_underscore_bearing_key_shaped_labels_are_removed_before_recording() -> None:
+    secret = "sk_live_abcd1234"
+    telemetry = _CapturingTelemetry()
+    assignment = _assignment().model_copy(update={"handler_id": secret})
+    recorder = DiagnosticRecorder(
+        assignment, registration_generation=2, telemetry=telemetry
+    )
+    recorder.add_attempt(success=False, duration_ms=1, error_category=secret)
+    recorder.record(
+        "tool",
+        secret,
+        success=False,
+        duration_ms=1,
+        error_category=secret,
+    )
+
+    batch = recorder.batch()
+    assert batch is not None
+    attempt, tool = batch.spans
+    assert attempt.target is None
+    assert attempt.error_category == "operation_error"
+    assert tool.target is None
+    assert tool.error_category == "operation_error"
+    assert secret not in str(batch.model_dump(mode="json"))
+    assert secret not in repr(telemetry.attributes)
+
+
+def test_legitimate_diagnostic_labels_remain_available() -> None:
+    recorder = DiagnosticRecorder(_assignment(), registration_generation=2)
+    recorder.add_attempt(success=False, duration_ms=1, error_category=None)
+    recorder.record(
+        "retrieval",
+        "qdrant.search",
+        success=False,
+        duration_ms=1,
+        error_category="citation-validation-failed",
+    )
+
+    batch = recorder.batch()
+    assert batch is not None
+    assert batch.spans[1].target == "qdrant.search"
+    assert batch.spans[1].error_category == "citation_validation_failed"
+
+
 class _CapturingTelemetry:
     def __init__(self) -> None:
         self.attributes: list[dict[str, object]] = []

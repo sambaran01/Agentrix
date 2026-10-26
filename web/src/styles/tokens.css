@@ -1,32 +1,36 @@
 :root {
-  color-scheme: light;
+  color-scheme: dark;
   font-family: Inter, "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  --canvas: #f1f4f4;
-  --surface: #ffffff;
-  --surface-raised: #f8fafa;
-  --ink: #18262b;
-  --muted: #617178;
-  --border: #d7e0e2;
-  --border-strong: #bdcacc;
-  --accent: #136a70;
-  --accent-ink: #effafa;
-  --success: #2f7857;
-  --warning: #9a6416;
-  --danger: #a54141;
-  --mono: "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  --radius-sm: 4px;
-  --radius-md: 8px;
-  --shadow-soft: 0 12px 32px rgb(16 42 47 / 8%);
-  --sidebar: #18282d;
-  --sidebar-ink: #e7eeee;
-  --sidebar-muted: #a9babe;
-  --sidebar-active: #26464b;
-  --sidebar-border: #2c4145;
+  --canvas: #0a0f16;
+  --surface: #0f161f;
+  --surface-raised: #131c27;
+  --ink: #e6edf3;
+  --muted: #8b98a5;
+  --muted-dim: #5b6877;
+  --border: #1c2733;
+  --border-strong: #2a3947;
+  --accent: #19d3b6;
+  --accent-ink: #19d3b6;
+  --success: #22c55e;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --info: #3b82f6;
+  --purple: #8b5cf6;
+  --slate: #64748b;
+  --mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --radius-sm: 6px;
+  --radius-md: 12px;
+  --shadow-soft: none;
+  --sidebar: #0b1118;
+  --sidebar-ink: #e6edf3;
+  --sidebar-muted: #8b98a5;
+  --sidebar-active: rgb(25 211 182 / 10%);
+  --sidebar-border: #16202b;
 }
 
 * {
@@ -36,7 +40,13 @@
 html {
   min-width: 320px;
   background: var(--canvas);
+  scrollbar-color: #26323f #0b1118;
+  scrollbar-width: thin;
 }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: #0b1118; }
+::-webkit-scrollbar-thumb { border-radius: 6px; background: #26323f; }
 
 body {
   min-width: 320px;
@@ -44,7 +54,7 @@ body {
   margin: 0;
   background: var(--canvas);
   color: var(--ink);
-  font-size: 14px;
+  font-size: 13px;
 }
 
 button,
@@ -65,7 +75,7 @@ button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible {
-  outline: 3px solid rgb(40 151 158 / 55%);
+  outline: 3px solid rgb(25 211 182 / 60%);
   outline-offset: 2px;
 }
 

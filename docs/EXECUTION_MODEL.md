@@ -635,3 +635,16 @@ For `DENY`, the coordinator marks the protected step failed without invoking its
 After approval, a claim can be issued, but the coordinator revalidates the persisted policy and operation binding in the transaction that marks handler start. It validates the current lease and execution fence before writing an immutable attempt authorization receipt. A stale claim cannot write that receipt. Once an authorized handler has started, expiration does not retroactively erase that attempt's authorization; completion still requires its valid lease/fence. Retries require a fresh claim/start check. Remote Python handlers remain limited to the existing explicitly trusted pure-handler path; M7 does not add remote external-effect support.
 
 An approval grants permission to attempt one bound operation. It is distinct from handler dispatch/start, step completion, provider effect commit, response, and acknowledgment. If a supported effectful handler commits externally and loses its acknowledgment, M6 reconciliation/idempotency rules still apply; approval never proves effect success and does not permit automatic retry of an ambiguous non-repeatable operation.
+## Operational metrics and execution evidence
+
+The control plane derives terminal activity from workflow_runs.completed_at
+and starts from the append-only workflow.started event. Attempt execution and
+retry rates come from durable attempt numbers/start times, while persisted
+step.retry_scheduled events are separate scheduling evidence. DB-ready backlog
+means work eligible by persisted dependency, retry-due, live lease, approval,
+and serial-workflow state. It does not measure compatible live workers or
+capacity, so it is not current dispatchable capacity. A waiting approval is
+never runnable. Diagnostic spans are best-effort and
+remain separate from workflow events and the workflow DAG. Missing observations
+remain unavailable rather than inferred from current state. See
+docs/REAL_METRICS_ACCEPTANCE.md for formulas, time windows, and sample rules.

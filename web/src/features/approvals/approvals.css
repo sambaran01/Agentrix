@@ -239,17 +239,17 @@
 }
 
 .approval-stage--confirmed {
-  border-color: #a7cdb8;
-  background: #f4fbf6;
+  border-color: rgb(34 197 94 / 30%);
+  background: rgb(34 197 94 / 8%);
 }
 
 .approval-stage--warning {
-  border-color: #e2c994;
-  background: #fffaf0;
+  border-color: rgb(245 158 11 / 30%);
+  background: rgb(245 158 11 / 8%);
 }
 
 .approval-policy-note {
-  color: #38484e;
+  color: var(--ink);
   font-size: 11px;
   line-height: 1.55;
 }
@@ -264,7 +264,7 @@
 
 .approval-stage-note {
   border-left: 3px solid var(--warning);
-  color: #664a22;
+  color: var(--warning);
   font-size: 10px;
   line-height: 1.5;
 }

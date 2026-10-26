@@ -1,6 +1,12 @@
 import type {
   ConsoleWorkerPage,
   ConsoleWorkerSummary,
+  ConsoleHealthResponse,
+  ConsoleAttentionPage,
+  ConsoleMetricsResponse,
+  ConsoleWorkflowPage,
+  ConsoleWorkflowSort,
+  ConsoleWorkflowTimeBasis,
   EvaluationPage,
   ExternalOperationRecord,
   FailureExplanation,
@@ -66,6 +72,16 @@ export interface EvaluationListQuery {
   operation?: "retrieval" | "evaluation";
   status?: "ok" | "error" | "cancelled";
   faultInjected?: boolean;
+}
+
+export interface ConsoleWorkflowListQuery {
+  windowSeconds?: number;
+  asOf?: string;
+  status?: WorkflowStatus;
+  sort?: ConsoleWorkflowSort;
+  timeBasis?: ConsoleWorkflowTimeBasis;
+  limit?: number;
+  offset?: number;
 }
 
 function queryString(values: Record<string, string | number | undefined>): string {
@@ -260,6 +276,65 @@ export const api = {
 
   getOverview(windowSeconds = 86_400, signal?: AbortSignal): Promise<OverviewResponse> {
     return get(`/v1/console/overview${queryString({ window_seconds: windowSeconds })}`, signal);
+  },
+
+  getConsoleMetrics(
+    windowSeconds = 86_400,
+    bucketSeconds = 300,
+    signal?: AbortSignal,
+  ): Promise<ConsoleMetricsResponse> {
+    if (!Number.isInteger(windowSeconds) || windowSeconds < 1 || windowSeconds > 2_592_000) {
+      throw new RangeError("Console metrics window must be between 1 second and 30 days");
+    }
+    if (
+      !Number.isInteger(bucketSeconds) ||
+      bucketSeconds < 60 ||
+      bucketSeconds > windowSeconds ||
+      Math.ceil(windowSeconds / bucketSeconds) > 256
+    ) {
+      throw new RangeError("Console metrics buckets must be between 60 seconds and the selected window, with at most 256 buckets");
+    }
+    return get(
+      `/v1/console/metrics${queryString({ window_seconds: windowSeconds, bucket_seconds: bucketSeconds })}`,
+      signal,
+    );
+  },
+
+  getConsoleHealth(signal?: AbortSignal): Promise<ConsoleHealthResponse> {
+    return get("/v1/console/health", signal);
+  },
+
+  listConsoleAttention(limit = 20, windowSeconds = 86_400, signal?: AbortSignal): Promise<ConsoleAttentionPage> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+      throw new RangeError("Console attention page limit must be between 1 and 20");
+    }
+    if (!Number.isInteger(windowSeconds) || windowSeconds < 1 || windowSeconds > 2_592_000) {
+      throw new RangeError("Console attention window must be between 1 second and 30 days");
+    }
+    return get(`/v1/console/attention${queryString({ window_seconds: windowSeconds, limit })}`, signal);
+  },
+
+  listConsoleWorkflows(query: ConsoleWorkflowListQuery = {}, signal?: AbortSignal): Promise<ConsoleWorkflowPage> {
+    const limit = query.limit ?? 25;
+    const offset = query.offset ?? 0;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new RangeError("Console workflow page limit must be between 1 and 100");
+    }
+    if (!Number.isInteger(offset) || offset < 0 || offset > 100_000) {
+      throw new RangeError("Console workflow page offset must be between 0 and 100000");
+    }
+    return get(
+      `/v1/console/workflows${queryString({
+        window_seconds: query.windowSeconds,
+        as_of: query.asOf,
+        status: query.status,
+        sort: query.sort,
+        time_basis: query.timeBasis,
+        limit,
+        offset,
+      })}`,
+      signal,
+    );
   },
 
   listWorkers(

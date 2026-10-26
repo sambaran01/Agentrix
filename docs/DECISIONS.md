@@ -1384,3 +1384,42 @@ fingerprints because the coordinator has no schema-aware redaction contract for
 arbitrary handler payloads. Operators must review the trusted workflow
 submission/source separately; the UI alone does not explain the business
 meaning of every value being authorized.
+## ADR-041 — Derive dashboard metrics only from persisted execution evidence (2026-10-26)
+
+### Status
+
+Accepted for the real-metrics dashboard implementation; technical acceptance is
+pending reproducible database and browser evidence.
+
+### Context
+
+The redesigned Overview contained URL/build-flag demo mode and synthetic run,
+chart, health, and graph details. The existing overview API reports current
+workflow status over a creation-time window, which cannot safely be presented
+as terminal activity or latency. The schema has durable timestamps, attempt
+records, dependency edges, approval state, worker leases, and diagnostic spans,
+but some historical observations (notably worker capacity samples) do not
+exist.
+
+### Decision
+
+Remove demo-selected dashboard behavior and derive each displayed value from
+bounded coordinator queries over its authoritative persisted source. Use one
+PostgreSQL as_of and selected window per aggregate response. Define
+denominators, units, timestamps, filters, sample counts, percentile minimums,
+and empty/unavailable behavior in docs/REAL_METRICS_ACCEPTANCE.md. Report
+unknown or unsupported evidence as unknown/unavailable; do not infer failure
+categories from free-form messages or synthesize history from current state.
+Keep simulation, deterministic providers, test fixtures, and offline replay as
+separate capabilities. Keep PostgreSQL as the execution authority and Redis as
+optional wake hints. Do not add an aggregate cache without measured need.
+
+### Consequences and limits
+
+Current status, terminal activity, and creation totals remain distinct
+measurements. Partial diagnostic data can classify only the failures it
+records. Historical worker utilization remains unavailable until real samples
+are durably stored. Dashboard rows link to persisted run evidence and never
+include raw workflow payloads. Empty data and failed requests must be visually
+distinct. Release security, hosted CI, and production readiness remain separate
+gates.

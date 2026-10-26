@@ -78,4 +78,57 @@ describe("same-origin coordinator API client", () => {
       "/api/v1/console/evaluations?limit=20&operation=retrieval&status=error&fault_injected=false",
     );
   });
+
+  it("requests bounded persisted console metrics for one selected window", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ as_of: "2026-10-26T12:00:00Z" }));
+
+    await api.getConsoleMetrics(3_600, 60);
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe(
+      "/api/v1/console/metrics?window_seconds=3600&bucket_seconds=60",
+    );
+    expect(vi.mocked(fetch).mock.calls[0]?.[1]).toMatchObject({
+      credentials: "omit",
+      cache: "no-store",
+      method: "GET",
+    });
+  });
+
+  it("rejects unbounded console metrics requests before sending them", () => {
+    expect(() => api.getConsoleMetrics(2_592_001, 60)).toThrow(RangeError);
+    expect(() => api.getConsoleMetrics(3_600, 1)).toThrow(RangeError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("requests health and selected-window paginated workflow evidence", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ status: "healthy" }))
+      .mockResolvedValueOnce(jsonResponse({ items: [], limit: 10, offset: 20, total: 0 }));
+
+    await api.getConsoleHealth();
+    await api.listConsoleWorkflows({
+      windowSeconds: 3_600,
+      asOf: "2026-10-26T12:00:00Z",
+      status: "FAILED",
+      sort: "completed_at_desc",
+      timeBasis: "completed_at",
+      limit: 10,
+      offset: 20,
+    });
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe("/api/v1/console/health");
+    expect(vi.mocked(fetch).mock.calls[1]?.[0]).toBe(
+      "/api/v1/console/workflows?window_seconds=3600&as_of=2026-10-26T12%3A00%3A00Z&status=FAILED&sort=completed_at_desc&time_basis=completed_at&limit=10&offset=20",
+    );
+  });
+
+  it("requests bounded attention evidence for the selected Overview window", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ items: [], limit: 20 }));
+
+    await api.listConsoleAttention(20, 3_600);
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe(
+      "/api/v1/console/attention?window_seconds=3600&limit=20",
+    );
+  });
 });

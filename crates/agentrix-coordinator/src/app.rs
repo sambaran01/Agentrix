@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
+use tokio::time::timeout;
 use tower_http::trace::TraceLayer;
 use tracing::{Level, Span, field};
 
@@ -39,11 +40,13 @@ use crate::{
     health,
     operator_auth::{AuthenticatedOperator, OperatorAuthority},
     persistence::{
-        ApprovalAction, ApprovalEventRecord, ApprovalRecord, ConsoleEvaluationActivity,
+        ApprovalAction, ApprovalEventRecord, ApprovalRecord, ConsoleAttentionItem,
+        ConsoleCountBucket, ConsoleEvaluationActivity, ConsoleMetricsSnapshot, ConsoleRetryBucket,
         DiagnosticActivitySummary, DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError,
         RemoteTaskContext, StepCreate, StepRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
-        WorkflowGraphCreate, WorkflowListItem, WorkflowMetricsRecord, WorkflowRecord,
-        WorkflowRepository, WorkflowStateCounts,
+        WorkflowGraphCreate, WorkflowListItem, WorkflowListOptions, WorkflowListSort,
+        WorkflowListTimeBasis, WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository,
+        WorkflowStateCounts,
     },
     policy::{PolicyDecision, WorkflowPolicy},
     redis_wake::RedisWakePublisher,
@@ -185,6 +188,10 @@ fn build_router_internal_with_redis(
         .route("/v1/workflows/{id}/metrics", get(workflow_metrics))
         .route("/v1/workflows/{id}/explain", get(explain_workflow))
         .route("/v1/console/overview", get(console_overview))
+        .route("/v1/console/metrics", get(console_metrics))
+        .route("/v1/console/health", get(console_health))
+        .route("/v1/console/workflows", get(console_workflows))
+        .route("/v1/console/attention", get(console_attention))
         .route("/v1/console/workers", get(list_console_workers))
         .route("/v1/console/workers/{id}", get(get_console_worker))
         .route("/v1/console/evaluations", get(list_console_evaluations));
@@ -356,6 +363,34 @@ struct ConsoleOverviewQuery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConsoleMetricsQuery {
+    window_seconds: Option<i64>,
+    bucket_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleWorkflowsQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    status: Option<String>,
+    sort: Option<String>,
+    time_basis: Option<String>,
+    window_seconds: Option<i64>,
+    /// The metrics snapshot timestamp keeps table filtering on the same
+    /// coordinator clock boundary as the Overview charts.
+    as_of: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleAttentionQuery {
+    limit: Option<i64>,
+    window_seconds: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConsoleEvaluationQuery {
     limit: Option<i64>,
     cursor: Option<String>,
@@ -431,6 +466,112 @@ struct ConsoleOverview {
 }
 
 #[derive(Serialize)]
+struct ConsoleMetricsResponse {
+    #[serde(flatten)]
+    snapshot: ConsoleMetricsSnapshot,
+    metric_metadata: BTreeMap<&'static str, ConsoleMetricMetadata>,
+}
+
+#[derive(Serialize)]
+struct ConsoleMetricMetadata {
+    data_state: &'static str,
+    availability: &'static str,
+    source: &'static str,
+    unit: &'static str,
+    sample_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ConsoleWorkflowPage {
+    as_of: DateTime<Utc>,
+    window_start: DateTime<Utc>,
+    window_seconds: i64,
+    items: Vec<WorkflowListItem>,
+    limit: i64,
+    offset: i64,
+    total: i64,
+    sort: WorkflowListSort,
+    time_basis: WorkflowListTimeBasis,
+}
+
+#[derive(Serialize)]
+struct ConsoleAttentionPage {
+    as_of: DateTime<Utc>,
+    window_start: DateTime<Utc>,
+    window_seconds: i64,
+    items: Vec<ConsoleAttentionItem>,
+    limit: i64,
+    has_more: bool,
+}
+
+#[derive(Serialize)]
+struct ConsoleHealthResponse {
+    as_of: DateTime<Utc>,
+    status: &'static str,
+    components: ConsoleHealthComponents,
+}
+
+#[derive(Serialize)]
+struct ConsoleHealthComponents {
+    coordinator: ConsoleHealthComponent,
+    postgres: ConsoleHealthComponent,
+    pgvector: ConsoleHealthComponent,
+    redis: ConsoleHealthComponent,
+    rust_workers: ConsoleHealthComponent,
+    python_workers: ConsoleHealthComponent,
+}
+
+#[derive(Serialize)]
+struct ConsoleHealthComponent {
+    status: &'static str,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healthy_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registered_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_slots: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_slots: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    polling_fallback_active: Option<bool>,
+}
+
+impl ConsoleHealthComponent {
+    fn new(status: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            detail: detail.into(),
+            healthy_count: None,
+            registered_count: None,
+            active_slots: None,
+            capacity_slots: None,
+            polling_fallback_active: None,
+        }
+    }
+
+    fn worker(
+        status: &'static str,
+        healthy_count: i64,
+        registered_count: i64,
+        active_slots: i64,
+        capacity_slots: Option<i64>,
+    ) -> Self {
+        Self {
+            status,
+            detail: format!("{healthy_count} healthy of {registered_count} registered"),
+            healthy_count: Some(healthy_count),
+            registered_count: Some(registered_count),
+            active_slots: Some(active_slots),
+            capacity_slots,
+            polling_fallback_active: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct ConsoleWorkerSummary {
     worker_id: WorkerId,
     runtime_version: String,
@@ -470,7 +611,11 @@ struct ConsoleEvaluationPage {
 
 const MAX_CONSOLE_PAGE_SIZE: i64 = 100;
 const MAX_CONSOLE_WORKFLOW_WINDOW_SECONDS: i64 = 604_800;
+const MAX_CONSOLE_METRICS_WINDOW_SECONDS: i64 = 2_592_000;
+const MAX_CONSOLE_METRIC_BUCKETS: i64 = 256;
+const DEFAULT_CONSOLE_METRIC_BUCKET_COUNT: i64 = 48;
 const DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS: i64 = 86_400;
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize)]
 struct WorkerErrorEnvelope {
@@ -927,6 +1072,750 @@ async fn console_overview(
         worker_counts,
         diagnostics: summary.diagnostics,
     }))
+}
+
+async fn console_metrics(
+    State(state): State<AppState>,
+    query: Result<Query<ConsoleMetricsQuery>, QueryRejection>,
+) -> Result<Json<ConsoleMetricsResponse>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let window_seconds = query
+        .window_seconds
+        .unwrap_or(DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS);
+    if !(1..=MAX_CONSOLE_METRICS_WINDOW_SECONDS).contains(&window_seconds) {
+        return Err(ApiError::BadRequest);
+    }
+    let default_bucket_seconds = ((window_seconds + DEFAULT_CONSOLE_METRIC_BUCKET_COUNT - 1)
+        / DEFAULT_CONSOLE_METRIC_BUCKET_COUNT)
+        .max(1);
+    let bucket_seconds = query.bucket_seconds.unwrap_or(default_bucket_seconds);
+    if !(1..=window_seconds).contains(&bucket_seconds)
+        || (window_seconds + bucket_seconds - 1) / bucket_seconds > MAX_CONSOLE_METRIC_BUCKETS
+    {
+        return Err(ApiError::BadRequest);
+    }
+
+    let snapshot = required_repository(&state)?
+        .console_metrics(window_seconds, bucket_seconds)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let metric_metadata = console_metric_metadata(&snapshot);
+    Ok(Json(ConsoleMetricsResponse {
+        snapshot,
+        metric_metadata,
+    }))
+}
+
+fn console_metric_metadata(
+    snapshot: &ConsoleMetricsSnapshot,
+) -> BTreeMap<&'static str, ConsoleMetricMetadata> {
+    fn entry(
+        data_state: &'static str,
+        source: &'static str,
+        unit: &'static str,
+        sample_count: Option<i64>,
+        reason: Option<&'static str>,
+    ) -> ConsoleMetricMetadata {
+        let availability = match data_state {
+            "measured" | "derived" => "available",
+            "partial" => "partial",
+            _ => "unavailable",
+        };
+        ConsoleMetricMetadata {
+            data_state,
+            availability,
+            source,
+            unit,
+            sample_count,
+            reason,
+        }
+    }
+
+    fn percentile_state(
+        value: Option<f64>,
+        samples: i64,
+        minimum: i64,
+    ) -> (&'static str, Option<&'static str>) {
+        if value.is_some() && samples >= minimum {
+            ("derived", None)
+        } else if samples < minimum {
+            ("unavailable", Some("insufficient_samples"))
+        } else {
+            ("unavailable", Some("source_observation_unavailable"))
+        }
+    }
+
+    fn series_state(values: &[Option<f64>]) -> (&'static str, Option<&'static str>) {
+        let present = values.iter().filter(|value| value.is_some()).count();
+        if present == 0 {
+            ("unavailable", Some("insufficient_samples"))
+        } else if present < values.len() {
+            ("partial", Some("some_buckets_have_insufficient_samples"))
+        } else {
+            ("derived", None)
+        }
+    }
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "total_runs",
+        entry(
+            "measured",
+            "workflow_runs.created_at",
+            "workflows",
+            Some(snapshot.total_runs),
+            None,
+        ),
+    );
+    metadata.insert(
+        "terminal_completed",
+        entry(
+            "measured",
+            "workflow_runs.completed_at",
+            "workflows",
+            Some(snapshot.terminal_completed),
+            None,
+        ),
+    );
+    metadata.insert(
+        "terminal_failed",
+        entry(
+            "measured",
+            "workflow_runs.completed_at",
+            "workflows",
+            Some(snapshot.terminal_failed),
+            None,
+        ),
+    );
+    metadata.insert(
+        "terminal_cancelled",
+        entry(
+            "measured",
+            "workflow_runs.completed_at",
+            "workflows",
+            Some(snapshot.terminal_cancelled),
+            None,
+        ),
+    );
+    metadata.insert(
+        "success_rate",
+        entry(
+            if snapshot.success_rate.is_some() {
+                "derived"
+            } else {
+                "unavailable"
+            },
+            "workflow_runs.status + completed_at",
+            "percent",
+            Some(snapshot.terminal_sample_count),
+            (snapshot.terminal_sample_count == 0).then_some("no_terminal_observations"),
+        ),
+    );
+
+    for (key, value, samples, minimum) in [
+        (
+            "p50_latency_ms",
+            snapshot.p50_latency_ms,
+            snapshot.latency_sample_count,
+            1,
+        ),
+        (
+            "p95_latency_ms",
+            snapshot.p95_latency_ms,
+            snapshot.p95_latency_sample_count,
+            20,
+        ),
+        (
+            "p99_latency_ms",
+            snapshot.p99_latency_ms,
+            snapshot.p99_latency_sample_count,
+            100,
+        ),
+    ] {
+        let (data_state, reason) = percentile_state(value, samples, minimum);
+        metadata.insert(
+            key,
+            entry(
+                data_state,
+                "workflow.started + workflow_runs.completed_at",
+                "milliseconds",
+                Some(samples),
+                reason,
+            ),
+        );
+    }
+    metadata.insert(
+        "retry_rate",
+        entry(
+            if snapshot.retry_rate.is_some() {
+                "derived"
+            } else {
+                "unavailable"
+            },
+            "workflow_step_attempts.attempt_number + started_at",
+            "percent",
+            Some(snapshot.started_attempt_count),
+            (snapshot.started_attempt_count == 0).then_some("no_started_attempts"),
+        ),
+    );
+    metadata.insert(
+        "scheduled_retry_count",
+        entry(
+            "measured",
+            "persisted retry decisions and step.retry_scheduled events",
+            "retries",
+            Some(snapshot.scheduled_retry_count),
+            None,
+        ),
+    );
+    for (key, source, unit, value) in [
+        (
+            "registered_workers",
+            "worker_registrations",
+            "workers",
+            snapshot.registered_workers,
+        ),
+        (
+            "healthy_workers",
+            "worker_registrations lifecycle and leases",
+            "workers",
+            snapshot.healthy_workers,
+        ),
+        (
+            "active_slots",
+            "unexpired workflow_steps leases",
+            "slots",
+            snapshot.active_slots,
+        ),
+        (
+            "pending_approvals",
+            "workflow_approvals.status + expires_at",
+            "approvals",
+            snapshot.pending_approvals,
+        ),
+    ] {
+        metadata.insert(key, entry("measured", source, unit, Some(value), None));
+    }
+    metadata.insert(
+        "active_workers",
+        entry(
+            "measured",
+            "worker_registrations.lifecycle_status + lease_expires_at",
+            "workers",
+            Some(snapshot.registered_workers),
+            None,
+        ),
+    );
+    metadata.insert(
+        "queue_depth",
+        entry(
+            if snapshot.queue_depth.is_some() {
+                "measured"
+            } else {
+                "unavailable"
+            },
+            "database-ready workflow_steps, dependencies, leases, and policy state; worker compatibility is excluded",
+            "steps",
+            snapshot.queue_depth,
+            snapshot
+                .queue_depth
+                .is_none()
+                .then_some("protected_candidate_requires_authoritative_binding"),
+        ),
+    );
+    metadata.insert(
+        "capacity_slots",
+        entry(
+            if snapshot.capacity_slots.is_some() {
+                "measured"
+            } else {
+                "unavailable"
+            },
+            "worker_registrations.capabilities.max_concurrency",
+            "slots",
+            snapshot.capacity_slots,
+            snapshot
+                .capacity_slots
+                .is_none()
+                .then_some("capacity_not_recorded"),
+        ),
+    );
+    metadata.insert(
+        "activity",
+        entry(
+            "measured",
+            "workflow_runs terminal status grouped by completed_at",
+            "workflows per bucket",
+            Some(snapshot.terminal_sample_count),
+            None,
+        ),
+    );
+    let terminal_bucket_samples = snapshot
+        .activity
+        .iter()
+        .fold(0_i64, |sum, point| sum.saturating_add(point.sample_count));
+    let rate_values = snapshot
+        .activity
+        .iter()
+        .map(|point| {
+            (point.sample_count > 0)
+                .then(|| 100.0 * point.completed as f64 / point.sample_count as f64)
+        })
+        .collect::<Vec<_>>();
+    let (rate_state, rate_reason) = series_state(&rate_values);
+    metadata.insert(
+        "success_rate_series",
+        entry(
+            rate_state,
+            "workflow_runs terminal status grouped by completed_at",
+            "percent per bucket",
+            Some(terminal_bucket_samples),
+            rate_reason,
+        ),
+    );
+    metadata.insert(
+        "failed_series",
+        entry(
+            "measured",
+            "workflow_runs.status = FAILED grouped by completed_at",
+            "workflows per bucket",
+            Some(
+                snapshot
+                    .activity
+                    .iter()
+                    .fold(0_i64, |sum, point| sum.saturating_add(point.failed)),
+            ),
+            None,
+        ),
+    );
+    let run_creation_samples = snapshot
+        .run_creation_series
+        .iter()
+        .fold(0_i64, |sum, point: &ConsoleCountBucket| {
+            sum.saturating_add(point.sample_count)
+        });
+    metadata.insert(
+        "run_creation_series",
+        entry(
+            "measured",
+            "workflow_runs.created_at",
+            "workflows per bucket",
+            Some(run_creation_samples),
+            None,
+        ),
+    );
+    let retry_series_samples = snapshot
+        .retry_series
+        .iter()
+        .fold(0_i64, |sum, point: &ConsoleRetryBucket| {
+            sum.saturating_add(point.started_attempt_count)
+        });
+    let retry_values = snapshot
+        .retry_series
+        .iter()
+        .map(|point| point.retry_rate)
+        .collect::<Vec<_>>();
+    let (retry_series_state, retry_series_reason) = series_state(&retry_values);
+    metadata.insert(
+        "retry_series",
+        entry(
+            retry_series_state,
+            "workflow_step_attempts.attempt_number + started_at",
+            "percent per bucket",
+            Some(retry_series_samples),
+            retry_series_reason,
+        ),
+    );
+    metadata.insert(
+        "pending_approval_series",
+        entry(
+            "measured",
+            "workflow_approvals and append-only workflow_approval_events",
+            "pending approvals per bucket",
+            Some(
+                snapshot
+                    .pending_approval_series
+                    .iter()
+                    .fold(0_i64, |sum, point| sum.saturating_add(point.sample_count)),
+            ),
+            None,
+        ),
+    );
+    let latency_samples = snapshot
+        .latency_series
+        .iter()
+        .fold(0_i64, |sum, point| sum.saturating_add(point.sample_count));
+    for (key, values, minimum) in [
+        (
+            "latency_p50_series",
+            snapshot
+                .latency_series
+                .iter()
+                .map(|point| point.p50_latency_ms)
+                .collect::<Vec<_>>(),
+            1,
+        ),
+        (
+            "latency_p95_series",
+            snapshot
+                .latency_series
+                .iter()
+                .map(|point| point.p95_latency_ms)
+                .collect::<Vec<_>>(),
+            20,
+        ),
+        (
+            "latency_p99_series",
+            snapshot
+                .latency_series
+                .iter()
+                .map(|point| point.p99_latency_ms)
+                .collect::<Vec<_>>(),
+            100,
+        ),
+    ] {
+        let (data_state, reason) = series_state(&values);
+        metadata.insert(
+            key,
+            entry(
+                data_state,
+                "workflow.started + workflow_runs.completed_at",
+                "milliseconds per bucket",
+                Some(latency_samples),
+                if reason.is_some() && minimum > 1 {
+                    Some("some_buckets_below_percentile_sample_minimum")
+                } else {
+                    reason
+                },
+            ),
+        );
+    }
+    metadata.insert(
+        "latency_series",
+        entry(
+            if snapshot.latency_series.is_empty() {
+                "unavailable"
+            } else {
+                "partial"
+            },
+            "workflow.started + workflow_runs.completed_at",
+            "milliseconds per bucket",
+            Some(latency_samples),
+            Some("percentiles_are_null_below_their_sample_minimum"),
+        ),
+    );
+    metadata.insert(
+        "failure_categories",
+        entry(
+            "partial",
+            "allowlisted attempt error codes, retry evidence, and diagnostic spans",
+            "failed workflows",
+            Some(snapshot.terminal_failed),
+            Some("unclassified_failures_remain_unknown"),
+        ),
+    );
+    metadata.insert(
+        "worker_utilization_history",
+        entry(
+            "unavailable",
+            "no durable historical worker capacity samples are recorded",
+            "percent and slots",
+            Some(0),
+            Some("historical_samples_not_recorded"),
+        ),
+    );
+    metadata.insert(
+        "queue_depth_history",
+        entry(
+            "unavailable",
+            "no durable historical queue-depth samples are recorded",
+            "runnable steps per bucket",
+            Some(0),
+            Some("historical_samples_not_recorded"),
+        ),
+    );
+    metadata
+}
+
+async fn console_workflows(
+    State(state): State<AppState>,
+    query: Result<Query<ConsoleWorkflowsQuery>, QueryRejection>,
+) -> Result<Json<ConsoleWorkflowPage>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(25);
+    let offset = query.offset.unwrap_or(0);
+    if !(1..=MAX_CONSOLE_PAGE_SIZE).contains(&limit) || !(0..=100_000).contains(&offset) {
+        return Err(ApiError::BadRequest);
+    }
+    let window_seconds = query
+        .window_seconds
+        .unwrap_or(DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS);
+    if !(1..=MAX_CONSOLE_METRICS_WINDOW_SECONDS).contains(&window_seconds) {
+        return Err(ApiError::BadRequest);
+    }
+    let status = query
+        .status
+        .as_deref()
+        .map(str::parse::<WorkflowStatus>)
+        .transpose()
+        .map_err(|_| ApiError::BadRequest)?;
+    let sort = match query.sort.as_deref().unwrap_or("created_at_desc") {
+        "created_at_desc" => WorkflowListSort::CreatedAtDesc,
+        "created_at_asc" => WorkflowListSort::CreatedAtAsc,
+        "completed_at_desc" => WorkflowListSort::CompletedAtDesc,
+        "completed_at_asc" => WorkflowListSort::CompletedAtAsc,
+        _ => return Err(ApiError::BadRequest),
+    };
+    let time_basis = match query.time_basis.as_deref().unwrap_or("created_at") {
+        "created_at" => WorkflowListTimeBasis::CreatedAt,
+        "completed_at" => WorkflowListTimeBasis::CompletedAt,
+        _ => return Err(ApiError::BadRequest),
+    };
+    let as_of = query.as_of.unwrap_or_else(Utc::now);
+    if as_of > Utc::now() + chrono::Duration::seconds(5) {
+        return Err(ApiError::BadRequest);
+    }
+    let window_start = as_of - chrono::Duration::seconds(window_seconds);
+    let page = required_repository(&state)?
+        .list_workflows_sorted(WorkflowListOptions {
+            limit,
+            offset,
+            status,
+            window_start: Some(window_start),
+            window_end: Some(as_of),
+            time_basis,
+            sort,
+        })
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(ConsoleWorkflowPage {
+        as_of,
+        window_start,
+        window_seconds,
+        items: page.items,
+        limit: page.limit,
+        offset: page.offset,
+        total: page.total,
+        sort: page.sort,
+        time_basis,
+    }))
+}
+
+async fn console_attention(
+    State(state): State<AppState>,
+    query: Result<Query<ConsoleAttentionQuery>, QueryRejection>,
+) -> Result<Json<ConsoleAttentionPage>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
+    let limit = query.limit.unwrap_or(10);
+    let window_seconds = query
+        .window_seconds
+        .unwrap_or(DEFAULT_CONSOLE_WORKFLOW_WINDOW_SECONDS);
+    if !(1..=20).contains(&limit)
+        || !(1..=MAX_CONSOLE_METRICS_WINDOW_SECONDS).contains(&window_seconds)
+    {
+        return Err(ApiError::BadRequest);
+    }
+    let snapshot = required_repository(&state)?
+        .console_attention(limit, window_seconds)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(ConsoleAttentionPage {
+        as_of: snapshot.as_of,
+        window_start: snapshot.window_start,
+        window_seconds: snapshot.window_seconds,
+        items: snapshot.items,
+        limit,
+        has_more: snapshot.has_more,
+    }))
+}
+
+async fn console_health(State(state): State<AppState>) -> Json<ConsoleHealthResponse> {
+    let as_of = Utc::now();
+    let postgres_ready = if let Some(repository) = state.repository.as_ref() {
+        matches!(
+            timeout(HEALTH_PROBE_TIMEOUT, repository.ping()).await,
+            Ok(Ok(()))
+        )
+    } else {
+        false
+    };
+    let postgres = if postgres_ready {
+        ConsoleHealthComponent::new("healthy", "PostgreSQL connection is available.")
+    } else if state.persistence_required {
+        ConsoleHealthComponent::new("unavailable", "PostgreSQL persistence is unavailable.")
+    } else {
+        ConsoleHealthComponent::new(
+            "not_configured",
+            "PostgreSQL persistence is not configured.",
+        )
+    };
+
+    let pgvector = if postgres_ready {
+        let repository = state
+            .repository
+            .as_ref()
+            .expect("ready PostgreSQL has a repository");
+        match timeout(
+            HEALTH_PROBE_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+            )
+            .fetch_one(repository.pool()),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {
+                ConsoleHealthComponent::new("healthy", "pgvector extension is installed.")
+            }
+            Ok(Ok(false)) => {
+                ConsoleHealthComponent::new("unavailable", "pgvector extension is not installed.")
+            }
+            Ok(Err(_)) | Err(_) => {
+                ConsoleHealthComponent::new("unknown", "pgvector capability could not be verified.")
+            }
+        }
+    } else {
+        ConsoleHealthComponent::new(
+            "unknown",
+            "pgvector cannot be checked while PostgreSQL is unavailable.",
+        )
+    };
+
+    let redis = match state.redis_wake.as_ref() {
+        Some(publisher) => match publisher.ping().await {
+            Ok(()) => ConsoleHealthComponent::new("healthy", "Redis wake hints are available."),
+            Err(_) if postgres_ready => {
+                let mut component = ConsoleHealthComponent::new(
+                    "degraded",
+                    "Redis unavailable — polling fallback active",
+                );
+                component.polling_fallback_active = Some(true);
+                component
+            }
+            Err(_) => {
+                let mut component = ConsoleHealthComponent::new(
+                    "unavailable",
+                    "Redis and PostgreSQL polling are unavailable.",
+                );
+                component.polling_fallback_active = Some(false);
+                component
+            }
+        },
+        None => {
+            let mut component = ConsoleHealthComponent::new(
+                "not_configured",
+                if postgres_ready {
+                    "Redis is not configured; PostgreSQL polling remains active."
+                } else {
+                    "Redis is not configured and PostgreSQL polling is unavailable."
+                },
+            );
+            component.polling_fallback_active = Some(postgres_ready);
+            component
+        }
+    };
+
+    let (rust_workers, python_workers) = if postgres_ready && state.worker_registry.is_some() {
+        match timeout(HEALTH_PROBE_TIMEOUT, console_worker_runtime_counts(&state)).await {
+            Ok(Ok(rows)) => (
+                worker_component(&rows, "rust", "Rust"),
+                worker_component(&rows, "python", "Python"),
+            ),
+            Ok(Err(_)) | Err(_) => (
+                ConsoleHealthComponent::new("unknown", "Rust worker health could not be read."),
+                ConsoleHealthComponent::new("unknown", "Python worker health could not be read."),
+            ),
+        }
+    } else {
+        (
+            ConsoleHealthComponent::new("unknown", "Rust worker control is unavailable."),
+            ConsoleHealthComponent::new("unknown", "Python worker control is unavailable."),
+        )
+    };
+    let coordinator_ready = !state.execution_required
+        || state
+            .workers
+            .as_ref()
+            .is_some_and(WorkerReadiness::is_ready);
+    let coordinator = if !postgres_ready && state.persistence_required {
+        ConsoleHealthComponent::new("unavailable", "Coordinator cannot access PostgreSQL.")
+    } else if !coordinator_ready {
+        ConsoleHealthComponent::new(
+            "degraded",
+            "Coordinator is running without ready local execution workers.",
+        )
+    } else {
+        ConsoleHealthComponent::new("healthy", "Coordinator is responding.")
+    };
+    let required_storage_unavailable = !postgres_ready && state.persistence_required;
+    let degraded = !required_storage_unavailable
+        && (pgvector.status == "unavailable"
+            || redis.status == "degraded"
+            || !coordinator_ready
+            || matches!(rust_workers.status, "degraded" | "unavailable")
+            || matches!(python_workers.status, "degraded" | "unavailable"));
+    let overall_status = if required_storage_unavailable {
+        "unavailable"
+    } else if degraded {
+        "degraded"
+    } else {
+        "healthy"
+    };
+
+    Json(ConsoleHealthResponse {
+        as_of,
+        status: overall_status,
+        components: ConsoleHealthComponents {
+            coordinator,
+            postgres,
+            pgvector,
+            redis,
+            rust_workers,
+            python_workers,
+        },
+    })
+}
+
+async fn console_worker_runtime_counts(
+    state: &AppState,
+) -> Result<Vec<(String, i64, i64, i64, Option<i64>)>, sqlx::Error> {
+    let repository = state.repository.as_ref().ok_or(sqlx::Error::PoolTimedOut)?;
+    sqlx::query_as(
+        "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now), registered AS (SELECT capabilities->>'runtime' AS runtime, count(*) FILTER (WHERE lifecycle_status IN ('REGISTERED', 'ACTIVE', 'DRAINING') AND lease_expires_at > clock.now)::BIGINT AS registered_count, count(*) FILTER (WHERE lifecycle_status = 'ACTIVE' AND lease_expires_at > clock.now)::BIGINT AS healthy_count, COALESCE(sum((capabilities->>'max_concurrency')::BIGINT) FILTER (WHERE lifecycle_status = 'ACTIVE' AND lease_expires_at > clock.now), 0)::BIGINT AS capacity_slots FROM worker_registrations CROSS JOIN clock GROUP BY capabilities->>'runtime'), active AS (SELECT workers.capabilities->>'runtime' AS runtime, count(*)::BIGINT AS active_slots FROM workflow_steps AS steps JOIN worker_registrations AS workers ON workers.worker_id = steps.lease_owner CROSS JOIN clock WHERE steps.status = 'RUNNING' AND steps.lease_expires_at > clock.now AND workers.lifecycle_status = 'ACTIVE' AND workers.lease_expires_at > clock.now GROUP BY workers.capabilities->>'runtime') SELECT registered.runtime, registered.registered_count, registered.healthy_count, COALESCE(active.active_slots, 0)::BIGINT AS active_slots, registered.capacity_slots FROM registered LEFT JOIN active USING (runtime)",
+    )
+    .fetch_all(repository.pool())
+    .await
+}
+
+fn worker_component(
+    rows: &[(String, i64, i64, i64, Option<i64>)],
+    runtime: &str,
+    label: &str,
+) -> ConsoleHealthComponent {
+    let Some((_, registered, healthy, active_slots, capacity_slots)) =
+        rows.iter().find(|(name, ..)| name == runtime)
+    else {
+        return ConsoleHealthComponent::new(
+            "unknown",
+            format!("No {label} worker registrations are recorded."),
+        );
+    };
+    let status = if *registered == 0 {
+        "unknown"
+    } else if *healthy == 0 {
+        "unavailable"
+    } else if healthy < registered {
+        "degraded"
+    } else {
+        "healthy"
+    };
+    ConsoleHealthComponent::worker(
+        status,
+        *healthy,
+        *registered,
+        *active_slots,
+        *capacity_slots,
+    )
 }
 
 async fn list_console_workers(
@@ -2055,6 +2944,10 @@ fn route_label(path: &str) -> &'static str {
         "/v1/approvals" => "/v1/approvals",
         "/v1/workflow-handlers" => "/v1/workflow-handlers",
         "/v1/console/overview" => "/v1/console/overview",
+        "/v1/console/metrics" => "/v1/console/metrics",
+        "/v1/console/health" => "/v1/console/health",
+        "/v1/console/workflows" => "/v1/console/workflows",
+        "/v1/console/attention" => "/v1/console/attention",
         "/v1/console/evaluations" => "/v1/console/evaluations",
         "/v1/console/workers" => "/v1/console/workers",
         _ if path
@@ -2217,6 +3110,16 @@ mod tests {
     #[test]
     fn console_route_labels_do_not_reflect_worker_ids_or_cursor_values() {
         assert_eq!(route_label("/v1/console/overview"), "/v1/console/overview");
+        assert_eq!(route_label("/v1/console/metrics"), "/v1/console/metrics");
+        assert_eq!(route_label("/v1/console/health"), "/v1/console/health");
+        assert_eq!(
+            route_label("/v1/console/workflows"),
+            "/v1/console/workflows"
+        );
+        assert_eq!(
+            route_label("/v1/console/attention"),
+            "/v1/console/attention"
+        );
         assert_eq!(
             route_label("/v1/console/evaluations"),
             "/v1/console/evaluations"

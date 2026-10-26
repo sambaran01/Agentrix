@@ -1,193 +1,113 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-
-import { EmptyState, ErrorState, LoadingState, UnavailableState } from "@/components/shared-states";
-import { PageHeader } from "@/components/page-header";
-import { StatusLabel } from "@/components/status-label";
-import { api } from "@/lib/api";
-import type { WorkflowListItem } from "@/lib/types";
-import { formatCount, formatTimestamp } from "@/lib/format";
+import { useMemo, useState } from "react";
+import { AlertCircle, CalendarDays, ChevronDown, RotateCw } from "lucide-react";
+import {
+  RANGE_LABELS,
+  type OverviewRange,
+  useExecutionSeries,
+  useFailureCategories,
+  useNeedsAttention,
+  useOverviewMetrics,
+  useRecentExecutions,
+  useRunGraph,
+  useSystemHealth,
+} from "@/features/overview/overview-data";
+import {
+  ExecutionCharts, KpiCard, NeedsAttention, RecentExecutions, RunInspector,
+  SystemHealth,
+} from "@/features/overview/overview-widgets";
+import { createKpis } from "@/features/overview/overview-kpi-model";
+import type { ChartDatum } from "@/features/overview/overview-data";
+import type { ConsoleWorkflowSort, WorkflowStatus } from "@/lib/types";
+import type { KpiDefinition } from "@/features/overview/overview-kpi-model";
 import "@/features/overview/overview-page.css";
 
-const STATE_ROWS = [
-  { key: "running", label: "Running", state: "RUNNING" },
-  { key: "needs_attention", label: "Needs attention", state: "NEEDS_ATTENTION" },
-  { key: "failed", label: "Failed", state: "FAILED" },
-  { key: "completed", label: "Completed", state: "COMPLETED" },
-  { key: "pending", label: "Pending", state: "PENDING" },
-  { key: "cancelled", label: "Cancelled", state: "CANCELLED" },
-] as const;
+const RECENT_PAGE_SIZE = 5;
 
-function windowLabel(seconds: number): string {
-  if (seconds === 86_400) return "24-hour";
-  if (seconds % 86_400 === 0) return `${seconds / 86_400}-day`;
-  if (seconds % 3_600 === 0) return `${seconds / 3_600}-hour`;
-  return `${formatCount(seconds)}-second`;
-}
-
-function quantity(value: number, singular: string, plural: string): string {
-  return `${formatCount(value)} ${value === 1 ? singular : plural}`;
-}
-
-function WorkflowRows({ items }: { items: WorkflowListItem[] }) {
-  return (
-    <ul className="overview-workflow-list">
-      {items.map((workflow) => (
-        <li className="overview-workflow-row" key={workflow.id}>
-          <div className="overview-workflow-row__main">
-            <Link to={`/workflows/${encodeURIComponent(workflow.id)}`}>
-              {workflow.name}
-            </Link>
-            <code>{workflow.id}</code>
-          </div>
-          <div className="overview-workflow-row__meta">
-            <StatusLabel status={workflow.status} />
-            <span>{formatTimestamp(workflow.updated_at)}</span>
-            <span>
-              {quantity(workflow.attempt_count, "attempt", "attempts")} · {quantity(workflow.retry_count, "retry", "retries")}
-            </span>
-            {workflow.error_code ? (
-              <code className="overview-error-code">{workflow.error_code}</code>
-            ) : null}
-          </div>
-        </li>
-      ))}
-    </ul>
-  );
+function valuesForMetric(metric: KpiDefinition, series: ReturnType<typeof useExecutionSeries>): number[] | undefined {
+  if (!series.data || series.data.length < 2) return undefined;
+  let field: keyof ChartDatum;
+  let availability: string;
+  switch (metric.metricKey) {
+    case "success_rate": field = "successRate"; availability = series.successRateSeriesAvailability; break;
+    case "total_runs": field = "totalRuns"; availability = series.runCreationAvailability; break;
+    case "terminal_failed": field = "failed"; availability = series.failedSeriesAvailability; break;
+    case "p95_latency_ms": field = "p95"; availability = series.p95SeriesAvailability; break;
+    case "retry_rate": field = "retryRate"; availability = series.retryAvailability; break;
+    default: return undefined;
+  }
+  if (availability === "unavailable") return undefined;
+  const values = series.data.map(item => item[field]).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  if (metric.chartType === "bars" && values.every(value => value === 0)) return undefined;
+  return values.length > 1 ? values : undefined;
 }
 
 export function OverviewPage() {
-  const query = useQuery({
-    queryKey: ["overview", 86_400],
-    queryFn: ({ signal }) => api.getOverview(86_400, signal),
-    refetchInterval: 15_000,
-    refetchIntervalInBackground: false,
-  });
+  const [range, setRange] = useState<OverviewRange>("24h");
+  const [selectedRunId, setSelectedRunId] = useState<string>();
+  const [statusFilter, setStatusFilter] = useState<WorkflowStatus>();
+  const [sort, setSort] = useState<ConsoleWorkflowSort>("created_at_desc");
+  const [offset, setOffset] = useState(0);
 
-  return (
-    <main className="overview-page">
-      <PageHeader
-        eyebrow="Operations"
-        title="Operational overview"
-        description="A bounded view of durable workflow state, worker registration, and recorded diagnostic activity."
-        actions={
-          <button
-            className="button button--quiet"
-            type="button"
-            onClick={() => void query.refetch()}
-            disabled={query.isFetching}
-          >
-            {query.isFetching ? "Refreshing…" : "Refresh"}
-          </button>
-        }
-      />
+  const metrics = useOverviewMetrics(range);
+  const series = useExecutionSeries(range);
+  const failures = useFailureCategories(range);
+  const recentRuns = useRecentExecutions(metrics.data, statusFilter, offset, RECENT_PAGE_SIZE, sort);
+  const attention = useNeedsAttention(range);
+  const health = useSystemHealth();
+  const run = recentRuns.items.find(item => item.id === selectedRunId) ?? recentRuns.items[0];
+  const graph = useRunGraph(run?.id);
+  const kpis = createKpis(metrics.metrics);
+  const options = useMemo(() => Object.entries(RANGE_LABELS) as Array<[OverviewRange, string]>, []);
+  const failedRunHref = metrics.data
+    ? "/workflows?" + new URLSearchParams({
+        status: "FAILED",
+        window_seconds: String(metrics.data.window_seconds),
+        as_of: metrics.data.as_of,
+        time_basis: "completed_at",
+      }).toString()
+    : undefined;
 
-      {query.isPending ? (
-        <LoadingState title="Loading operational overview">
-          Reading one bounded window from the coordinator.
-        </LoadingState>
-      ) : query.isError ? (
-        <ErrorState
-          title="Overview data is unavailable"
-          onRetry={() => void query.refetch()}
-        />
-      ) : (
-        <>
-          <div className="overview-window" role="status">
-            <span>Window: {windowLabel(query.data.window_seconds)} window ending</span>
-            <time dateTime={query.data.as_of}>{formatTimestamp(query.data.as_of)}</time>
-            <span>Starts {formatTimestamp(query.data.window_start)}</span>
-          </div>
+  function changeRange(next: OverviewRange) {
+    setRange(next);
+    setOffset(0);
+    setSelectedRunId(undefined);
+  }
 
-          <section className="overview-state-strip" aria-label="Workflow counts in the selected window">
-            {STATE_ROWS.map(({ key, label, state }) => (
-              <div className="overview-state" key={key}>
-                <span className="overview-state__label">{label}</span>
-                <strong>{formatCount(query.data.workflow_counts[key])}</strong>
-                <StatusLabel status={state} />
-              </div>
-            ))}
-          </section>
+  function changeStatus(next: string) {
+    setStatusFilter(next ? next as WorkflowStatus : undefined);
+    setOffset(0);
+    setSelectedRunId(undefined);
+  }
 
-          <div className="overview-columns">
-            <section className="panel" aria-labelledby="recent-failures-title">
-              <header className="panel-header">
-                <div>
-                  <h2 className="panel-title" id="recent-failures-title">Recent failures</h2>
-                  <p className="overview-panel-note">Updated inside the selected time window</p>
-                </div>
-                <Link className="text-link" to="/workflows?status=FAILED">Browse failures</Link>
-              </header>
-              <div className="panel-body">
-                {query.data.recent_failures.length === 0 ? (
-                  <EmptyState title="No recent failures" />
-                ) : (
-                  <WorkflowRows items={query.data.recent_failures} />
-                )}
-              </div>
-            </section>
+  function changeSort(next: string) {
+    setSort(next as ConsoleWorkflowSort);
+    setOffset(0);
+    setSelectedRunId(undefined);
+  }
 
-            <section className="panel" aria-labelledby="recent-workflows-title">
-              <header className="panel-header">
-                <div>
-                  <h2 className="panel-title" id="recent-workflows-title">Recent workflows</h2>
-                  <p className="overview-panel-note">Created inside the selected time window</p>
-                </div>
-                <Link className="text-link" to="/workflows">All workflows</Link>
-              </header>
-              <div className="panel-body">
-                {query.data.recent_workflows.length === 0 ? (
-                  <EmptyState title="No workflows in this window" />
-                ) : (
-                  <WorkflowRows items={query.data.recent_workflows} />
-                )}
-              </div>
-            </section>
-          </div>
+  return <main className="overview-page">
+    <header className="overview-header">
+      <div><h1>Overview</h1><p>Reliability, performance and health of your agent workflows.</p></div>
+      <label className="range-select"><CalendarDays size={16} aria-hidden="true" /><span className="sr-only">Date range</span>
+        <select value={range} onChange={event => changeRange(event.target.value as OverviewRange)} aria-label="Date range">
+          {options.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+        </select><ChevronDown size={14} aria-hidden="true" />
+      </label>
+    </header>
 
-          <section className="overview-evidence-strip" aria-label="Worker and diagnostic availability">
-            {query.data.worker_counts ? (
-              <div className="panel panel-body overview-evidence">
-                <div>
-                  <p className="overview-evidence__label">Worker registrations</p>
-                  <strong>{formatCount(query.data.worker_counts.total)} total</strong>
-                </div>
-                <div className="overview-evidence__detail">
-                  <span>{formatCount(query.data.worker_counts.active)} active leases</span>
-                  <span>{formatCount(query.data.worker_counts.expired)} expired leases</span>
-                </div>
-                <Link className="text-link" to="/workers">Inspect workers</Link>
-                <p className="overview-disclaimer">
-                  An active lease is registration evidence; it does not prove process liveness.
-                </p>
-              </div>
-            ) : (
-              <UnavailableState
-                title="Worker registry unavailable"
-                reason="The coordinator did not return worker aggregates for this window."
-              />
-            )}
+    {metrics.isPending
+      ? <section className="kpi-grid" aria-label="Loading overview metrics" aria-busy="true">{Array.from({ length: 8 }, (_, index) => <div className="kpi-skeleton" key={index} />)}</section>
+      : <section className="kpi-grid" aria-label="Overview key performance indicators">{kpis.map(metric => <KpiCard metric={metric} metricReason={metrics.metrics.metadata[metric.metricKey]?.reason} failedRunHref={failedRunHref} sparkline={valuesForMetric(metric, series)} key={metric.label} />)}</section>}
+    {metrics.isError && <div className="overview-inline-error" role="alert"><AlertCircle size={15} aria-hidden="true" /><span>Coordinator metrics are unavailable. No dashboard values are being substituted.</span><button type="button" onClick={() => void metrics.refetch()} aria-label="Retry overview metrics"><RotateCw size={14} aria-hidden="true" /> Retry</button></div>}
 
-            {query.data.diagnostics ? (
-              <div className="panel panel-body overview-evidence">
-                <div>
-                  <p className="overview-evidence__label">Persisted diagnostic spans</p>
-                  <strong>{formatCount(query.data.diagnostics.span_count)}</strong>
-                </div>
-                <div className="overview-evidence__detail">
-                  <span>Latest recorded {formatTimestamp(query.data.diagnostics.latest_recorded_at)}</span>
-                </div>
-                <Link className="text-link" to="/evaluations">Inspect retrieval and evaluation evidence</Link>
-              </div>
-            ) : (
-              <UnavailableState
-                title="Diagnostic activity unavailable"
-                reason="No diagnostic aggregate was returned; this is not a zero-span measurement."
-              />
-            )}
-          </section>
-        </>
-      )}
-    </main>
-  );
+    <ExecutionCharts series={series} failures={failures} />
+    <div className="overview-middle-grid">
+      <RecentExecutions page={recentRuns} selectedId={run?.id} statusFilter={statusFilter ?? ""} sort={sort} onSelect={item => setSelectedRunId(item.id)} onStatusChange={changeStatus} onSortChange={changeSort} onOffsetChange={setOffset} />
+      <NeedsAttention items={attention.items} isPending={attention.isPending} isError={attention.isError} isUnavailable={attention.isUnavailable} hasMore={attention.hasMore} />
+      <SystemHealth rows={health.rows} overallStatus={health.health.isError ? undefined : health.health.data?.status} isPending={health.health.isPending} isError={health.health.isError} />
+    </div>
+    <div className="overview-bottom-grid">
+      <RunInspector run={run} runs={recentRuns.items} graphQuery={{ data: graph.data, isPending: graph.isPending, isError: graph.isError }} onSelectRun={setSelectedRunId} />
+    </div>
+  </main>;
 }

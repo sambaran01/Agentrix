@@ -1,0 +1,64 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { api } from "@/lib/api";
+import { WorkflowExplorerPage } from "@/features/workflows/workflow-explorer-page";
+
+vi.mock("@/lib/api", () => ({
+  api: {
+    listWorkflows: vi.fn(),
+    listConsoleWorkflows: vi.fn(),
+  },
+}));
+
+function renderExplorer(initialEntry: string) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <Routes>
+          <Route path="/workflows" element={<WorkflowExplorerPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("workflow explorer overview deep links", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("uses the exact terminal-time window from the failed-runs KPI", async () => {
+    vi.mocked(api.listConsoleWorkflows).mockResolvedValue({
+      as_of: "2026-10-26T12:00:00Z",
+      window_start: "2026-10-26T11:00:00Z",
+      window_seconds: 3_600,
+      items: [],
+      limit: 50,
+      offset: 0,
+      total: 0,
+      sort: "completed_at_desc",
+      time_basis: "completed_at",
+    });
+
+    renderExplorer("/workflows?status=FAILED&window_seconds=3600&as_of=2026-10-26T12%3A00%3A00Z&time_basis=completed_at");
+
+    await screen.findByText("No workflows in this window");
+    await waitFor(() => expect(api.listConsoleWorkflows).toHaveBeenCalledWith({
+      windowSeconds: 3_600,
+      asOf: "2026-10-26T12:00:00Z",
+      status: "FAILED",
+      sort: "completed_at_desc",
+      timeBasis: "completed_at",
+      limit: 50,
+      offset: 0,
+    }, expect.any(AbortSignal)));
+    expect(api.listWorkflows).not.toHaveBeenCalled();
+    expect(screen.getByText("Completed", { selector: "span" })).toBeInTheDocument();
+  });
+});

@@ -835,3 +835,13 @@ is displayed once after it is committed; the browser uses it only in memory.
 Use `operator-credential rotate` to replace an existing credential. Keep this
 credential separate from worker tokens. Loopback access alone does not authorize
 an approval, and this local mode does not provide multi-user identity or RBAC.
+## Operational metrics and dashboard provenance
+
+The Overview is powered only by coordinator data backed by persisted execution
+records. It does not activate fabricated dashboard data from ?demo=true or a
+Vite build flag. A successfully empty database displays empty counts and empty
+states; an unavailable coordinator or metric source is shown as unavailable.
+Deterministic simulation, fault injection, and strict offline replay remain
+supported, but do not masquerade as operational observations. Counts, latency,
+retries, queue depth, worker state, approvals, and chart windows follow the
+definitions and limitations in docs/REAL_METRICS_ACCEPTANCE.md.

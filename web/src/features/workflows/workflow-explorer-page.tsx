@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
+import type { ConsoleWorkflowTimeBasis } from "@/lib/types";
 import "./workflows.css";
 
 const PAGE_SIZE = 50;
@@ -18,6 +19,8 @@ const FILTER_STATES = [
 ] as const;
 const TIME_WINDOWS = [
   { value: "all", label: "Any time", durationMs: null },
+  { value: "1h", label: "Last 1 hour", durationMs: 60 * 60 * 1000 },
+  { value: "6h", label: "Last 6 hours", durationMs: 6 * 60 * 60 * 1000 },
   { value: "24h", label: "Last 24 hours", durationMs: 24 * 60 * 60 * 1000 },
   { value: "7d", label: "Last 7 days", durationMs: 7 * 24 * 60 * 60 * 1000 },
   { value: "30d", label: "Last 30 days", durationMs: 30 * 24 * 60 * 60 * 1000 },
@@ -38,10 +41,21 @@ export function WorkflowExplorerPage() {
   const status = FILTER_STATES.includes(requestedStatus as (typeof FILTER_STATES)[number])
     ? requestedStatus
     : "ALL";
-  const requestedRange = searchParams.get("range") ?? "all";
-  const range = TIME_WINDOWS.some((window) => window.value === requestedRange)
-    ? requestedRange
-    : "all";
+  const rawWindowSeconds = Number(searchParams.get("window_seconds"));
+  const requestedAsOf = searchParams.get("as_of") ?? undefined;
+  const requestedTimeBasis = searchParams.get("time_basis");
+  const timeBasis: ConsoleWorkflowTimeBasis = requestedTimeBasis === "completed_at"
+    ? "completed_at"
+    : "created_at";
+  const exactWindow = Number.isInteger(rawWindowSeconds)
+    && rawWindowSeconds >= 1
+    && rawWindowSeconds <= 2_592_000
+    && Boolean(requestedAsOf && Number.isFinite(Date.parse(requestedAsOf)))
+    && (requestedTimeBasis === "created_at" || requestedTimeBasis === "completed_at");
+  const requestedRange = searchParams.get("range")
+    ?? TIME_WINDOWS.find((window) => window.durationMs === rawWindowSeconds * 1000)?.value
+    ?? "all";
+  const range = TIME_WINDOWS.some((window) => window.value === requestedRange) ? requestedRange : "all";
   const rawCreatedAfter = searchParams.get("created_after");
   const createdAfter = rawCreatedAfter && Number.isFinite(Date.parse(rawCreatedAfter))
     ? rawCreatedAfter
@@ -53,14 +67,38 @@ export function WorkflowExplorerPage() {
   const [pageIndex, setPageIndex] = useState(0);
   const cursor = cursorHistory[pageIndex];
   const query = useQuery({
-    queryKey: ["workflow-list", status, range, createdAfter, cursor],
-    queryFn: ({ signal }) =>
-      api.listWorkflows({
+    queryKey: ["workflow-list", status, range, createdAfter, cursor, exactWindow, rawWindowSeconds, requestedAsOf, timeBasis, pageIndex],
+    queryFn: async ({ signal }) => {
+      if (exactWindow) {
+        const page = await api.listConsoleWorkflows({
+          windowSeconds: rawWindowSeconds,
+          asOf: requestedAsOf,
+          ...(status !== "ALL" ? { status } : {}),
+          sort: timeBasis === "completed_at" ? "completed_at_desc" : "created_at_desc",
+          timeBasis,
+          limit: PAGE_SIZE,
+          offset: pageIndex * PAGE_SIZE,
+        }, signal);
+        return {
+          items: page.items,
+          nextCursor: null,
+          total: page.total,
+          mode: "console-window" as const,
+        };
+      }
+      const page = await api.listWorkflows({
         limit: PAGE_SIZE,
         ...(cursor ? { cursor } : {}),
         ...(status !== "ALL" ? { status } : {}),
         ...(createdAfter ? { createdAfter } : {}),
-      }, signal),
+      }, signal);
+      return {
+        items: page.items,
+        nextCursor: page.next_cursor,
+        total: null,
+        mode: "cursor" as const,
+      };
+    },
     refetchInterval: (current) =>
       current.state.data?.items.some((item) => ACTIVE_STATES.has(item.status))
         ? 5_000
@@ -73,6 +111,9 @@ export function WorkflowExplorerPage() {
       if (value === "ALL") next.delete(name);
       else next.set(name, value);
     } else {
+      next.delete("window_seconds");
+      next.delete("as_of");
+      next.delete("time_basis");
       if (value === "all") {
         next.delete("range");
         next.delete("created_after");
@@ -99,7 +140,12 @@ export function WorkflowExplorerPage() {
   }
 
   function goToNextPage() {
-    const nextCursor = query.data?.next_cursor;
+    if (query.data?.mode === "console-window") {
+      if ((pageIndex + 1) * PAGE_SIZE >= query.data.total) return;
+      setPageIndex((current) => current + 1);
+      return;
+    }
+    const nextCursor = query.data?.nextCursor;
     if (!nextCursor) return;
     setCursorHistory((history) => [
       ...history.slice(0, pageIndex + 1),
@@ -156,7 +202,7 @@ export function WorkflowExplorerPage() {
           </select>
         </label>
         <label className="wf-filter">
-          <span>Created</span>
+          <span>{exactWindow && timeBasis === "completed_at" ? "Completed" : "Created"}</span>
           <select
             value={range}
             onChange={(event) => updateFilter("range", event.target.value)}
@@ -179,7 +225,9 @@ export function WorkflowExplorerPage() {
         </button>
         <span className="wf-toolbar__meta">
           {query.data && query.data.items.length > 0
-            ? `${firstItem}–${lastItem} shown`
+            ? query.data.total === null
+              ? `${firstItem}–${lastItem} shown`
+              : `${firstItem}–${lastItem} of ${query.data.total}`
             : "Bounded page · 50 max"}
           {query.dataUpdatedAt > 0 && (
             <> · Updated {formatTimestamp(new Date(query.dataUpdatedAt).toISOString())}</>
@@ -260,7 +308,9 @@ export function WorkflowExplorerPage() {
           className="wf-button wf-button--quiet"
           type="button"
           onClick={goToNextPage}
-          disabled={!query.data?.next_cursor || query.isFetching}
+          disabled={query.isFetching || (query.data?.mode === "console-window"
+            ? (pageIndex + 1) * PAGE_SIZE >= query.data.total
+            : !query.data?.nextCursor)}
         >
           Next page
         </button>

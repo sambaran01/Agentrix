@@ -1,11 +1,29 @@
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { BrowserRouter, NavLink, useRoutes } from "react-router-dom";
+import {
+  Activity,
+  CalendarClock,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  FlaskConical,
+  History,
+  House,
+  Moon,
+  Plus,
+  Search,
+  Server,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Sun,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react";
+import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { BrowserRouter, Link, NavLink, useLocation, useNavigate, useRoutes } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
-import type { ReactNode } from "react";
 
 import { api } from "@/lib/api";
-import { formatTimestamp } from "@/lib/format";
-import { buildRouteRegistry } from "@/app/route-registry";
 import "@/styles/app.css";
 
 export interface ConsoleNavigationItem {
@@ -47,12 +65,11 @@ interface ConsoleAppProps {
 
 export function ConsoleApp({ modules }: ConsoleAppProps) {
   const routes = [...buildRouteRegistry(modules), { path: "*", element: <NotFoundPage /> }];
-  const navigation = modules.flatMap((module) => module.navigation);
 
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <ConsoleRouter routes={routes} navigation={navigation} />
+        <ConsoleRouter routes={routes} />
       </BrowserRouter>
     </QueryClientProvider>
   );
@@ -60,20 +77,50 @@ export function ConsoleApp({ modules }: ConsoleAppProps) {
 
 interface ConsoleRouterProps {
   routes: RouteObject[];
-  navigation: ConsoleNavigationItem[];
 }
 
-function ConsoleRouter({ routes, navigation }: ConsoleRouterProps) {
+function ConsoleRouter({ routes }: ConsoleRouterProps) {
   const content = useRoutes(routes);
-  return <ConsoleShell navigation={navigation}>{content}</ConsoleShell>;
+  return <ConsoleShell>{content}</ConsoleShell>;
 }
 
 interface ConsoleShellProps {
-  navigation: ConsoleNavigationItem[];
   children: ReactNode;
 }
 
-export function ConsoleShell({ navigation, children }: ConsoleShellProps) {
+interface NavigationEntry {
+  label: string;
+  to: string;
+  icon: LucideIcon;
+  active: (path: string, search: string) => boolean;
+}
+
+const CONSOLE_NAVIGATION: NavigationEntry[] = [
+  { label: "Overview", to: "/", icon: House, active: (path) => path === "/" },
+  {
+    label: "Workflows",
+    to: "/workflows",
+    icon: Workflow,
+    active: (path, search) => path === "/workflows" && !search.includes("tab=traces"),
+  },
+  // Simulation is currently launched from the existing workflow authoring surface.
+  { label: "Simulation Lab", to: "/workflows/new", icon: FlaskConical, active: (path) => path === "/workflows/new" },
+  // Persisted traces are inspected from each workflow's detail route.
+  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => /^\/workflows\/[^/]+$/.test(path) || (path === "/workflows" && search.includes("tab=traces")) },
+  { label: "Replay & Regression", to: "/replays/compare", icon: History, active: (path) => path.startsWith("/replays") },
+  { label: "Evaluations", to: "/evaluations", icon: ShieldCheck, active: (path) => path.startsWith("/evaluations") },
+  { label: "Workers & Infra", to: "/workers", icon: Server, active: (path) => path.startsWith("/workers") },
+  { label: "Policies & Approvals", to: "/approvals", icon: Shield, active: (path) => path.startsWith("/approvals") },
+  { label: "Settings", to: "/system", icon: Settings, active: (path) => path.startsWith("/system") },
+];
+
+export function ConsoleShell({ children }: ConsoleShellProps) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [search, setSearch] = useState("");
+  const [submittedSearch, setSubmittedSearch] = useState("");
+  const [appearanceInfo, setAppearanceInfo] = useState(false);
+
   const readiness = useQuery({
     queryKey: ["coordinator", "readiness"],
     queryFn: ({ signal }) => api.getReadiness(signal),
@@ -88,107 +135,218 @@ export function ConsoleShell({ navigation, children }: ConsoleShellProps) {
     staleTime: 60_000,
     retry: false,
   });
+  const consoleHealth = useQuery({
+    queryKey: ["console-health"],
+    queryFn: ({ signal }) => api.getConsoleHealth(signal),
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+  const workflowSearch = useQuery({
+    queryKey: ["console-shell-search", submittedSearch],
+    queryFn: ({ signal }) => api.listConsoleWorkflows({ windowSeconds: 2_592_000, limit: 100 }, signal),
+    enabled: submittedSearch.trim().length > 0,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
 
-  const groupedNavigation = groupNavigation(navigation);
-  const label = readiness.isPending
-    ? "Checking coordinator"
-    : readiness.isError
-      ? "Coordinator unavailable"
-      : readiness.data.status === "ready"
-        ? "Coordinator ready"
-        : "Coordinator not ready";
-  const statusClass = readiness.isError
-    ? "status-banner--unavailable"
-    : readiness.data?.status === "ready"
-      ? "status-banner--ready"
-      : "status-banner--not-ready";
-  const refreshTime = readiness.dataUpdatedAt
-    ? formatTimestamp(new Date(readiness.dataUpdatedAt))
-    : "Not yet checked";
+  const searchResults = useMemo(() => {
+    const query = submittedSearch.trim().toLocaleLowerCase();
+    if (!query) return [];
+    return [...(workflowSearch.data?.items ?? [])]
+      .filter((item) => item.name.toLocaleLowerCase().includes(query) || item.id.toLocaleLowerCase().includes(query))
+      .slice(0, 5);
+  }, [submittedSearch, workflowSearch.data]);
+
+  function submitSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const query = search.trim();
+    if (/^[0-9a-f-]{36}$/i.test(query)) {
+      navigate("/workflows/" + encodeURIComponent(query));
+      setSearch("");
+      setSubmittedSearch("");
+      return;
+    }
+    setSubmittedSearch(query);
+  }
+
+  const healthComponent = (key: keyof NonNullable<typeof consoleHealth.data>["components"]) => {
+    const component = consoleHealth.data?.components[key];
+    if (!consoleHealth.isError && component) return component;
+    return {
+      status: consoleHealth.isError ? "unavailable" as const : "unknown" as const,
+      detail: consoleHealth.isError ? "Health unavailable" : "Checking coordinator",
+    };
+  };
+  const statusLabel = (status: string) => status.replaceAll("_", " ").replace(/^./, letter => letter.toUpperCase());
+  const workerDetail = (key: "rust_workers" | "python_workers") => {
+    const component = healthComponent(key);
+    return component.healthy_count === undefined || component.registered_count === undefined
+      ? component.detail
+      : `${component.healthy_count} healthy / ${component.registered_count} registered`;
+  };
 
   return (
     <div className="console-shell">
-      <a className="skip-link" href="#main-content">
-        Skip to content
-      </a>
-      <aside className="console-sidebar" aria-label="Agentrix control plane">
-        <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true">
-            AX
-          </div>
-          <div>
-            <p className="brand-name">AGENTRIX</p>
-            <p className="brand-caption">Reliability console</p>
-          </div>
-        </div>
+      <a className="skip-link" href="#main-content">Skip to content</a>
+      <header className="console-topbar">
+        <Link className="brand-lockup" to="/" aria-label="Agentrix overview">
+          <svg className="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
+            <defs>
+              <linearGradient id="agentrix-mark" x1="2" y1="34" x2="33" y2="2" gradientUnits="userSpaceOnUse">
+                <stop stopColor="#19D3B6" />
+                <stop offset="1" stopColor="#3ABDF4" />
+              </linearGradient>
+            </defs>
+            <path d="M16.4 4.5a2.3 2.3 0 0 1 4 0l13 23.2a2.3 2.3 0 0 1-2 3.4h-7.8l-5.2-9.2-5.1 9.2H5.6a2.3 2.3 0 0 1-2-3.4L16.4 4.5Z" fill="url(#agentrix-mark)" />
+            <path d="m18.4 14.7 3.2 5.7-3.2 5.8-3.2-5.8 3.2-5.7Z" fill="#0B1118" />
+          </svg>
+          <span className="brand-text">
+            <strong>Agentrix</strong>
+            <small>Agent Testing · Durable Execution · Observability</small>
+          </span>
+        </Link>
 
-        <nav className="console-nav" aria-label="Primary navigation">
-          {groupedNavigation.map(([section, items]) => (
-            <div className="nav-group" key={section}>
-              <p className="nav-group-label">{section}</p>
-              {items.map((item) => (
-                <NavLink
-                  className="nav-link"
-                  end={item.to === "/"}
-                  key={`${item.to}:${item.label}`}
-                  to={item.to}
+        <form className="global-search" role="search" onSubmit={submitSearch}>
+          <Search size={16} aria-hidden="true" />
+          <label className="sr-only" htmlFor="global-search-input">Search the latest 100 workflows</label>
+          <input
+            id="global-search-input"
+            type="search"
+            value={search}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setSubmittedSearch("");
+            }}
+            placeholder="Search recent workflow runs..."
+            autoComplete="off"
+          />
+          {submittedSearch && searchResults.length > 0 && (
+            <div className="global-search__results" role="listbox" aria-label="Matching workflow runs">
+              {searchResults.map((result) => (
+                <button
+                  key={result.id}
+                  type="button"
+                  role="option"
+                  aria-selected="false"
+                  onClick={() => {
+                    navigate("/workflows/" + encodeURIComponent(result.id));
+                    setSearch("");
+                    setSubmittedSearch("");
+                  }}
                 >
-                  <span className="nav-mark" aria-hidden="true">
-                    /
-                  </span>
-                  <span>{item.label}</span>
-                </NavLink>
+                  <Workflow size={14} aria-hidden="true" />
+                  <span>{result.name}</span>
+                  <small>{result.status}</small>
+                </button>
               ))}
+            </div>
+          )}
+          {submittedSearch && !workflowSearch.isPending && searchResults.length === 0 && (
+            <div className="global-search__results" role="status">
+              {workflowSearch.isError ? "Workflow search is unavailable." : "No match in the latest 100 workflows."}
+            </div>
+          )}
+        </form>
+
+        <div className="topbar-actions">
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Dark theme active"
+            title="Dark theme active"
+            onClick={() => setAppearanceInfo((open) => !open)}
+          >
+            <Sun size={17} />
+          </button>
+          <button
+            className="icon-button"
+            type="button"
+            aria-label="Appearance information"
+            title="Appearance information"
+            onClick={() => setAppearanceInfo((open) => !open)}
+          >
+            <Moon size={17} />
+          </button>
+          {appearanceInfo && (
+            <span className="appearance-note" role="status">Dark theme is enabled</span>
+          )}
+          <button className="operator-chip" type="button" aria-label="Local Operator profile">
+            <span className="operator-avatar">S</span>
+            <span>Local Operator</span>
+            <ChevronDown size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      <aside className="console-sidebar" aria-label="Agentrix control plane">
+        <nav className="console-nav" aria-label="Primary navigation">
+          {CONSOLE_NAVIGATION.map(({ label, to, icon: Icon, active }) => (
+            <div className="nav-entry" key={label}>
+              <NavLink
+                className={active(location.pathname, location.search) ? "nav-link nav-link--active" : "nav-link"}
+                end
+                to={to}
+                aria-current={active(location.pathname, location.search) ? "page" : undefined}
+                title={label}
+              >
+                <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+                <span className="nav-link__label">{label}</span>
+              </NavLink>
+              {label === "Workflows" && (
+                <Link className="nav-create" to="/workflows/new" aria-label="Create workflow">
+                  <Plus size={14} aria-hidden="true" />
+                  <span>Create workflow</span>
+                </Link>
+              )}
             </div>
           ))}
         </nav>
 
         <div className="sidebar-footer">
-          <div className={`status-banner ${statusClass}`} role="status" aria-live="polite">
-            <span className="status-dot" aria-hidden="true" />
-            <span>{label}</span>
+          <div className="engine-state">
+            <span className={"status-dot" + (!consoleHealth.isError && consoleHealth.data?.status === "healthy" ? " status-dot--healthy" : "")} aria-hidden="true" />
+            <span>Local Engine</span>
+            <small>{!consoleHealth.isError && consoleHealth.data ? statusLabel(consoleHealth.data.status) : consoleHealth.isError ? "Unavailable" : "Checking"}</small>
           </div>
-          <div className="coordinator-refresh">
-            <span>Last successful check</span>
-            <strong>{readiness.data ? refreshTime : "Unavailable"}</strong>
+          <div className="service-list" aria-label="Local services">
+            <ServiceRow icon={Server} name="Coordinator" value={statusLabel(healthComponent("coordinator").status)} healthy={healthComponent("coordinator").status === "healthy"} />
+            <ServiceRow icon={CalendarClock} name="PostgreSQL" value={statusLabel(healthComponent("postgres").status)} healthy={healthComponent("postgres").status === "healthy"} />
+            <ServiceRow icon={Database} name="pgvector" value={statusLabel(healthComponent("pgvector").status)} healthy={healthComponent("pgvector").status === "healthy"} />
+            <ServiceRow icon={Activity} name="Redis" value={healthComponent("redis").status === "degraded" && healthComponent("redis").polling_fallback_active ? "Polling fallback active" : statusLabel(healthComponent("redis").status)} healthy={healthComponent("redis").status === "healthy"} />
+            <ServiceRow icon={Workflow} name="Rust workers" value={workerDetail("rust_workers")} healthy={healthComponent("rust_workers").status === "healthy"} />
+            <ServiceRow icon={Workflow} name="Python workers" value={workerDetail("python_workers")} healthy={healthComponent("python_workers").status === "healthy"} />
           </div>
-          {version.data ? (
-            <p>
-              {version.data.service} · v{version.data.version}
-            </p>
-          ) : null}
+          {version.data ? <p className="sidebar-version">{version.data.service} · v{version.data.version}</p> : null}
         </div>
       </aside>
 
-      <div className="console-main">
-        <header className="console-topbar">
-          <p className="topbar-context">Local developer control plane</p>
-          <div className="topbar-status">
-            <span className={`status-banner ${statusClass}`}>
-              <span className="status-dot" aria-hidden="true" />
-              {label}
-            </span>
-            <span className="refresh-stamp">Checked {refreshTime}</span>
-          </div>
-        </header>
-        <div className="console-content" id="main-content" tabIndex={-1}>
-          {children}
-        </div>
-      </div>
+      <main className="console-main" id="main-content" tabIndex={-1}>
+        <div className="console-content">{children}</div>
+      </main>
     </div>
   );
 }
 
-function groupNavigation(
-  navigation: ConsoleNavigationItem[],
-): Array<[string, ConsoleNavigationItem[]]> {
-  const groups = new Map<string, ConsoleNavigationItem[]>();
-  for (const item of navigation) {
-    const group = groups.get(item.section) ?? [];
-    group.push(item);
-    groups.set(item.section, group);
-  }
-  return [...groups.entries()];
+function ServiceRow({
+  icon: Icon,
+  name,
+  value,
+  healthy,
+}: {
+  icon: LucideIcon;
+  name: string;
+  value: string;
+  healthy: boolean;
+}) {
+  return (
+    <div className="service-row">
+      <span className="service-icon"><Icon size={15} aria-hidden="true" /></span>
+      <span className="service-copy"><strong>{name}</strong><small className={healthy ? "is-healthy" : ""}><i />{value}</small></span>
+      <ChevronRight size={13} className="service-chevron" aria-hidden="true" />
+    </div>
+  );
 }
 
 function NotFoundPage() {
@@ -199,4 +357,18 @@ function NotFoundPage() {
       <p>The console only exposes routes backed by the installed Agentrix API.</p>
     </section>
   );
+}
+
+function buildRouteRegistry(modules: readonly ConsoleRouteModule[]): RouteObject[] {
+  const registry: RouteObject[] = [];
+  const seen = new Set<string>();
+  for (const module of modules) {
+    for (const route of module.routes) {
+      if (!route.path) throw new Error("Console routes must have explicit paths.");
+      if (seen.has(route.path)) throw new Error("Duplicate console route path: " + route.path);
+      seen.add(route.path);
+      registry.push(route);
+    }
+  }
+  return registry;
 }

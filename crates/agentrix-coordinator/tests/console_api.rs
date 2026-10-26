@@ -352,6 +352,178 @@ async fn overview_is_bounded_and_worker_console_projection_omits_metadata_and_he
 }
 
 #[tokio::test]
+async fn metrics_health_and_sorted_workflow_console_are_real_bounded_projections() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let (workflow_id, _step_id) = create_identity_workflow(&router, &database).await;
+
+    let (status, metrics) = send_json(
+        &router,
+        Request::get("/v1/console/metrics?window_seconds=3600&bucket_seconds=300")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{metrics}");
+    assert_eq!(metrics["window_seconds"], 3600);
+    assert_eq!(metrics["bucket_seconds"], 300);
+    assert_eq!(metrics["total_runs"], 1);
+    assert_eq!(metrics["terminal_sample_count"], 0);
+    assert!(metrics["success_rate"].is_null());
+    assert_eq!(
+        metrics["metric_metadata"]["total_runs"]["data_state"],
+        "measured"
+    );
+    assert_eq!(
+        metrics["metric_metadata"]["total_runs"]["availability"],
+        "available"
+    );
+    assert_eq!(
+        metrics["metric_metadata"]["success_rate"]["data_state"],
+        "unavailable"
+    );
+    assert_eq!(
+        metrics["metric_metadata"]["success_rate"]["reason"],
+        "no_terminal_observations"
+    );
+    assert_eq!(
+        metrics["metric_metadata"]["worker_utilization_history"]["availability"],
+        "unavailable"
+    );
+    assert!(!metrics.to_string().contains("do not send this prompt"));
+    assert!(metrics["activity"].is_array());
+    assert!(metrics["latency_series"].is_array());
+
+    let as_of = metrics["as_of"].as_str().unwrap();
+    let encoded_as_of = as_of.replace(':', "%3A").replace('+', "%2B");
+    let (status, page) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/console/workflows?window_seconds=3600&as_of={encoded_as_of}&limit=10&offset=0&status=PENDING&sort=created_at_desc"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["window_seconds"], 3600);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], workflow_id.to_string());
+    assert_eq!(page["time_basis"], "created_at");
+    assert!(page["items"][0]["started_at"].is_null());
+    assert!(page["items"][0]["duration_ms"].is_null());
+    assert!(page["items"][0]["worker_id"].is_null());
+    assert!(!page.to_string().contains("do not send this prompt"));
+
+    for path in [
+        "/v1/console/metrics?window_seconds=3600&bucket_seconds=4000",
+        "/v1/console/metrics?window_seconds=2592001",
+        "/v1/console/metrics?window_seconds=3600&bucket_seconds=1&extra=true",
+        "/v1/console/workflows?status=not-a-status",
+        "/v1/console/workflows?sort=created_at_desc%3Bdrop_table",
+        "/v1/console/workflows?time_basis=updated_at",
+        "/v1/console/workflows?limit=101",
+        "/v1/console/workflows?offset=100001",
+    ] {
+        let (status, _) = send_json(&router, Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    let (status, health) = send_json(
+        &router,
+        Request::get("/v1/console/health")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert!(health["components"]["coordinator"]["status"].is_string());
+    assert_eq!(health["components"]["postgres"]["status"], "healthy");
+    assert!(health["components"]["pgvector"]["status"].is_string());
+    assert_eq!(health["components"]["redis"]["status"], "not_configured");
+    assert_eq!(
+        health["components"]["redis"]["polling_fallback_active"],
+        true
+    );
+    assert!(!health.to_string().contains("password"));
+
+    let (status, attention) = send_json(
+        &router,
+        Request::get("/v1/console/attention?limit=20&window_seconds=3600")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{attention}");
+    assert_eq!(attention["window_seconds"], 3600);
+    assert!(attention["items"].is_array());
+    assert_eq!(attention["has_more"], false);
+    assert!(!attention.to_string().contains("do not send this prompt"));
+
+    for path in [
+        "/v1/console/attention?limit=21",
+        "/v1/console/attention?window_seconds=2592001",
+        "/v1/console/attention?unexpected=true",
+    ] {
+        let (status, _) = send_json(&router, Request::get(path).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn console_workflow_time_basis_matches_terminal_metric_window() {
+    let database = support::TestDatabase::migrated().await;
+    let router = configured_router(&database);
+    let (workflow_id, _) = create_identity_workflow(&router, &database).await;
+    let as_of = chrono::Utc::now();
+    let created_at = as_of - chrono::Duration::hours(2);
+    let completed_at = as_of - chrono::Duration::minutes(15);
+    sqlx::query(
+        "UPDATE workflow_runs SET status = 'FAILED', created_at = $2, updated_at = $3, completed_at = $3 WHERE id = $1",
+    )
+    .bind(workflow_id.as_uuid())
+    .bind(created_at)
+    .bind(completed_at)
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    let as_of_query = as_of.to_rfc3339().replace(':', "%3A").replace('+', "%2B");
+
+    let (status, terminal_window_page) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/console/workflows?window_seconds=3600&as_of={as_of_query}&status=FAILED&sort=completed_at_desc&time_basis=completed_at&limit=10&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{terminal_window_page}");
+    assert_eq!(terminal_window_page["total"], 1);
+    assert_eq!(terminal_window_page["time_basis"], "completed_at");
+    assert_eq!(
+        terminal_window_page["items"][0]["id"],
+        workflow_id.to_string()
+    );
+
+    let (status, creation_window_page) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/console/workflows?window_seconds=3600&as_of={as_of_query}&status=FAILED&sort=completed_at_desc&time_basis=created_at&limit=10&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{creation_window_page}");
+    assert_eq!(creation_window_page["total"], 0);
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn evaluation_activity_feed_returns_safe_correlated_retrieval_and_evaluation_evidence() {
     let database = support::TestDatabase::migrated().await;
     let router = configured_router(&database);
@@ -365,6 +537,8 @@ async fn evaluation_activity_feed_returns_safe_correlated_retrieval_and_evaluati
     let attempt_span = attempt_id.simple().to_string()[..16].to_owned();
     let retrieval_span = "a1b2c3d4e5f60123".to_owned();
     let evaluation_span = "b1c2d3e4f5a60123".to_owned();
+    let secret_span_event_id = Uuid::new_v4();
+    let secret_label = "sk_live_abcd1234";
     let batch = DiagnosticSpanBatch {
         protocol_version: WORKER_PROTOCOL_V1.parse().unwrap(),
         registration_generation: generation,
@@ -421,15 +595,36 @@ async fn evaluation_activity_feed_returns_safe_correlated_retrieval_and_evaluati
                 operation_id,
                 registration_generation: generation,
                 fencing_token: task["fencing_token"].as_i64().unwrap(),
-                trace_id,
+                trace_id: trace_id.clone(),
                 span_id: evaluation_span,
-                parent_span_id: Some(attempt_span),
+                parent_span_id: Some(attempt_span.clone()),
                 sequence: 3,
                 operation: DiagnosticOperation::Evaluation,
                 target: Some("citation_check".to_owned()),
                 status: DiagnosticStatus::Error,
                 duration_ms: Some(1),
                 error_category: Some("citation_validation_failed".to_owned()),
+                fault_injected: false,
+                result_count: None,
+                top_k: None,
+            },
+            DiagnosticSpan {
+                event_id: secret_span_event_id,
+                workflow_id,
+                step_id,
+                attempt_id,
+                operation_id,
+                registration_generation: generation,
+                fencing_token: task["fencing_token"].as_i64().unwrap(),
+                trace_id: trace_id.clone(),
+                span_id: "c1d2e3f4a5b60123".to_owned(),
+                parent_span_id: Some(attempt_span.clone()),
+                sequence: 4,
+                operation: DiagnosticOperation::Tool,
+                target: Some(secret_label.to_owned()),
+                status: DiagnosticStatus::Error,
+                duration_ms: Some(1),
+                error_category: Some(secret_label.to_owned()),
                 fault_injected: false,
                 result_count: None,
                 top_k: None,
@@ -445,6 +640,26 @@ async fn evaluation_activity_feed_returns_safe_correlated_retrieval_and_evaluati
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{diagnostic_ack}");
+
+    let (status, trace) = send_json(
+        &router,
+        Request::get(format!(
+            "/v1/workflows/{workflow_id}/trace?limit=10&offset=0"
+        ))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trace}");
+    let persisted_secret_span = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["event_id"] == secret_span_event_id.to_string())
+        .expect("the key-shaped diagnostic span should remain correlated");
+    assert!(persisted_secret_span["target"].is_null());
+    assert!(persisted_secret_span["error_category"].is_null());
+    assert!(!trace.to_string().contains(secret_label));
 
     let (status, page) = send_json(
         &router,

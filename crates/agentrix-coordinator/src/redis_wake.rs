@@ -13,12 +13,13 @@ const STREAM_MAXLEN: usize = 1_024;
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
-pub struct RedisWakePublisher(mpsc::Sender<()>);
+pub struct RedisWakePublisher(mpsc::Sender<()>, Client);
 
 impl RedisWakePublisher {
     pub fn start(url: &str) -> anyhow::Result<(Self, JoinHandle<()>)> {
         let client = local_client(url)?;
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let health_client = client.clone();
         let task = tokio::spawn(async move {
             while receiver.recv().await.is_some() {
                 let send = async {
@@ -38,12 +39,31 @@ impl RedisWakePublisher {
                 }
             }
         });
-        Ok((Self(sender), task))
+        Ok((Self(sender, health_client), task))
     }
 
     pub fn notify(&self) {
         // Dropping hints under pressure is safe: workers retain timed PostgreSQL claims.
         let _ = self.0.try_send(());
+    }
+
+    /// Performs a bounded health probe against the same configured local Redis
+    /// server used for best-effort wake hints. This probe never participates in
+    /// claim authorization; PostgreSQL remains authoritative.
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        let command = async {
+            let mut connection = self.1.get_multiplexed_async_connection().await?;
+            let response = redis::cmd("PING")
+                .query_async::<String>(&mut connection)
+                .await?;
+            anyhow::ensure!(response == "PONG", "Redis health probe failed");
+            Ok::<(), anyhow::Error>(())
+        };
+        match timeout(COMMAND_TIMEOUT, command).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(anyhow::anyhow!("Redis health probe failed")),
+            Err(_) => Err(anyhow::anyhow!("Redis health probe timed out")),
+        }
     }
 }
 
@@ -96,7 +116,8 @@ mod tests {
     #[test]
     fn full_wake_queue_drops_extra_notifications_without_blocking() {
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let publisher = RedisWakePublisher(sender);
+        let client = Client::open("redis://127.0.0.1/").unwrap();
+        let publisher = RedisWakePublisher(sender, client);
 
         publisher.notify();
         assert_eq!(publisher.0.capacity(), 0);
@@ -105,5 +126,17 @@ mod tests {
         assert_eq!(publisher.0.capacity(), 0);
         assert!(receiver.try_recv().is_ok());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn health_probe_is_bounded_and_does_not_leak_connection_details() {
+        let (publisher, task) = RedisWakePublisher::start("redis://127.0.0.1:1/").unwrap();
+        let error = publisher.ping().await.unwrap_err();
+        assert!(matches!(
+            error.to_string().as_str(),
+            "Redis health probe failed" | "Redis health probe timed out"
+        ));
+        assert!(!error.to_string().contains("127.0.0.1"));
+        task.abort();
     }
 }

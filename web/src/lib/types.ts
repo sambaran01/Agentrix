@@ -39,6 +39,178 @@ export interface WorkflowListItem {
   step_count: number;
   attempt_count: number;
   retry_count: number;
+  /** Present on console workflow pages when backed by a persisted start event. */
+  started_at?: string | null;
+  /** Present on console workflow pages when start and terminal timestamps are valid. */
+  duration_ms?: number | null;
+  /** Worker from the latest persisted attempt, when one exists. */
+  worker_id?: string | null;
+}
+
+export type MetricDataState =
+  | "measured"
+  | "derived"
+  | "simulated"
+  | "imported"
+  | "partial"
+  | "unavailable";
+
+export type MetricAvailability = "available" | "partial" | "unavailable";
+
+export interface MetricMetadata {
+  data_state: MetricDataState;
+  availability: MetricAvailability;
+  source: string;
+  unit: string;
+  sample_count: number | null;
+  reason?: string;
+}
+
+export interface ConsoleActivityBucket {
+  bucket_start: string;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  sample_count?: number;
+}
+
+export interface ConsoleLatencyBucket {
+  bucket_start: string;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  p99_latency_ms: number | null;
+  sample_count: number;
+}
+
+export interface ConsoleFailureCategory {
+  category: string;
+  count: number;
+  diagnostic_evidence_used: boolean;
+}
+
+export interface ConsoleMetricsResponse {
+  as_of: string;
+  window_start: string;
+  window_seconds: number;
+  bucket_seconds: number;
+  total_runs: number;
+  terminal_completed: number;
+  terminal_failed: number;
+  terminal_cancelled: number;
+  terminal_sample_count: number;
+  success_rate: number | null;
+  p50_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  p99_latency_ms: number | null;
+  latency_sample_count: number;
+  p95_latency_sample_count: number;
+  p99_latency_sample_count: number;
+  retry_attempt_count: number;
+  started_attempt_count: number;
+  scheduled_retry_count: number;
+  retry_rate: number | null;
+  registered_workers: number;
+  healthy_workers: number;
+  active_slots: number | null;
+  capacity_slots: number | null;
+  pending_approvals: number | null;
+  queue_depth: number | null;
+  queue_depth_availability: MetricAvailability;
+  failure_categories: ConsoleFailureCategory[];
+  activity: ConsoleActivityBucket[];
+  latency_series: ConsoleLatencyBucket[];
+  run_creation_series: ConsoleCountBucket[];
+  retry_series: ConsoleRetryBucket[];
+  pending_approval_series: ConsoleCountBucket[];
+  worker_utilization_availability: string;
+  queue_history_availability: string;
+  metric_metadata: Record<string, MetricMetadata>;
+}
+
+export interface ConsoleCountBucket {
+  bucket_start: string;
+  count: number;
+}
+
+export interface ConsoleRetryBucket {
+  bucket_start: string;
+  retry_attempt_count: number;
+  started_attempt_count: number;
+  retry_rate: number | null;
+}
+
+export type ComponentHealthStatus =
+  | "healthy"
+  | "degraded"
+  | "unavailable"
+  | "unknown"
+  | "not_configured";
+
+export interface ConsoleHealthComponent {
+  status: ComponentHealthStatus;
+  detail: string;
+  polling_fallback_active?: boolean;
+  healthy_count?: number;
+  registered_count?: number;
+  active_slots?: number | null;
+  capacity_slots?: number | null;
+}
+
+export interface ConsoleHealthResponse {
+  as_of: string;
+  status: ComponentHealthStatus;
+  components: {
+    coordinator: ConsoleHealthComponent;
+    postgres: ConsoleHealthComponent;
+    pgvector: ConsoleHealthComponent;
+    redis: ConsoleHealthComponent;
+    rust_workers: ConsoleHealthComponent;
+    python_workers: ConsoleHealthComponent;
+  };
+}
+
+export interface ConsoleAttentionItem {
+  category: string;
+  title: string;
+  subtitle: string;
+  severity: string;
+  evidence_kind: string;
+  evidence_id: string | null;
+  workflow_id: string | null;
+  step_id: string | null;
+  worker_id: string | null;
+  observed_at: string;
+  count: number;
+  link_kind: string;
+}
+
+export interface ConsoleAttentionPage {
+  as_of: string;
+  window_start: string;
+  window_seconds: number;
+  items: ConsoleAttentionItem[];
+  limit: number;
+  has_more: boolean;
+}
+
+export type ConsoleWorkflowSort =
+  | "created_at_desc"
+  | "created_at_asc"
+  | "completed_at_desc"
+  | "completed_at_asc";
+
+export type ConsoleWorkflowTimeBasis = "created_at" | "completed_at";
+
+export interface ConsoleWorkflowPage {
+  as_of: string;
+  window_start: string;
+  window_seconds: number;
+  items: WorkflowListItem[];
+  limit: number;
+  offset: number;
+  total: number;
+  sort: ConsoleWorkflowSort;
+  time_basis: ConsoleWorkflowTimeBasis;
 }
 
 export interface WorkflowPage {

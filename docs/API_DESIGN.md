@@ -881,3 +881,32 @@ The implemented operator routes are all authenticated with the currently configu
 | `GET /v1/workflows/{id}/policy` | Authenticated persisted policy evidence. |
 
 Approval changes are version checked and atomic. Unknown body fields, including a caller-supplied actor, are rejected. Missing authority produces a safe unavailable response; missing/invalid credentials produce a generic unauthorized response; stale, expired, rejected, superseded, or conflicting decisions return a conflict. `POST /v1/workflows/{id}/steps/{step_id}/resolve` additionally requires operator authentication for policy-bearing workflows. No route claims approval means execution or provider success.
+
+## Real dashboard metrics
+
+The existing `/v1/console/overview` response remains a compatibility projection;
+its status counts are a current-state snapshot over workflows created during
+the window and must not be interpreted as terminal activity. Real operational
+metrics use the bounded `GET /v1/console/metrics?window_seconds=...&bucket_seconds=...`
+contract, `GET /v1/console/health`, `GET /v1/console/attention`, and
+`GET /v1/console/workflows`. Metrics are tied to one PostgreSQL
+`as_of` and a bounded time window. Count series group terminal outcomes by
+`completed_at`; latency uses persisted `workflow.started` events and terminal
+timestamps; attempt-derived rates report their sample denominators. Null
+percentiles/rates and unavailable gauges are distinct from successful measured
+zero counts. Health responses report PostgreSQL/pgvector capability, optional
+Redis state and polling fallback, and worker-runtime health without inventing
+versions. Query parameter ranges, response bounds, and final response schemas
+are tracked in [the real-metrics acceptance report](REAL_METRICS_ACCEPTANCE.md).
+
+`GET /v1/workflows` remains the source for persisted recent-run rows and its
+cursor/page bounds and stable sort order apply. Overview rows link to real
+workflow IDs and then reuse the persisted graph, step, attempt, event, and
+trace inspection routes. No aggregate route returns raw workflow input/output.
+
+| Route | Contract |
+|---|---|
+| `GET /v1/console/metrics?window_seconds=86400&bucket_seconds=3600` | Max 30-day window and 256 buckets. One repeatable-read PostgreSQL snapshot with `as_of`, metric data-state/source/unit/availability/sample metadata, point-in-time gauges, and persisted time-series buckets. Percentages are in 0–100 units; insufficient percentile samples remain null. |
+| `GET /v1/console/health` | Coordinator, PostgreSQL, pgvector, Redis, Rust-worker and Python-worker statuses. Redis failure reports polling fallback when PostgreSQL remains available. |
+| `GET /v1/console/workflows?window_seconds=86400&as_of=...&status=FAILED&sort=completed_at_desc&limit=25&offset=0` | Bounded page and status/window filters, stable created/completed timestamp sorting, count and run IDs. Includes persisted start/duration and latest worker attribution when available. |
+| `GET /v1/console/attention?window_seconds=86400&limit=10` | Bounded persisted attention items with evidence kind/ID and a deep-link target. Unsupported or unavailable evidence is not replaced with a synthetic alert. |

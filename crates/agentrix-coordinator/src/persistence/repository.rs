@@ -23,12 +23,16 @@ use sha2::{Digest, Sha256};
 use super::{
     PersistenceError,
     models::{
-        AttemptRow, ClaimCandidateRow, ClaimedStep, ConsoleEvaluationActivity,
-        DiagnosticSpanRecord, DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord,
-        ExternalOperationRow, LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow,
-        TimelineRecord, WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowGraphRecord,
-        WorkflowListItem, WorkflowListRow, WorkflowMetricsRecord, WorkflowOverviewRow,
-        WorkflowOverviewSummary, WorkflowRecord, WorkflowRow,
+        AttemptRow, ClaimCandidateRow, ClaimedStep, ConsoleActivityBucket, ConsoleAttentionItem,
+        ConsoleCountBucket, ConsoleEvaluationActivity, ConsoleFailureCategory,
+        ConsoleFailureCategoryRow, ConsoleLatencyBucket, ConsoleMetricsCoreRow,
+        ConsoleMetricsSnapshot, ConsoleRetryBucket, DiagnosticSpanRecord,
+        DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord, ExternalOperationRow,
+        LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow, TimelineRecord, WorkflowCreate,
+        WorkflowEvent, WorkflowGraphCreate, WorkflowGraphRecord, WorkflowListItem,
+        WorkflowListOptions, WorkflowListPage, WorkflowListRow, WorkflowListSort,
+        WorkflowListTimeBasis, WorkflowMetricsRecord, WorkflowOverviewRow, WorkflowOverviewSummary,
+        WorkflowRecord, WorkflowRow,
     },
 };
 
@@ -36,6 +40,10 @@ const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 const MAX_STEPS: usize = 256;
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_OFFSET: i64 = 1_000_000;
+const MAX_CONSOLE_METRIC_WINDOW_SECONDS: i64 = 2_592_000;
+const MAX_CONSOLE_METRIC_BUCKETS: i64 = 256;
+const P95_MINIMUM_SAMPLES: i64 = 20;
+const P99_MINIMUM_SAMPLES: i64 = 100;
 const MAX_LEASE_MILLIS: i64 = 600_000;
 const MAX_APPROVAL_TTL_SECONDS: i64 = 86_400;
 const DEFAULT_APPROVAL_TTL_SECONDS: i64 = 1_800;
@@ -882,7 +890,7 @@ impl WorkflowRepository {
         let cursor_created_at = cursor.map(|(created_at, _)| created_at);
         let cursor_id = cursor.map(|(_, id)| id);
         let rows = query_as::<_, WorkflowListRow>(
-            "SELECT w.id, w.name, w.status, w.created_at, w.updated_at, w.completed_at, w.error_code, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w WHERE ($1::TEXT IS NULL OR w.status = $1) AND ($2::TIMESTAMPTZ IS NULL OR w.created_at >= $2) AND ($3::TIMESTAMPTZ IS NULL OR w.created_at < $3) AND ($4::UUID IS NULL OR w.id = $4) AND ($5::TIMESTAMPTZ IS NULL OR w.created_at < $5 OR (w.created_at = $5 AND w.id < $6)) ORDER BY w.created_at DESC, w.id DESC LIMIT $7",
+            "SELECT w.id, w.name, w.status, started.started_at, w.created_at, w.updated_at, w.completed_at, CASE WHEN w.completed_at >= started.started_at THEN floor(extract(epoch FROM (w.completed_at - started.started_at)) * 1000)::BIGINT END AS duration_ms, w.error_code, latest.worker_id, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w LEFT JOIN LATERAL (SELECT min(e.occurred_at) AS started_at FROM workflow_events AS e WHERE e.workflow_run_id = w.id AND e.event_type = 'workflow.started') AS started ON TRUE LEFT JOIN LATERAL (SELECT a.worker_id FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id ORDER BY a.started_at DESC, a.id DESC LIMIT 1) AS latest ON TRUE WHERE ($1::TEXT IS NULL OR w.status = $1) AND ($2::TIMESTAMPTZ IS NULL OR w.created_at >= $2) AND ($3::TIMESTAMPTZ IS NULL OR w.created_at < $3) AND ($4::UUID IS NULL OR w.id = $4) AND ($5::TIMESTAMPTZ IS NULL OR w.created_at < $5 OR (w.created_at = $5 AND w.id < $6)) ORDER BY w.created_at DESC, w.id DESC LIMIT $7",
         )
         .bind(status.map(WorkflowStatus::as_str))
         .bind(created_after)
@@ -896,6 +904,81 @@ impl WorkflowRepository {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// Return a bounded sortable workflow page with count and rows from one
+    /// repeatable-read snapshot. Sort SQL is selected only from this enum.
+    pub async fn list_workflows_sorted(
+        &self,
+        options: WorkflowListOptions,
+    ) -> Result<WorkflowListPage, PersistenceError> {
+        let WorkflowListOptions {
+            limit,
+            offset,
+            status,
+            window_start,
+            window_end,
+            time_basis,
+            sort,
+        } = options;
+        if !(1..=MAX_PAGE_SIZE).contains(&limit)
+            || !(0..=100_000).contains(&offset)
+            || window_start
+                .zip(window_end)
+                .is_some_and(|(after, before)| after >= before)
+        {
+            return Err(PersistenceError::InvalidPagination);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+
+        let status_filter = status.map(WorkflowStatus::as_str);
+        let window_column = match time_basis {
+            WorkflowListTimeBasis::CreatedAt => "w.created_at",
+            WorkflowListTimeBasis::CompletedAt => "w.completed_at",
+        };
+        let total_query = format!(
+            "SELECT count(*) FROM workflow_runs AS w WHERE ($1::TEXT IS NULL OR w.status = $1) AND ($2::TIMESTAMPTZ IS NULL OR {window_column} >= $2) AND ($3::TIMESTAMPTZ IS NULL OR {window_column} < $3)"
+        );
+        let total: i64 = query_scalar(&total_query)
+            .bind(status_filter)
+            .bind(window_start)
+            .bind(window_end)
+            .fetch_one(&mut *transaction)
+            .await?;
+
+        let order_by = match sort {
+            WorkflowListSort::CreatedAtDesc => "w.created_at DESC, w.id DESC",
+            WorkflowListSort::CreatedAtAsc => "w.created_at ASC, w.id ASC",
+            WorkflowListSort::CompletedAtDesc => "w.completed_at DESC NULLS LAST, w.id DESC",
+            WorkflowListSort::CompletedAtAsc => "w.completed_at ASC NULLS LAST, w.id ASC",
+        };
+        let statement = format!(
+            "SELECT w.id, w.name, w.status, started.started_at, w.created_at, w.updated_at, w.completed_at, CASE WHEN w.completed_at >= started.started_at THEN floor(extract(epoch FROM (w.completed_at - started.started_at)) * 1000)::BIGINT END AS duration_ms, w.error_code, latest.worker_id, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w LEFT JOIN LATERAL (SELECT min(e.occurred_at) AS started_at FROM workflow_events AS e WHERE e.workflow_run_id = w.id AND e.event_type = 'workflow.started') AS started ON TRUE LEFT JOIN LATERAL (SELECT a.worker_id FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id ORDER BY a.started_at DESC, a.id DESC LIMIT 1) AS latest ON TRUE WHERE ($1::TEXT IS NULL OR w.status = $1) AND ($2::TIMESTAMPTZ IS NULL OR {window_column} >= $2) AND ($3::TIMESTAMPTZ IS NULL OR {window_column} < $3) ORDER BY {order_by} LIMIT $4 OFFSET $5"
+        );
+        let rows = query_as::<_, WorkflowListRow>(&statement)
+            .bind(status_filter)
+            .bind(window_start)
+            .bind(window_end)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+
+        Ok(WorkflowListPage {
+            items: rows
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
+            total,
+            limit,
+            offset,
+            sort,
+        })
+    }
+
     pub async fn list_recent_failures(
         &self,
         since: DateTime<Utc>,
@@ -906,7 +989,7 @@ impl WorkflowRepository {
             return Err(PersistenceError::InvalidPagination);
         }
         let rows = query_as::<_, WorkflowListRow>(
-            "SELECT w.id, w.name, w.status, w.created_at, w.updated_at, w.completed_at, w.error_code, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w WHERE w.status IN ('FAILED', 'NEEDS_ATTENTION') AND w.updated_at >= $1 AND w.updated_at <= $2 ORDER BY w.updated_at DESC, w.id DESC LIMIT $3",
+            "SELECT w.id, w.name, w.status, started.started_at, w.created_at, w.updated_at, w.completed_at, CASE WHEN w.completed_at >= started.started_at THEN floor(extract(epoch FROM (w.completed_at - started.started_at)) * 1000)::BIGINT END AS duration_ms, w.error_code, latest.worker_id, (SELECT count(*) FROM workflow_steps AS s WHERE s.workflow_run_id = w.id) AS step_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id) AS attempt_count, (SELECT count(*) FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id AND a.attempt_number > 1) AS retry_count FROM workflow_runs AS w LEFT JOIN LATERAL (SELECT min(e.occurred_at) AS started_at FROM workflow_events AS e WHERE e.workflow_run_id = w.id AND e.event_type = 'workflow.started') AS started ON TRUE LEFT JOIN LATERAL (SELECT a.worker_id FROM workflow_step_attempts AS a WHERE a.workflow_run_id = w.id ORDER BY a.started_at DESC, a.id DESC LIMIT 1) AS latest ON TRUE WHERE w.status IN ('FAILED', 'NEEDS_ATTENTION') AND w.updated_at >= $1 AND w.updated_at <= $2 ORDER BY w.updated_at DESC, w.id DESC LIMIT $3",
         )
         .bind(since)
         .bind(as_of)
@@ -930,6 +1013,745 @@ impl WorkflowRepository {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.into())
+    }
+
+    /// Build bounded real operational metrics from one PostgreSQL snapshot.
+    /// The workflow state database remains authoritative; no Redis or client
+    /// history is consulted for these values.
+    pub async fn console_metrics(
+        &self,
+        window_seconds: i64,
+        bucket_seconds: i64,
+    ) -> Result<ConsoleMetricsSnapshot, PersistenceError> {
+        if !(1..=MAX_CONSOLE_METRIC_WINDOW_SECONDS).contains(&window_seconds)
+            || !(1..=window_seconds).contains(&bucket_seconds)
+            || metric_bucket_count(window_seconds, bucket_seconds) > MAX_CONSOLE_METRIC_BUCKETS
+        {
+            return Err(PersistenceError::InvalidPagination);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+
+        let core = query_as::<_, ConsoleMetricsCoreRow>(
+            r#"WITH clock AS MATERIALIZED (
+                   SELECT clock_timestamp() AS as_of
+               ), bounds AS MATERIALIZED (
+                   SELECT as_of,
+                          as_of - ($1::BIGINT * INTERVAL '1 second') AS window_start
+                   FROM clock
+               ), created_runs AS (
+                   SELECT count(*)::BIGINT AS total_runs
+                   FROM workflow_runs w CROSS JOIN bounds b
+                   WHERE w.created_at >= b.window_start AND w.created_at < b.as_of
+               ), terminal_runs AS MATERIALIZED (
+                   SELECT w.id, w.status, w.completed_at
+                   FROM workflow_runs w CROSS JOIN bounds b
+                   WHERE w.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                     AND w.completed_at >= b.window_start AND w.completed_at < b.as_of
+               ), terminal_counts AS (
+                   SELECT count(*) FILTER (WHERE status = 'COMPLETED')::BIGINT AS terminal_completed,
+                          count(*) FILTER (WHERE status = 'FAILED')::BIGINT AS terminal_failed,
+                          count(*) FILTER (WHERE status = 'CANCELLED')::BIGINT AS terminal_cancelled,
+                          count(*)::BIGINT AS terminal_sample_count
+                   FROM terminal_runs
+               ), duration_observations AS MATERIALIZED (
+                   SELECT r.id,
+                          r.status,
+                          (extract(epoch FROM (r.completed_at - started.started_at)) * 1000)::DOUBLE PRECISION AS duration_ms
+                   FROM terminal_runs r
+                   JOIN LATERAL (
+                       SELECT min(e.occurred_at) AS started_at
+                       FROM workflow_events e
+                       WHERE e.workflow_run_id = r.id AND e.event_type = 'workflow.started'
+                   ) started ON started.started_at IS NOT NULL
+                   WHERE r.completed_at >= started.started_at
+               ), latency AS (
+                   SELECT count(*)::BIGINT AS latency_sample_count,
+                          percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) AS p50_latency_ms,
+                          CASE WHEN count(*) >= $2 THEN
+                              percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                          END AS p95_latency_ms,
+                          CASE WHEN count(*) >= $3 THEN
+                              percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms)
+                          END AS p99_latency_ms
+                   FROM duration_observations
+               ), attempts AS (
+                   SELECT count(*) FILTER (WHERE a.attempt_number > 1)::BIGINT AS retry_attempt_count,
+                          count(*)::BIGINT AS started_attempt_count
+                   FROM workflow_step_attempts a CROSS JOIN bounds b
+                   WHERE a.started_at >= b.window_start AND a.started_at < b.as_of
+               ), scheduled_retries AS (
+                   SELECT count(*)::BIGINT AS scheduled_retry_count
+                   FROM workflow_events e CROSS JOIN bounds b
+                   WHERE e.event_type = 'step.retry_scheduled'
+                     AND e.occurred_at >= b.window_start AND e.occurred_at < b.as_of
+               ), workers AS (
+                   SELECT count(*) FILTER (
+                              WHERE w.lifecycle_status IN ('REGISTERED', 'ACTIVE', 'DRAINING')
+                                AND w.lease_expires_at > b.as_of
+                          )::BIGINT AS registered_workers,
+                          count(*) FILTER (
+                              WHERE w.lifecycle_status = 'ACTIVE'
+                                AND w.last_heartbeat_at IS NOT NULL
+                                AND w.lease_expires_at > b.as_of
+                          )::BIGINT AS healthy_workers,
+                          CASE
+                              WHEN count(*) FILTER (
+                                  WHERE w.lifecycle_status = 'ACTIVE'
+                                    AND w.last_heartbeat_at IS NOT NULL
+                                    AND w.lease_expires_at > b.as_of
+                              ) = count(*) FILTER (
+                                  WHERE w.lifecycle_status = 'ACTIVE'
+                                    AND w.last_heartbeat_at IS NOT NULL
+                                    AND w.lease_expires_at > b.as_of
+                                    AND w.capabilities->>'max_concurrency' ~ '^[0-9]{1,4}$'
+                              )
+                              THEN COALESCE(sum(CASE
+                                  WHEN w.lifecycle_status = 'ACTIVE'
+                                   AND w.last_heartbeat_at IS NOT NULL
+                                   AND w.lease_expires_at > b.as_of
+                                   AND w.capabilities->>'max_concurrency' ~ '^[0-9]{1,4}$'
+                                   AND (w.capabilities->>'max_concurrency')::INTEGER BETWEEN 1 AND 1024
+                                  THEN (w.capabilities->>'max_concurrency')::BIGINT
+                              END), 0)::BIGINT
+                          END AS capacity_slots
+                   FROM worker_registrations w CROSS JOIN bounds b
+               ), active_slots AS (
+                   SELECT count(*)::BIGINT AS active_slots
+                   FROM workflow_steps s CROSS JOIN bounds b
+                   WHERE s.status = 'RUNNING' AND s.lease_expires_at > b.as_of
+               ), approvals AS (
+                   SELECT count(*)::BIGINT AS pending_approvals
+                   FROM workflow_approvals a CROSS JOIN bounds b
+                   WHERE a.status = 'PENDING' AND a.expires_at > b.as_of
+               ), ready_candidates AS MATERIALIZED (
+                   SELECT s.id, s.workflow_run_id, s.handler_id, s.status, s.lease_expires_at,
+                          s.next_eligible_at, s.operation_key, w.policy,
+                          COALESCE(
+                              (
+                                  SELECT rule.value->>'decision'
+                                  FROM jsonb_array_elements(
+                                      CASE WHEN jsonb_typeof(w.policy->'rules') = 'array'
+                                          THEN w.policy->'rules' ELSE '[]'::JSONB END
+                                  ) AS rule(value)
+                                  WHERE rule.value->>'handler_id' = s.handler_id
+                                  LIMIT 1
+                              ),
+                              w.policy->>'default_decision',
+                              'DENY'
+                          ) AS policy_decision
+                   FROM workflow_steps s
+                   JOIN workflow_runs w ON w.id = s.workflow_run_id
+                   CROSS JOIN bounds b
+                   WHERE w.status IN ('PENDING', 'RUNNING')
+                     AND (
+                         s.status = 'PENDING'
+                         OR (s.status = 'RETRY_WAIT' AND s.next_eligible_at <= b.as_of)
+                         OR (s.status = 'RUNNING' AND (s.lease_expires_at IS NULL OR s.lease_expires_at <= b.as_of))
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM workflow_step_dependencies dependency
+                         JOIN workflow_steps prerequisite
+                           ON prerequisite.workflow_run_id = dependency.workflow_run_id
+                          AND prerequisite.id = dependency.depends_on_step_id
+                         WHERE dependency.workflow_run_id = s.workflow_run_id
+                           AND dependency.step_id = s.id
+                           AND prerequisite.status <> 'COMPLETED'
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM workflow_steps active
+                         WHERE active.workflow_run_id = s.workflow_run_id
+                           AND active.id <> s.id
+                           AND active.status = 'RUNNING'
+                           AND active.lease_expires_at > b.as_of
+                     )
+               ), queue_counts AS (
+                   SELECT count(*) FILTER (
+                              WHERE candidate.policy IS NULL OR candidate.policy_decision = 'ALLOW'
+                          )::BIGINT AS directly_runnable,
+                          count(*) FILTER (
+                              WHERE candidate.policy_decision = 'REQUIRE_APPROVAL'
+                                AND EXISTS (
+                                    SELECT 1 FROM workflow_approvals approval
+                                    WHERE approval.step_id = candidate.id
+                                      AND approval.operation_key = candidate.operation_key
+                                      AND approval.policy_id = candidate.policy->>'policy_id'
+                                      AND approval.policy_version::TEXT = candidate.policy->>'version'
+                                      AND approval.status = 'APPROVED'
+                                      AND approval.expires_at > b.as_of
+                                )
+                          )::BIGINT AS approval_bound_candidates
+                   FROM ready_candidates candidate CROSS JOIN bounds b
+               ), queue AS (
+                   SELECT CASE WHEN queue_counts.approval_bound_candidates = 0
+                               THEN queue_counts.directly_runnable END AS queue_depth,
+                          CASE WHEN queue_counts.approval_bound_candidates = 0
+                               THEN 'available' ELSE 'unavailable' END::TEXT AS queue_depth_availability
+                   FROM queue_counts
+               )
+               SELECT b.as_of,
+                      b.window_start,
+                      created.total_runs,
+                      terminal.terminal_completed,
+                      terminal.terminal_failed,
+                      terminal.terminal_cancelled,
+                      terminal.terminal_sample_count,
+                      CASE WHEN terminal.terminal_sample_count > 0
+                          THEN (100.0 * terminal.terminal_completed / terminal.terminal_sample_count)::DOUBLE PRECISION
+                      END AS success_rate,
+                      latency.p50_latency_ms,
+                      latency.p95_latency_ms,
+                      latency.p99_latency_ms,
+                      latency.latency_sample_count,
+                      attempts.retry_attempt_count,
+                      attempts.started_attempt_count,
+                      retries.scheduled_retry_count,
+                      CASE WHEN attempts.started_attempt_count > 0
+                          THEN (100.0 * attempts.retry_attempt_count / attempts.started_attempt_count)::DOUBLE PRECISION
+                      END AS retry_rate,
+                      workers.registered_workers,
+                      workers.healthy_workers,
+                      active_slots.active_slots,
+                      workers.capacity_slots,
+                      approvals.pending_approvals,
+                      queue.queue_depth,
+                      queue.queue_depth_availability
+               FROM bounds b
+               CROSS JOIN created_runs created
+               CROSS JOIN terminal_counts terminal
+               CROSS JOIN latency
+               CROSS JOIN attempts
+               CROSS JOIN scheduled_retries retries
+               CROSS JOIN workers
+               CROSS JOIN active_slots
+               CROSS JOIN approvals
+               CROSS JOIN queue"#,
+        )
+        .bind(window_seconds)
+        .bind(P95_MINIMUM_SAMPLES)
+        .bind(P99_MINIMUM_SAMPLES)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        let categories = query_as::<_, ConsoleFailureCategoryRow>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $1::TIMESTAMPTZ - ($2::BIGINT * INTERVAL '1 second') AS window_start
+               ), failed_runs AS MATERIALIZED (
+                   SELECT w.id
+                   FROM workflow_runs w CROSS JOIN bounds b
+                   WHERE w.status = 'FAILED'
+                     AND w.completed_at >= b.window_start AND w.completed_at < b.as_of
+               ), latest_attempt AS (
+                   SELECT DISTINCT ON (a.workflow_run_id)
+                          a.workflow_run_id, a.id AS attempt_id, a.error_code, a.retry_decision
+                   FROM workflow_step_attempts a
+                   JOIN failed_runs failed ON failed.id = a.workflow_run_id
+                   WHERE a.status IN ('FAILED', 'TIMED_OUT', 'AMBIGUOUS')
+                   ORDER BY a.workflow_run_id, a.completed_at DESC, a.started_at DESC, a.id DESC
+               ), latest_diagnostic AS (
+                   SELECT DISTINCT ON (d.workflow_run_id)
+                          d.workflow_run_id, d.error_category
+                   FROM workflow_diagnostic_spans d
+                   JOIN latest_attempt attempt ON attempt.attempt_id = d.attempt_id
+                   WHERE d.status = 'error' AND d.error_category IS NOT NULL
+                   ORDER BY d.workflow_run_id, d.recorded_at DESC, d.event_id DESC
+               ), classified AS (
+                   SELECT failed.id,
+                          CASE
+                              WHEN attempt.retry_decision = 'EXHAUSTED' OR attempt.error_code = 'retry_exhausted'
+                                  THEN 'retry_exhaustion'
+                              WHEN diagnostic.error_category IN ('timeout', 'retrieval_timeout')
+                                   OR attempt.error_code = 'handler_timeout'
+                                  THEN 'timeout'
+                              WHEN diagnostic.error_category = 'tool_failure'
+                                  THEN 'tool_failure'
+                              WHEN diagnostic.error_category = 'model_failure'
+                                  THEN 'model_failure'
+                              WHEN diagnostic.error_category IN ('retrieval_failure', 'citation_validation_failed')
+                                   OR attempt.error_code = 'citation_validation_failed'
+                                  THEN 'retrieval_failure'
+                              WHEN diagnostic.error_category = 'worker_failure'
+                                   OR attempt.error_code IN ('step_lease_expired', 'worker_unavailable')
+                                  THEN 'worker_failure'
+                              ELSE 'unknown_unclassified'
+                          END AS category,
+                          diagnostic.error_category IS NOT NULL AS diagnostic_evidence_used
+                   FROM failed_runs failed
+                   LEFT JOIN latest_attempt attempt ON attempt.workflow_run_id = failed.id
+                   LEFT JOIN latest_diagnostic diagnostic ON diagnostic.workflow_run_id = failed.id
+               ), labels(category) AS (
+                   VALUES ('timeout'), ('tool_failure'), ('model_failure'), ('retrieval_failure'),
+                          ('worker_failure'), ('retry_exhaustion'), ('unknown_unclassified')
+               )
+               SELECT labels.category,
+                      count(classified.id)::BIGINT AS count,
+                      COALESCE(bool_or(classified.diagnostic_evidence_used)
+                          FILTER (WHERE classified.id IS NOT NULL), FALSE) AS diagnostic_evidence_used
+               FROM labels
+               LEFT JOIN classified ON classified.category = labels.category
+               GROUP BY labels.category
+               ORDER BY CASE labels.category
+                   WHEN 'timeout' THEN 1 WHEN 'tool_failure' THEN 2 WHEN 'model_failure' THEN 3
+                   WHEN 'retrieval_failure' THEN 4 WHEN 'worker_failure' THEN 5
+                   WHEN 'retry_exhaustion' THEN 6 ELSE 7 END"#,
+        )
+        .bind(core.as_of)
+        .bind(window_seconds)
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let activity = query_as::<_, ConsoleActivityBucket>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start,
+                          $3::BIGINT AS bucket_seconds,
+                          $4::BIGINT AS bucket_count
+               ), buckets AS (
+                   SELECT b.window_start + (n * b.bucket_seconds) * INTERVAL '1 second' AS bucket_start,
+                          LEAST(b.as_of, b.window_start + ((n + 1) * b.bucket_seconds) * INTERVAL '1 second') AS bucket_end
+                   FROM bounds b
+                   CROSS JOIN LATERAL generate_series(0::BIGINT, b.bucket_count - 1) AS series(n)
+               )
+               SELECT buckets.bucket_start,
+                      count(w.id)::BIGINT AS sample_count,
+                      count(w.id) FILTER (WHERE w.status = 'COMPLETED')::BIGINT AS completed,
+                      count(w.id) FILTER (WHERE w.status = 'FAILED')::BIGINT AS failed,
+                      count(w.id) FILTER (WHERE w.status = 'CANCELLED')::BIGINT AS cancelled
+               FROM buckets
+               LEFT JOIN workflow_runs w
+                 ON w.completed_at >= buckets.bucket_start
+                AND w.completed_at < buckets.bucket_end
+                AND w.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+               GROUP BY buckets.bucket_start
+               ORDER BY buckets.bucket_start"#,
+        )
+        .bind(core.as_of)
+        .bind(core.window_start)
+        .bind(bucket_seconds)
+        .bind(metric_bucket_count(window_seconds, bucket_seconds))
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let latency_series = query_as::<_, ConsoleLatencyBucket>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start,
+                          $3::BIGINT AS bucket_seconds,
+                          $4::BIGINT AS bucket_count
+               ), buckets AS (
+                   SELECT n AS bucket_number,
+                          b.window_start + (n * b.bucket_seconds) * INTERVAL '1 second' AS bucket_start,
+                          LEAST(b.as_of, b.window_start + ((n + 1) * b.bucket_seconds) * INTERVAL '1 second') AS bucket_end
+                   FROM bounds b
+                   CROSS JOIN LATERAL generate_series(0::BIGINT, b.bucket_count - 1) AS series(n)
+               ), durations AS MATERIALIZED (
+                   SELECT r.completed_at,
+                          (extract(epoch FROM (r.completed_at - started.started_at)) * 1000)::DOUBLE PRECISION AS duration_ms
+                   FROM workflow_runs r
+                   CROSS JOIN bounds b
+                   JOIN LATERAL (
+                       SELECT min(e.occurred_at) AS started_at
+                       FROM workflow_events e
+                       WHERE e.workflow_run_id = r.id AND e.event_type = 'workflow.started'
+                   ) started ON started.started_at IS NOT NULL
+                   WHERE r.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                     AND r.completed_at >= b.window_start AND r.completed_at < b.as_of
+                     AND r.completed_at >= started.started_at
+               ), grouped AS (
+                   SELECT floor(extract(epoch FROM (durations.completed_at - b.window_start)) / b.bucket_seconds)::BIGINT AS bucket_number,
+                          count(*)::BIGINT AS sample_count,
+                          percentile_cont(0.50) WITHIN GROUP (ORDER BY durations.duration_ms) AS p50_latency_ms,
+                          CASE WHEN count(*) >= $5 THEN percentile_cont(0.95) WITHIN GROUP (ORDER BY durations.duration_ms) END AS p95_latency_ms,
+                          CASE WHEN count(*) >= $6 THEN percentile_cont(0.99) WITHIN GROUP (ORDER BY durations.duration_ms) END AS p99_latency_ms
+                   FROM durations CROSS JOIN bounds b
+                   GROUP BY floor(extract(epoch FROM (durations.completed_at - b.window_start)) / b.bucket_seconds)::BIGINT
+               )
+               SELECT buckets.bucket_start,
+                      COALESCE(grouped.sample_count, 0)::BIGINT AS sample_count,
+                      CASE WHEN grouped.sample_count >= 1 THEN grouped.p50_latency_ms END AS p50_latency_ms,
+                      CASE WHEN grouped.sample_count >= $5 THEN grouped.p95_latency_ms END AS p95_latency_ms,
+                      CASE WHEN grouped.sample_count >= $6 THEN grouped.p99_latency_ms END AS p99_latency_ms
+               FROM buckets
+               LEFT JOIN grouped ON grouped.bucket_number = buckets.bucket_number
+               ORDER BY buckets.bucket_start"#,
+        )
+        .bind(core.as_of)
+        .bind(core.window_start)
+        .bind(bucket_seconds)
+        .bind(metric_bucket_count(window_seconds, bucket_seconds))
+        .bind(P95_MINIMUM_SAMPLES)
+        .bind(P99_MINIMUM_SAMPLES)
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let run_creation_series = query_as::<_, ConsoleCountBucket>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start,
+                          $3::BIGINT AS bucket_seconds,
+                          $4::BIGINT AS bucket_count
+               ), buckets AS (
+                   SELECT b.window_start + (n * b.bucket_seconds) * INTERVAL '1 second' AS bucket_start,
+                          LEAST(b.as_of, b.window_start + ((n + 1) * b.bucket_seconds) * INTERVAL '1 second') AS bucket_end
+                   FROM bounds b
+                   CROSS JOIN LATERAL generate_series(0::BIGINT, b.bucket_count - 1) AS series(n)
+               )
+               SELECT buckets.bucket_start,
+                      count(w.id)::BIGINT AS count,
+                      count(w.id)::BIGINT AS sample_count
+               FROM buckets
+               LEFT JOIN workflow_runs w
+                 ON w.created_at >= buckets.bucket_start AND w.created_at < buckets.bucket_end
+               GROUP BY buckets.bucket_start
+               ORDER BY buckets.bucket_start"#,
+        )
+        .bind(core.as_of)
+        .bind(core.window_start)
+        .bind(bucket_seconds)
+        .bind(metric_bucket_count(window_seconds, bucket_seconds))
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let retry_series = query_as::<_, ConsoleRetryBucket>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start,
+                          $3::BIGINT AS bucket_seconds,
+                          $4::BIGINT AS bucket_count
+               ), buckets AS (
+                   SELECT b.window_start + (n * b.bucket_seconds) * INTERVAL '1 second' AS bucket_start,
+                          LEAST(b.as_of, b.window_start + ((n + 1) * b.bucket_seconds) * INTERVAL '1 second') AS bucket_end
+                   FROM bounds b
+                   CROSS JOIN LATERAL generate_series(0::BIGINT, b.bucket_count - 1) AS series(n)
+               )
+               SELECT buckets.bucket_start,
+                      count(a.id) FILTER (WHERE a.attempt_number > 1)::BIGINT AS retry_attempt_count,
+                      count(a.id)::BIGINT AS started_attempt_count,
+                      CASE WHEN count(a.id) > 0
+                          THEN (100.0 * count(a.id) FILTER (WHERE a.attempt_number > 1) / count(a.id))::DOUBLE PRECISION
+                      END AS retry_rate
+               FROM buckets
+               LEFT JOIN workflow_step_attempts a
+                 ON a.started_at >= buckets.bucket_start AND a.started_at < buckets.bucket_end
+               GROUP BY buckets.bucket_start
+               ORDER BY buckets.bucket_start"#,
+        )
+        .bind(core.as_of)
+        .bind(core.window_start)
+        .bind(bucket_seconds)
+        .bind(metric_bucket_count(window_seconds, bucket_seconds))
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        let pending_approval_series = query_as::<_, ConsoleCountBucket>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start,
+                          $3::BIGINT AS bucket_seconds,
+                          $4::BIGINT AS bucket_count
+               ), buckets AS (
+                   SELECT b.window_start + (n * b.bucket_seconds) * INTERVAL '1 second' AS bucket_start
+                   FROM bounds b
+                   CROSS JOIN LATERAL generate_series(0::BIGINT, b.bucket_count - 1) AS series(n)
+               )
+               SELECT buckets.bucket_start,
+                      count(approval.id) FILTER (
+                          WHERE approval.created_at <= buckets.bucket_start
+                            AND approval.expires_at > buckets.bucket_start
+                            AND NOT EXISTS (
+                                SELECT 1 FROM workflow_approval_events event
+                                WHERE event.approval_id = approval.id
+                                  AND event.to_status <> 'PENDING'
+                                  AND event.occurred_at <= buckets.bucket_start
+                            )
+                      )::BIGINT AS count,
+                      1::BIGINT AS sample_count
+               FROM buckets
+               CROSS JOIN bounds
+               LEFT JOIN workflow_approvals approval
+                 ON approval.created_at <= buckets.bucket_start
+                AND approval.expires_at > buckets.bucket_start
+                -- M7 approval TTL is bounded at 24 hours, so older requests cannot be pending.
+                AND approval.created_at >= buckets.bucket_start - INTERVAL '24 hours'
+               GROUP BY buckets.bucket_start
+               ORDER BY buckets.bucket_start"#,
+        )
+        .bind(core.as_of)
+        .bind(core.window_start)
+        .bind(bucket_seconds)
+        .bind(metric_bucket_count(window_seconds, bucket_seconds))
+        .fetch_all(&mut *transaction)
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(ConsoleMetricsSnapshot {
+            as_of: core.as_of,
+            window_start: core.window_start,
+            window_seconds,
+            bucket_seconds,
+            total_runs: core.total_runs,
+            terminal_completed: core.terminal_completed,
+            terminal_failed: core.terminal_failed,
+            terminal_cancelled: core.terminal_cancelled,
+            terminal_sample_count: core.terminal_sample_count,
+            success_rate: core.success_rate,
+            p50_latency_ms: core.p50_latency_ms,
+            p95_latency_ms: core.p95_latency_ms,
+            p99_latency_ms: core.p99_latency_ms,
+            latency_sample_count: core.latency_sample_count,
+            p95_latency_sample_count: core.latency_sample_count,
+            p99_latency_sample_count: core.latency_sample_count,
+            retry_attempt_count: core.retry_attempt_count,
+            started_attempt_count: core.started_attempt_count,
+            scheduled_retry_count: core.scheduled_retry_count,
+            retry_rate: core.retry_rate,
+            registered_workers: core.registered_workers,
+            healthy_workers: core.healthy_workers,
+            active_slots: core.active_slots,
+            capacity_slots: core.capacity_slots,
+            pending_approvals: core.pending_approvals,
+            queue_depth: core.queue_depth,
+            queue_depth_availability: core.queue_depth_availability,
+            failure_categories: categories
+                .into_iter()
+                .map(|row| ConsoleFailureCategory {
+                    category: row.category,
+                    count: row.count,
+                    diagnostic_evidence_used: row.diagnostic_evidence_used,
+                })
+                .collect(),
+            activity,
+            latency_series,
+            run_creation_series,
+            retry_series,
+            pending_approval_series,
+            worker_utilization_availability: "unavailable".to_owned(),
+            queue_history_availability: "unavailable".to_owned(),
+        })
+    }
+
+    /// Return a bounded evidence-only attention feed. Every row links to a
+    /// persisted object or a server-side filter; no payload or raw diagnostic
+    /// text is selected.
+    pub async fn console_attention(
+        &self,
+        limit: i64,
+        window_seconds: i64,
+    ) -> Result<super::models::ConsoleAttentionSnapshot, PersistenceError> {
+        if !(1..=100).contains(&limit)
+            || !(1..=MAX_CONSOLE_METRIC_WINDOW_SECONDS).contains(&window_seconds)
+        {
+            return Err(PersistenceError::InvalidPagination);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+        let (as_of, window_start): (DateTime<Utc>, DateTime<Utc>) = query_as(
+            "WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS as_of) SELECT as_of, as_of - ($1::BIGINT * INTERVAL '1 second') AS window_start FROM clock",
+        )
+        .bind(window_seconds)
+        .fetch_one(&mut *transaction)
+        .await?;
+
+        let mut items = query_as::<_, ConsoleAttentionItem>(
+            r#"WITH bounds AS MATERIALIZED (
+                   SELECT $1::TIMESTAMPTZ AS as_of,
+                          $2::TIMESTAMPTZ AS window_start
+               ), failed_workflows AS (
+                   SELECT 'failed_workflow'::TEXT AS category,
+                          'Workflow failed'::TEXT AS title,
+                          w.name AS subtitle,
+                          'danger'::TEXT AS severity,
+                          'workflow_run'::TEXT AS evidence_kind,
+                          w.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          NULL::UUID AS step_id,
+                          NULL::UUID AS worker_id,
+                          w.completed_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_runs w CROSS JOIN bounds b
+                   WHERE w.status = 'FAILED'
+                     AND w.completed_at >= b.window_start AND w.completed_at < b.as_of
+                   ORDER BY w.completed_at DESC, w.id DESC
+                   LIMIT $3
+               ), needs_attention_workflows AS (
+                   SELECT 'workflow_needs_attention'::TEXT AS category,
+                          'Workflow needs attention'::TEXT AS title,
+                          w.name AS subtitle,
+                          'warning'::TEXT AS severity,
+                          'workflow_run'::TEXT AS evidence_kind,
+                          w.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          NULL::UUID AS step_id,
+                          NULL::UUID AS worker_id,
+                          w.updated_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_runs w CROSS JOIN bounds b
+                   WHERE w.status = 'NEEDS_ATTENTION'
+                     AND w.updated_at < b.as_of
+                   ORDER BY w.updated_at DESC, w.id DESC
+                   LIMIT $3
+               ), pending_approvals AS (
+                   SELECT 'pending_approvals'::TEXT AS category,
+                          'Pending approvals'::TEXT AS title,
+                          'Awaiting authenticated operator decision'::TEXT AS subtitle,
+                          'warning'::TEXT AS severity,
+                          'approval_queue'::TEXT AS evidence_kind,
+                          'pending-approvals'::TEXT AS evidence_id,
+                          NULL::UUID AS workflow_id,
+                          NULL::UUID AS step_id,
+                          NULL::UUID AS worker_id,
+                          b.as_of AS observed_at,
+                          count(a.id)::BIGINT AS count,
+                          'approvals'::TEXT AS link_kind
+                   FROM workflow_approvals a CROSS JOIN bounds b
+                   WHERE a.status = 'PENDING' AND a.expires_at > b.as_of
+                   GROUP BY b.as_of
+                   HAVING count(a.id) > 0
+               ), ambiguous_operations AS (
+                   SELECT 'ambiguous_external_effect'::TEXT AS category,
+                          'Ambiguous external effect'::TEXT AS title,
+                          w.name || ' · ' || s.name AS subtitle,
+                          'danger'::TEXT AS severity,
+                          'external_operation'::TEXT AS evidence_kind,
+                          s.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          s.id AS step_id,
+                          NULL::UUID AS worker_id,
+                          operation.updated_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_external_operations operation
+                   JOIN workflow_runs w ON w.id = operation.workflow_run_id
+                   JOIN workflow_steps s ON s.id = operation.step_id
+                   WHERE operation.status = 'UNKNOWN'
+                   ORDER BY operation.updated_at DESC, operation.step_id
+                   LIMIT $3
+               ), expired_step_leases AS (
+                   SELECT 'expired_step_lease'::TEXT AS category,
+                          'Step lease expired'::TEXT AS title,
+                          w.name || ' · ' || s.name AS subtitle,
+                          'warning'::TEXT AS severity,
+                          'workflow_step'::TEXT AS evidence_kind,
+                          s.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          s.id AS step_id,
+                          s.lease_owner AS worker_id,
+                          s.lease_expires_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_steps s
+                   JOIN workflow_runs w ON w.id = s.workflow_run_id
+                   CROSS JOIN bounds b
+                   WHERE s.status = 'RUNNING'
+                     AND s.lease_expires_at <= b.as_of
+                     AND w.status IN ('PENDING', 'RUNNING')
+                   ORDER BY s.lease_expires_at, s.id
+                   LIMIT $3
+               ), expired_workers AS (
+                   SELECT 'worker_disconnected'::TEXT AS category,
+                          'Worker lease expired'::TEXT AS title,
+                          w.worker_id::TEXT AS subtitle,
+                          'warning'::TEXT AS severity,
+                          'worker_registration'::TEXT AS evidence_kind,
+                          w.worker_id::TEXT AS evidence_id,
+                          NULL::UUID AS workflow_id,
+                          NULL::UUID AS step_id,
+                          w.worker_id AS worker_id,
+                          COALESCE(w.lease_expires_at, w.last_heartbeat_at, w.registered_at) AS observed_at,
+                          1::BIGINT AS count,
+                          'worker'::TEXT AS link_kind
+                   FROM worker_registrations w CROSS JOIN bounds b
+                   WHERE w.lifecycle_status = 'EXPIRED'
+                      OR (w.lifecycle_status IN ('REGISTERED', 'ACTIVE', 'DRAINING')
+                          AND w.lease_expires_at <= b.as_of)
+                   ORDER BY COALESCE(w.lease_expires_at, w.last_heartbeat_at, w.registered_at) DESC, w.worker_id
+                   LIMIT $3
+               ), exhausted_retries AS (
+                   SELECT 'retry_exhausted'::TEXT AS category,
+                          'Retry attempts exhausted'::TEXT AS title,
+                          w.name || ' · ' || s.name AS subtitle,
+                          'warning'::TEXT AS severity,
+                          'workflow_attempt'::TEXT AS evidence_kind,
+                          a.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          s.id AS step_id,
+                          a.worker_id AS worker_id,
+                          a.completed_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_step_attempts a
+                   JOIN workflow_runs w ON w.id = a.workflow_run_id
+                   JOIN workflow_steps s ON s.id = a.step_id
+                   CROSS JOIN bounds b
+                   WHERE a.retry_decision = 'EXHAUSTED'
+                     AND a.completed_at >= b.window_start AND a.completed_at < b.as_of
+                   ORDER BY a.completed_at DESC, a.id DESC
+                   LIMIT $3
+               ), recovery_events AS (
+                   SELECT 'worker_recovery'::TEXT AS category,
+                          'Expired attempt recovered'::TEXT AS title,
+                          w.name || COALESCE(' · ' || s.name, '') AS subtitle,
+                          'info'::TEXT AS severity,
+                          'workflow_event'::TEXT AS evidence_kind,
+                          e.id::TEXT AS evidence_id,
+                          w.id AS workflow_id,
+                          e.workflow_step_id AS step_id,
+                          NULL::UUID AS worker_id,
+                          e.occurred_at AS observed_at,
+                          1::BIGINT AS count,
+                          'workflow'::TEXT AS link_kind
+                   FROM workflow_events e
+                   JOIN workflow_runs w ON w.id = e.workflow_run_id
+                   LEFT JOIN workflow_steps s ON s.id = e.workflow_step_id
+                   CROSS JOIN bounds b
+                   WHERE e.event_type = 'step.attempt_abandoned'
+                     AND e.occurred_at >= b.window_start AND e.occurred_at < b.as_of
+                   ORDER BY e.occurred_at DESC, e.id DESC
+                   LIMIT $3
+               ), items AS (
+                   SELECT * FROM failed_workflows
+                   UNION ALL SELECT * FROM needs_attention_workflows
+                   UNION ALL SELECT * FROM pending_approvals
+                   UNION ALL SELECT * FROM ambiguous_operations
+                   UNION ALL SELECT * FROM expired_step_leases
+                   UNION ALL SELECT * FROM expired_workers
+                   UNION ALL SELECT * FROM exhausted_retries
+                   UNION ALL SELECT * FROM recovery_events
+               )
+               SELECT category, title, subtitle, severity, evidence_kind, evidence_id,
+                      workflow_id, step_id, worker_id, observed_at, count, link_kind
+               FROM items
+               ORDER BY observed_at DESC, category, evidence_id
+               LIMIT $3"#,
+        )
+        .bind(as_of)
+        .bind(window_start)
+        .bind(limit + 1)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+
+        let has_more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+
+        Ok(super::models::ConsoleAttentionSnapshot {
+            as_of,
+            window_start,
+            window_seconds,
+            items,
+            has_more,
+        })
     }
 
     pub async fn list_console_evaluation_activity(
@@ -4569,10 +5391,38 @@ pub(crate) fn redact_sensitive_json(value: Value) -> Value {
 }
 
 fn sanitize_diagnostic_label(value: Option<&str>) -> Option<&str> {
-    value.filter(|value| !looks_like_opaque_secret(value))
+    value.filter(|value| !looks_like_sensitive_diagnostic_label(value))
 }
 
-fn looks_like_opaque_secret(value: &str) -> bool {
+fn looks_like_sensitive_diagnostic_label(value: &str) -> bool {
+    let normalized = value.to_ascii_lowercase();
+    let key_prefixes = [
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "sk-proj-",
+        "sk-svcacct-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "ya29.",
+    ];
+    if key_prefixes
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return true;
+    }
+
     value.len() >= 32
         && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
         && value.bytes().any(|byte| byte.is_ascii_alphabetic())
@@ -4622,6 +5472,10 @@ fn validate_page(limit: i64, offset: i64) -> Result<(), PersistenceError> {
     } else {
         Ok(())
     }
+}
+
+fn metric_bucket_count(window_seconds: i64, bucket_seconds: i64) -> i64 {
+    window_seconds / bucket_seconds + i64::from(window_seconds % bucket_seconds != 0)
 }
 
 async fn next_sequence(
@@ -4706,6 +5560,21 @@ mod trace_completeness_tests {
             Some("python.agent.echo")
         );
         assert_eq!(sanitize_diagnostic_label(None), None);
+    }
+
+    #[test]
+    fn underscore_bearing_key_shaped_diagnostic_labels_are_removed() {
+        for secret in ["sk_live_abcd1234", "sk_test_abcd1234", "ghp_abcd1234"] {
+            assert_eq!(sanitize_diagnostic_label(Some(secret)), None);
+        }
+        assert_eq!(
+            sanitize_diagnostic_label(Some("citation_validation_failed")),
+            Some("citation_validation_failed")
+        );
+        assert_eq!(
+            sanitize_diagnostic_label(Some("python.agent.echo")),
+            Some("python.agent.echo")
+        );
     }
 
     #[test]

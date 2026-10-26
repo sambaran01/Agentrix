@@ -335,13 +335,163 @@ pub struct WorkflowListItem {
     pub id: RunId,
     pub name: String,
     pub status: WorkflowStatus,
+    /// Earliest persisted workflow.started event, absent when execution never began.
+    pub started_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
     pub error_code: Option<String>,
+    /// Worker from the latest persisted attempt, when an attempt exists.
+    pub worker_id: Option<Uuid>,
     pub step_count: i64,
     pub attempt_count: i64,
     pub retry_count: i64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowListSort {
+    CreatedAtDesc,
+    CreatedAtAsc,
+    CompletedAtDesc,
+    CompletedAtAsc,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowListTimeBasis {
+    CreatedAt,
+    CompletedAt,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkflowListOptions {
+    pub limit: i64,
+    pub offset: i64,
+    pub status: Option<WorkflowStatus>,
+    pub window_start: Option<DateTime<Utc>>,
+    pub window_end: Option<DateTime<Utc>>,
+    pub time_basis: WorkflowListTimeBasis,
+    pub sort: WorkflowListSort,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkflowListPage {
+    pub items: Vec<WorkflowListItem>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub sort: WorkflowListSort,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConsoleFailureCategory {
+    pub category: String,
+    pub count: i64,
+    /// `true` when category assignment used optional diagnostic spans.
+    pub diagnostic_evidence_used: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleActivityBucket {
+    pub bucket_start: DateTime<Utc>,
+    pub sample_count: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleLatencyBucket {
+    pub bucket_start: DateTime<Utc>,
+    pub sample_count: i64,
+    pub p50_latency_ms: Option<f64>,
+    pub p95_latency_ms: Option<f64>,
+    pub p99_latency_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleCountBucket {
+    pub bucket_start: DateTime<Utc>,
+    pub count: i64,
+    /// Number of persisted observations behind the point, or one observed gauge sample.
+    pub sample_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleRetryBucket {
+    pub bucket_start: DateTime<Utc>,
+    pub retry_attempt_count: i64,
+    pub started_attempt_count: i64,
+    pub retry_rate: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct ConsoleAttentionItem {
+    pub category: String,
+    pub title: String,
+    pub subtitle: String,
+    pub severity: String,
+    pub evidence_kind: String,
+    pub evidence_id: String,
+    pub workflow_id: Option<Uuid>,
+    pub step_id: Option<Uuid>,
+    pub worker_id: Option<Uuid>,
+    pub observed_at: DateTime<Utc>,
+    pub count: i64,
+    pub link_kind: String,
+}
+
+/// Bounded data-only projection for operational dashboard metrics.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConsoleMetricsSnapshot {
+    pub as_of: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub window_seconds: i64,
+    pub bucket_seconds: i64,
+    pub total_runs: i64,
+    pub terminal_completed: i64,
+    pub terminal_failed: i64,
+    pub terminal_cancelled: i64,
+    pub terminal_sample_count: i64,
+    pub success_rate: Option<f64>,
+    pub p50_latency_ms: Option<f64>,
+    pub p95_latency_ms: Option<f64>,
+    pub p99_latency_ms: Option<f64>,
+    pub latency_sample_count: i64,
+    pub p95_latency_sample_count: i64,
+    pub p99_latency_sample_count: i64,
+    pub retry_attempt_count: i64,
+    pub started_attempt_count: i64,
+    pub scheduled_retry_count: i64,
+    pub retry_rate: Option<f64>,
+    pub registered_workers: i64,
+    pub healthy_workers: i64,
+    pub active_slots: i64,
+    pub capacity_slots: Option<i64>,
+    pub pending_approvals: i64,
+    pub queue_depth: Option<i64>,
+    pub queue_depth_availability: String,
+    pub failure_categories: Vec<ConsoleFailureCategory>,
+    pub activity: Vec<ConsoleActivityBucket>,
+    pub latency_series: Vec<ConsoleLatencyBucket>,
+    pub run_creation_series: Vec<ConsoleCountBucket>,
+    pub retry_series: Vec<ConsoleRetryBucket>,
+    pub pending_approval_series: Vec<ConsoleCountBucket>,
+    /// Historical worker capacity is not persisted, so no historical series is inferred.
+    pub worker_utilization_availability: String,
+    /// Historical runnable eligibility is not persisted as a durable sample.
+    pub queue_history_availability: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConsoleAttentionSnapshot {
+    pub as_of: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub window_seconds: i64,
+    pub items: Vec<ConsoleAttentionItem>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -527,10 +677,13 @@ pub(super) struct WorkflowListRow {
     pub id: Uuid,
     pub name: String,
     pub status: String,
+    pub started_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
     pub error_code: Option<String>,
+    pub worker_id: Option<Uuid>,
     pub step_count: i64,
     pub attempt_count: i64,
     pub retry_count: i64,
@@ -548,6 +701,40 @@ pub(super) struct WorkflowOverviewRow {
     pub cancelled: i64,
     pub span_count: i64,
     pub latest_recorded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
+pub(super) struct ConsoleMetricsCoreRow {
+    pub as_of: DateTime<Utc>,
+    pub window_start: DateTime<Utc>,
+    pub total_runs: i64,
+    pub terminal_completed: i64,
+    pub terminal_failed: i64,
+    pub terminal_cancelled: i64,
+    pub terminal_sample_count: i64,
+    pub success_rate: Option<f64>,
+    pub p50_latency_ms: Option<f64>,
+    pub p95_latency_ms: Option<f64>,
+    pub p99_latency_ms: Option<f64>,
+    pub latency_sample_count: i64,
+    pub retry_attempt_count: i64,
+    pub started_attempt_count: i64,
+    pub scheduled_retry_count: i64,
+    pub retry_rate: Option<f64>,
+    pub registered_workers: i64,
+    pub healthy_workers: i64,
+    pub active_slots: i64,
+    pub capacity_slots: Option<i64>,
+    pub pending_approvals: i64,
+    pub queue_depth: Option<i64>,
+    pub queue_depth_availability: String,
+}
+
+#[derive(FromRow)]
+pub(super) struct ConsoleFailureCategoryRow {
+    pub category: String,
+    pub count: i64,
+    pub diagnostic_evidence_used: bool,
 }
 
 #[derive(FromRow)]
@@ -671,10 +858,13 @@ impl TryFrom<WorkflowListRow> for WorkflowListItem {
             id: RunId::from_uuid(row.id),
             name: row.name,
             status: row.status.parse().map_err(|_| Self::Error::CorruptState)?,
+            started_at: row.started_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
             completed_at: row.completed_at,
+            duration_ms: row.duration_ms,
             error_code: row.error_code,
+            worker_id: row.worker_id,
             step_count: row.step_count,
             attempt_count: row.attempt_count,
             retry_count: row.retry_count,

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -15,7 +15,7 @@ import {
   formatDuration,
   formatTimestamp,
 } from "@/lib/format";
-import type { StepSummary, WorkflowGraphNode, WorkflowTimelineEntry } from "@/lib/types";
+import type { StepAttempt, StepSummary, WorkflowGraphNode, WorkflowTimelineEntry } from "@/lib/types";
 import { AttemptInspector } from "./attempt-inspector";
 import { ExecutionTimeline } from "./execution-timeline";
 import { FailureExplanationPanel } from "./failure-explanation-panel";
@@ -39,36 +39,127 @@ const TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
   { id: "explanation", label: "Failure explanation" },
 ];
 
-function PersistedDependencyDiagram({ nodes }: { nodes: WorkflowGraphNode[] }) {
-  const positions = new Map(nodes.map((node, index) => [node.step_id, index]));
+type GraphPosition = { node: WorkflowGraphNode; x: number; y: number; level: number };
+
+function layoutPersistedGraph(nodes: WorkflowGraphNode[]): { positions: GraphPosition[]; width: number; height: number } {
+  const byId = new Map(nodes.map((node) => [node.step_id, node]));
+  const levels = new Map<string, number>();
+  const visiting = new Set<string>();
+  const levelOf = (stepId: string): number => {
+    const known = levels.get(stepId);
+    if (known !== undefined) return known;
+    if (visiting.has(stepId)) return 0;
+    visiting.add(stepId);
+    const node = byId.get(stepId);
+    const level = node
+      ? node.depends_on.reduce((max, dependencyId) =>
+          byId.has(dependencyId) ? Math.max(max, levelOf(dependencyId) + 1) : max, 0)
+      : 0;
+    visiting.delete(stepId);
+    levels.set(stepId, level);
+    return level;
+  };
+  for (const node of nodes) levelOf(node.step_id);
+
+  const columns = new Map<number, WorkflowGraphNode[]>();
+  for (const node of nodes) {
+    const level = levels.get(node.step_id) ?? 0;
+    const column = columns.get(level) ?? [];
+    column.push(node);
+    columns.set(level, column);
+  }
+  for (const column of columns.values()) column.sort((left, right) => left.ordinal - right.ordinal);
+
+  const positions = [...columns.entries()].flatMap(([level, column]) =>
+    column.map((node, index) => ({ node, level, x: 24 + level * 260, y: 24 + index * 104 })),
+  );
+  const width = Math.max(640, 48 + ((Math.max(0, ...columns.keys()) + 1) * 260));
+  const height = Math.max(180, 48 + Math.max(0, ...[...columns.values()].map((column) => column.length)) * 104);
+  return { positions, width, height };
+}
+
+function PersistedDependencyDiagram({
+  nodes,
+  statuses,
+  selectedNodeId,
+  onSelectNode,
+}: {
+  nodes: WorkflowGraphNode[];
+  statuses: ReadonlyMap<string, string>;
+  selectedNodeId: string | null;
+  onSelectNode: (node: WorkflowGraphNode) => void;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const layout = useMemo(() => layoutPersistedGraph(nodes), [nodes]);
+  const [zoom, setZoom] = useState(1);
+  const positions = new Map(layout.positions.map((position) => [position.node.step_id, position]));
+
+  function fitToView() {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const widthScale = (viewport.clientWidth - 24) / layout.width;
+    const heightScale = (viewport.clientHeight - 24) / layout.height;
+    setZoom(Math.max(0.01, Math.min(1, widthScale, heightScale)));
+    viewport.scrollLeft = 0;
+    viewport.scrollTop = 0;
+  }
+
   return (
-    <div className="authoring-graph">
-      <div className="authoring-graph__viewport" tabIndex={0} role="region" aria-label="Scrollable dependency diagram">
-        <svg role="img" aria-label="Persisted dependency diagram" viewBox={`0 0 600 ${nodes.length * 90}`}>
+    <div className="authoring-graph wf-execution-graph">
+      <div className="wf-execution-graph__toolbar" aria-label="Dependency graph controls">
+        <button type="button" className="wf-button wf-button--quiet" aria-label="Zoom out dependency graph" onClick={() => setZoom((value) => Math.max(0.01, Math.round((value - 0.15) * 100) / 100))} disabled={zoom <= 0.01}>−</button>
+        <span aria-live="polite">{Math.round(zoom * 100)}%</span>
+        <button type="button" className="wf-button wf-button--quiet" aria-label="Zoom in dependency graph" onClick={() => setZoom((value) => Math.min(2, Math.round((value + 0.15) * 100) / 100))} disabled={zoom >= 2}>+</button>
+        <button type="button" className="wf-button wf-button--quiet" onClick={fitToView}>Fit to view</button>
+        <span className="wf-muted">Scroll to pan · nodes and edges come from the persisted workflow definition.</span>
+      </div>
+      <div ref={viewportRef} className="authoring-graph__viewport wf-execution-graph__viewport" tabIndex={0} role="region" aria-label="Scrollable dependency diagram">
+        <svg role="group" aria-label="Persisted dependency diagram" viewBox={`0 0 ${layout.width} ${layout.height}`} width={Math.round(layout.width * zoom)} height={Math.round(layout.height * zoom)}>
           <defs><marker id="persisted-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" /></marker></defs>
-          {nodes.flatMap((node, index) => node.depends_on.map((id) => {
+          {layout.positions.flatMap(({ node, x, y }) => node.depends_on.map((id) => {
             const from = positions.get(id);
-            if (from === undefined) return null;
+            if (!from) return null;
+            const targetY = y + 35;
+            const sourceY = from.y + 35;
             return (
-              <path className="authoring-graph__edge" key={`${id}:${node.step_id}`} d={`M 400 ${from * 90 + 35} C 560 ${from * 90 + 35}, 560 ${index * 90 + 35}, 400 ${index * 90 + 35}`} markerEnd="url(#persisted-arrow)">
+              <path className="authoring-graph__edge" key={`${id}:${node.step_id}`} d={`M ${from.x + 208} ${sourceY} C ${from.x + 238} ${sourceY}, ${x - 30} ${targetY}, ${x} ${targetY}`} markerEnd="url(#persisted-arrow)">
                 <title>{id} → {node.step_id}</title>
               </path>
             );
           }))}
-          {nodes.map((node, index) => (
-            <g key={node.step_id} transform={`translate(20 ${index * 90 + 10})`}>
-              <rect width="380" height="60" rx="4" />
-              <text x="12" y="25">{node.ordinal}. {node.name.slice(0, 40)}</text>
-              <text className="authoring-graph__handler" x="12" y="46">{node.depends_on.length} prerequisite{node.depends_on.length === 1 ? "" : "s"}</text>
+          {layout.positions.map(({ node, x, y }) => {
+            const status = statuses.get(node.step_id) ?? "UNAVAILABLE";
+            return (
+            <g key={node.step_id} className={`wf-execution-graph__node${selectedNodeId === node.step_id ? " is-selected" : ""}`} transform={`translate(${x} ${y})`} role="button" tabIndex={0} aria-pressed={selectedNodeId === node.step_id} aria-label={`${node.name}, ${status}, ${node.depends_on.length} prerequisites`} onClick={() => onSelectNode(node)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelectNode(node); } }}>
+              <rect width="208" height="70" rx="8" />
+              <text x="12" y="24">{node.ordinal}. {node.name.slice(0, 32)}</text>
+              <text className="authoring-graph__handler" x="12" y="45">{status.replaceAll("_", " ")}</text>
+              <text className="authoring-graph__handler" x="12" y="62">{node.depends_on.length} prerequisite{node.depends_on.length === 1 ? "" : "s"}</text>
             </g>
-          ))}
+          );})}
         </svg>
       </div>
     </div>
   );
 }
 
-function ExecutionGraphPanel({ workflowId, active }: { workflowId: string; active: boolean }) {
+function ExecutionGraphPanel({
+  workflowId,
+  active,
+  selectedNodeId,
+  selectedAttemptId,
+  onSelectNode,
+  onSelectAttempt,
+  onOpenTrace,
+}: {
+  workflowId: string;
+  active: boolean;
+  selectedNodeId: string | null;
+  selectedAttemptId: string | null;
+  onSelectNode: (node: WorkflowGraphNode) => void;
+  onSelectAttempt: (attempt: StepAttempt, node: WorkflowGraphNode) => void;
+  onOpenTrace: () => void;
+}) {
   const graphQuery = useQuery({
     queryKey: ["workflow-graph", workflowId],
     queryFn: ({ signal }) => api.getWorkflowGraph(workflowId, signal),
@@ -91,10 +182,28 @@ function ExecutionGraphPanel({ workflowId, active }: { workflowId: string; activ
     refetchInterval: active ? 5_000 : false,
     retry: false,
   });
-  const statuses = new Map(
-    statusesQuery.isError ? [] : statusesQuery.data?.map((step) => [step.id, step.status]),
-  );
+  const stepsById = new Map(statusesQuery.isError ? [] : statusesQuery.data?.map((step) => [step.id, step]));
+  const statuses = new Map([...stepsById].map(([id, step]) => [id, step.status]));
   const nodes = [...(graphQuery.data?.nodes ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+  const selectedNode = nodes.find((node) => node.step_id === selectedNodeId);
+  const attemptsQuery = useQuery({
+    queryKey: ["workflow-graph-step-attempts", workflowId, selectedNode?.step_id],
+    queryFn: ({ signal }) => api.listAttempts(workflowId, selectedNode!.step_id, { limit: 100 }, signal),
+    enabled: Boolean(selectedNode),
+    retry: false,
+  });
+  const traceQuery = useQuery({
+    queryKey: ["workflow-graph-step-trace", workflowId, selectedNode?.step_id],
+    queryFn: ({ signal }) => api.getTrace(workflowId, { limit: EVIDENCE_PAGE_SIZE, offset: 0 }, signal),
+    enabled: Boolean(selectedNode),
+    retry: false,
+  });
+  const attempts = attemptsQuery.data ?? [];
+  const selectedAttempt = selectedAttemptId
+    ? attempts.find((attempt) => attempt.id === selectedAttemptId)
+    : attempts.at(-1);
+  const selectedStep = selectedNode ? stepsById.get(selectedNode.step_id) : undefined;
+  const selectedSpans = traceQuery.data?.spans.filter((span) => span.attempt_id === selectedAttempt?.id) ?? [];
 
   return (
     <section className="wf-detail__panel" aria-label="Execution graph">
@@ -112,7 +221,7 @@ function ExecutionGraphPanel({ workflowId, active }: { workflowId: string; activ
         <EmptyState title="No execution graph">The coordinator returned no persisted graph nodes for this workflow.</EmptyState>
       ) : (
         <>
-          <PersistedDependencyDiagram nodes={nodes} />
+          <PersistedDependencyDiagram nodes={nodes} statuses={statuses} selectedNodeId={selectedNodeId} onSelectNode={onSelectNode} />
           {statusesQuery.isPending ? (
             <LoadingState title="Loading graph step statuses">Reading bounded pages of persisted step records.</LoadingState>
           ) : statusesQuery.isError ? (
@@ -127,7 +236,7 @@ function ExecutionGraphPanel({ workflowId, active }: { workflowId: string; activ
                 {nodes.map((node) => (
                   <tr key={node.step_id}>
                     <td>{node.ordinal}</td>
-                    <td>{node.name}<div><code>{node.step_id}</code></div></td>
+                    <td><button className="wf-link-button" type="button" aria-pressed={selectedNodeId === node.step_id} onClick={() => onSelectNode(node)}>{node.name}</button><div><code>{node.step_id}</code></div></td>
                     <td>
                       {node.depends_on.length === 0 ? "Root · no prerequisites" : node.depends_on.map((id) => (
                         <div key={id}><code>{id} → {node.step_id}</code></div>
@@ -140,6 +249,47 @@ function ExecutionGraphPanel({ workflowId, active }: { workflowId: string; activ
             </table>
           </div>
           <p className="wf-muted">Statuses match persisted step IDs. A missing step record remains unavailable. Timeline and distributed trace are separate evidence views.</p>
+          {selectedNode && (
+            <section className="wf-panel wf-execution-graph__selection" aria-label="Selected graph step evidence">
+              <header className="wf-panel__heading"><h3>{selectedNode.name}</h3><StatusLabel status={selectedStep?.status ?? "UNAVAILABLE"} /></header>
+              <div className="wf-panel__body">
+                <p className="wf-muted"><code>{selectedNode.step_id}</code> · {selectedNode.depends_on.length} persisted prerequisite{selectedNode.depends_on.length === 1 ? "" : "s"}</p>
+                {attemptsQuery.isPending ? (
+                  <LoadingState title="Loading step attempts">Reading up to 100 persisted attempts for this step.</LoadingState>
+                ) : attemptsQuery.isError ? (
+                  <ErrorState title="Step attempts are unavailable" onRetry={() => void attemptsQuery.refetch()}>The coordinator could not return attempt evidence for the selected graph node.</ErrorState>
+                ) : attempts.length === 0 ? (
+                  <EmptyState title="No attempts recorded">This step has no persisted attempts.</EmptyState>
+                ) : (
+                  <div className="wf-split">
+                    <div className="wf-table-scroll wf-table-scroll--compact">
+                      <table className="wf-attempt-table" aria-label="Selected graph step attempts">
+                        <thead><tr><th>Attempt</th><th>Status</th><th>Worker</th><th>Duration</th><th>Error code</th></tr></thead>
+                        <tbody>{attempts.map((attempt) => (
+                          <tr key={attempt.id}>
+                            <td><button className={`wf-attempt-row${selectedAttempt?.id === attempt.id ? " is-selected" : ""}`} type="button" aria-pressed={selectedAttempt?.id === attempt.id} onClick={() => onSelectAttempt(attempt, selectedNode)}>#{attempt.attempt_number}</button></td>
+                            <td>{attempt.status.replaceAll("_", " ")}</td>
+                            <td>{attempt.worker_id || "Unavailable"}</td>
+                            <td>{durationBetween(attempt.started_at, attempt.completed_at) === null ? "Unavailable" : formatDuration(durationBetween(attempt.started_at, attempt.completed_at)!)}</td>
+                            <td>{attempt.error_code ?? "—"}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                    {traceQuery.isPending ? (
+                      <div className="wf-inline-state" role="status">Loading correlated persisted trace spans…</div>
+                    ) : traceQuery.isError ? (
+                      <ErrorState title="Correlated trace evidence is unavailable" onRetry={() => void traceQuery.refetch()}>
+                        Attempt status, worker, duration, and failure code are available above. No trace details are inferred.
+                      </ErrorState>
+                    ) : (
+                      <AttemptInspector attempt={selectedAttempt} spans={selectedSpans} onOpenTrace={onOpenTrace} />
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
         </>
       )}
     </section>
@@ -183,18 +333,30 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
   const [stepsOffset, setStepsOffset] = useState(0);
   const [timelineOffset, setTimelineOffset] = useState(0);
   const [traceOffset, setTraceOffset] = useState(0);
-  const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
-  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
-  const [focusedAttempt, setFocusedAttempt] = useState<{
-    attemptId: string;
-    stepId: string;
-  } | null>(null);
+  const [selectedStepId, setSelectedStepId] = useState<string | null>(() => searchParams.get("step"));
+  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(() => searchParams.get("attempt"));
+  const [focusedAttempt, setFocusedAttempt] = useState<{ attemptId: string; stepId: string } | null>(() => {
+    const stepId = searchParams.get("step");
+    const attemptId = searchParams.get("attempt");
+    return stepId && attemptId ? { attemptId, stepId } : null;
+  });
   const [selectedTimelineKey, setSelectedTimelineKey] = useState<string | null>(null);
 
   function selectTab(nextTab: DetailTab) {
     const nextParams = new URLSearchParams(searchParams);
     if (nextTab === "timeline") nextParams.delete("tab");
     else nextParams.set("tab", nextTab);
+    setSearchParams(nextParams, { replace: true });
+  }
+
+  function updateEvidenceQuery(stepId: string | null, attemptId: string | null, nextTab?: DetailTab) {
+    const nextParams = new URLSearchParams(searchParams);
+    if (stepId) nextParams.set("step", stepId);
+    else nextParams.delete("step");
+    if (attemptId) nextParams.set("attempt", attemptId);
+    else nextParams.delete("attempt");
+    if (nextTab && nextTab !== "timeline") nextParams.set("tab", nextTab);
+    else if (nextTab === "timeline") nextParams.delete("tab");
     setSearchParams(nextParams, { replace: true });
   }
 
@@ -220,14 +382,14 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
     enabled: tab === "steps",
   });
   const steps = stepsQuery.data ?? [];
-  const selectedStep = steps.find((step) => step.id === selectedStepId) ?? steps[0];
-  const attemptStepId = focusedAttempt?.stepId ?? (tab === "steps" ? selectedStep?.id : undefined);
+  const selectedStep = steps.find((step) => step.id === selectedStepId) ?? (selectedStepId ? undefined : steps[0]);
+  const attemptStepId = focusedAttempt?.stepId ?? ((tab === "steps" || tab === "graph") ? selectedStepId ?? selectedStep?.id : undefined);
   const attemptId = focusedAttempt?.attemptId ?? selectedAttemptId;
   const attemptsQuery = useQuery({
     queryKey: ["workflow-attempts", workflowId, attemptStepId],
     queryFn: ({ signal }) =>
       api.listAttempts(workflowId, attemptStepId ?? "", { limit: 100 }, signal),
-    enabled: Boolean(attemptStepId && (tab === "steps" || focusedAttempt)),
+    enabled: Boolean(attemptStepId && tab !== "graph" && (tab === "steps" || focusedAttempt)),
   });
   const attempts = attemptsQuery.data ?? [];
   const selectedAttempt = attemptId
@@ -243,7 +405,7 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
     queryKey: ["workflow-trace", workflowId, traceOffset],
     queryFn: ({ signal }) =>
       api.getTrace(workflowId, { limit: EVIDENCE_PAGE_SIZE, offset: traceOffset }, signal),
-    enabled: tab === "trace" || tab === "diagnostics" || tab === "explanation" || Boolean(focusedAttempt),
+    enabled: tab === "trace" || tab === "diagnostics" || tab === "explanation" || (Boolean(focusedAttempt) && tab !== "graph"),
   });
   const metricsQuery = useQuery({
     queryKey: ["workflow-metrics", workflowId],
@@ -278,9 +440,10 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
 
   const workflow = workflowQuery.data;
   const listItem = listItemQuery.data;
-  const duration = durationBetween(workflow.created_at, workflow.completed_at);
   const timeline = timelineQuery.data;
   const trace = traceQuery.data;
+  const startedAt = listItemQuery.isError ? null : listItem?.started_at ?? null;
+  const duration = durationBetween(startedAt, workflow.completed_at);
   const selectedTimelineEntry = timeline?.entries.find(
     (entry) => (entry.event_id ?? entry.attempt_id ?? entry.sort_id) === selectedTimelineKey,
   );
@@ -292,12 +455,30 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
         ? { attemptId: entry.attempt_id, stepId: entry.step_id }
         : null,
     );
+    setSelectedStepId(entry.step_id);
+    setSelectedAttemptId(entry.attempt_id);
+    updateEvidenceQuery(entry.step_id, entry.attempt_id, "timeline");
   }
 
   function openAttempt(attemptIdValue: string, stepIdValue: string) {
     setFocusedAttempt({ attemptId: attemptIdValue, stepId: stepIdValue });
     setSelectedStepId(stepIdValue);
     setSelectedAttemptId(attemptIdValue);
+    updateEvidenceQuery(stepIdValue, attemptIdValue, "trace");
+  }
+
+  function selectGraphNode(node: WorkflowGraphNode) {
+    setSelectedStepId(node.step_id);
+    setSelectedAttemptId(null);
+    setFocusedAttempt(null);
+    updateEvidenceQuery(node.step_id, null, "graph");
+  }
+
+  function selectGraphAttempt(attempt: StepAttempt, node: WorkflowGraphNode) {
+    setSelectedStepId(node.step_id);
+    setSelectedAttemptId(attempt.id);
+    setFocusedAttempt({ attemptId: attempt.id, stepId: node.step_id });
+    updateEvidenceQuery(node.step_id, attempt.id, "graph");
   }
 
   return (
@@ -316,11 +497,11 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
 
       <section className="wf-summary" aria-label="Workflow summary">
         <SummaryValue label="Created" value={formatTimestamp(workflow.created_at)} />
-        <SummaryValue label="Started" value="Unavailable · no separate timestamp persisted" />
+        <SummaryValue label="Started" value={startedAt ? formatTimestamp(startedAt) : "Unavailable · no workflow.started evidence loaded"} />
         <SummaryValue label="Completed" value={formatTimestamp(workflow.completed_at)} />
         <SummaryValue
           label="Duration"
-          value={duration === null ? "Unavailable · no persisted completion time" : formatDuration(duration)}
+          value={duration === null ? "Unavailable · start or completion evidence is missing" : formatDuration(duration)}
         />
         <SummaryValue label="Steps" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.step_count)} />
         <SummaryValue label="Attempts" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.attempt_count)} />
@@ -342,7 +523,17 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
         ))}
       </nav>
 
-      {tab === "graph" && <ExecutionGraphPanel workflowId={workflowId} active={ACTIVE_STATES.has(workflow.status)} />}
+      {tab === "graph" && (
+        <ExecutionGraphPanel
+          workflowId={workflowId}
+          active={ACTIVE_STATES.has(workflow.status)}
+          selectedNodeId={selectedStepId}
+          selectedAttemptId={selectedAttemptId}
+          onSelectNode={selectGraphNode}
+          onSelectAttempt={selectGraphAttempt}
+          onOpenTrace={() => selectTab("trace")}
+        />
+      )}
 
       {tab === "timeline" && (
         <section className="wf-detail__panel">
@@ -431,6 +622,7 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
                                 setSelectedStepId(step.id);
                                 setSelectedAttemptId(null);
                                 setFocusedAttempt(null);
+                                updateEvidenceQuery(step.id, null, "steps");
                               }}
                             >
                               {step.name}
@@ -475,6 +667,8 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
                                   onClick={() => {
                                     setSelectedAttemptId(attempt.id);
                                     setFocusedAttempt({ attemptId: attempt.id, stepId: attempt.step_id });
+                                    setSelectedStepId(attempt.step_id);
+                                    updateEvidenceQuery(attempt.step_id, attempt.id, "steps");
                                   }}
                                 >#{attempt.attempt_number}</button>
                               </td>

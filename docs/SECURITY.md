@@ -423,15 +423,15 @@ The M4.4 Chroma advisories remain unresolved and release-security blocked; this
 work does not accept that risk. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
 
 M4.6.1 closes one confirmed label-redaction gap. Python diagnostic recording and
-Rust persistence now drop `target` labels and replace unsafe
-`error_category` values when they match a long opaque alphanumeric token shape
-(at least 32 characters containing both letters and digits). The real
-PostgreSQL regression verifies a synthetic bearer-like token is absent from
-persisted `target`/`error_category` values and the trace response; Python tests
-also verify removal before diagnostic-batch and OTLP span recording. This is a
-narrow heuristic, not a general secret or PII detector: encoded, fragmented,
-short, punctuation-bearing, or otherwise differently shaped secrets may not
-match. Continue to exclude secrets and sensitive payloads from labels.
+Rust persistence drop `target` labels and replace unsafe `error_category`
+values when they match common key-shaped prefixes (including `sk_live_`,
+`sk_test_`, `ghp_`, and `github_pat_`) or a long opaque alphanumeric token
+shape. Focused Python and Rust tests cover the underscore-bearing key example
+and opaque-token removal while preserving ordinary handler and error labels.
+This remains a narrow heuristic, not a general secret or PII detector:
+unrecognized, encoded, fragmented, short, or otherwise differently shaped
+secrets may not match. Continue to exclude secrets and sensitive payloads from
+labels.
 
 ## Coordinator endpoint security matrix (M4.6 audit)
 
@@ -530,3 +530,18 @@ values or fingerprint bytes. No schema-aware redaction contract currently
 exists for handler payloads. The local operator must review the trusted
 workflow definition/source separately, and the approval UI alone may not convey
 the business meaning of the operation's full input.
+## Operational dashboard data provenance
+
+The console renders allowlisted aggregate fields and links to persisted run
+evidence. Overview metrics, charts, health, and alerts must not include raw
+workflow inputs, outputs, credentials, provider responses, or unredacted
+exception text. The browser uses the ordinary same-origin API client with
+credentials omitted; M7 operator credentials remain isolated to the dedicated
+approval client. Demo query parameters and build flags cannot activate
+synthetic operational data. Test fixtures stay inside automated tests, while
+simulation, deterministic providers, and strict offline replay remain separate
+capabilities. Empty successful database results and coordinator or component
+unavailability are visibly different states. Redis health is informational:
+when PostgreSQL polling works, Redis failure is degraded hint delivery, not
+loss of execution authority. See docs/REAL_METRICS_ACCEPTANCE.md for exact
+sources and limitations.
