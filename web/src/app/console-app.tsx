@@ -3,24 +3,20 @@ import {
   Activity,
   CalendarClock,
   ChevronDown,
-  ChevronRight,
   Database,
   FlaskConical,
   History,
   House,
-  Moon,
-  Plus,
   Search,
   Server,
   Settings,
   Shield,
   ShieldCheck,
-  Sun,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { BrowserRouter, Link, NavLink, useLocation, useNavigate, useRoutes } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { BrowserRouter, Link, useLocation, useNavigate, useRoutes } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 
 import { api } from "@/lib/api";
@@ -101,16 +97,16 @@ const CONSOLE_NAVIGATION: NavigationEntry[] = [
     label: "Workflows",
     to: "/workflows",
     icon: Workflow,
-    active: (path, search) => path === "/workflows" && !search.includes("tab=traces"),
+    active: (path, search) => path === "/workflows" && new URLSearchParams(search).get("tab") !== "traces",
   },
   // Simulation is currently launched from the existing workflow authoring surface.
   { label: "Simulation Lab", to: "/workflows/new", icon: FlaskConical, active: (path) => path === "/workflows/new" },
   // Persisted traces are inspected from each workflow's detail route.
-  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => /^\/workflows\/[^/]+$/.test(path) || (path === "/workflows" && search.includes("tab=traces")) },
-  { label: "Replay & Regression", to: "/replays/compare", icon: History, active: (path) => path.startsWith("/replays") },
+  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => /^\/workflows\/[^/]+$/.test(path) || (path === "/workflows" && new URLSearchParams(search).get("tab") === "traces") },
+  { label: "Replay", to: "/replays/compare", icon: History, active: (path) => path.startsWith("/replays") },
   { label: "Evaluations", to: "/evaluations", icon: ShieldCheck, active: (path) => path.startsWith("/evaluations") },
   { label: "Workers & Infra", to: "/workers", icon: Server, active: (path) => path.startsWith("/workers") },
-  { label: "Policies & Approvals", to: "/approvals", icon: Shield, active: (path) => path.startsWith("/approvals") },
+  { label: "Approvals", to: "/approvals", icon: Shield, active: (path) => path.startsWith("/approvals") },
   { label: "Settings", to: "/system", icon: Settings, active: (path) => path.startsWith("/system") },
 ];
 
@@ -119,7 +115,21 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
   const location = useLocation();
   const [search, setSearch] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
-  const [appearanceInfo, setAppearanceInfo] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function focusSearch(event: KeyboardEvent) {
+      const target = event.target;
+      const editing = target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+      const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === "k";
+      if (shortcut || (event.key === "/" && !editing && !event.metaKey && !event.ctrlKey && !event.altKey)) {
+        event.preventDefault();
+        searchInput.current?.focus();
+      }
+    }
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
 
   const readiness = useQuery({
     queryKey: ["coordinator", "readiness"],
@@ -184,8 +194,12 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
     const component = healthComponent(key);
     return component.healthy_count === undefined || component.registered_count === undefined
       ? component.detail
-      : `${component.healthy_count} healthy / ${component.registered_count} registered`;
+      : `${component.healthy_count}/${component.registered_count} healthy`;
   };
+  const workerCount = ["rust_workers", "python_workers"].reduce((total, key) => total + (healthComponent(key as "rust_workers" | "python_workers").registered_count ?? 0), 0);
+  const engineSummary = !consoleHealth.isError && consoleHealth.data
+    ? `${statusLabel(consoleHealth.data.status)} · ${workerCount} workers`
+    : consoleHealth.isError ? "Unavailable" : "Checking";
 
   return (
     <div className="console-shell">
@@ -213,6 +227,7 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
           <label className="sr-only" htmlFor="global-search-input">Search the latest 100 workflows</label>
           <input
             id="global-search-input"
+            ref={searchInput}
             type="search"
             value={search}
             onChange={(event) => {
@@ -222,6 +237,7 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
             placeholder="Search recent workflow runs..."
             autoComplete="off"
           />
+          <kbd className="global-search__shortcut">/</kbd>
           {submittedSearch && searchResults.length > 0 && (
             <div className="global-search__results" role="listbox" aria-label="Matching workflow runs">
               {searchResults.map((result) => (
@@ -251,32 +267,10 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
         </form>
 
         <div className="topbar-actions">
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Dark theme active"
-            title="Dark theme active"
-            onClick={() => setAppearanceInfo((open) => !open)}
-          >
-            <Sun size={17} />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Appearance information"
-            title="Appearance information"
-            onClick={() => setAppearanceInfo((open) => !open)}
-          >
-            <Moon size={17} />
-          </button>
-          {appearanceInfo && (
-            <span className="appearance-note" role="status">Dark theme is enabled</span>
-          )}
-          <button className="operator-chip" type="button" aria-label="Local Operator profile">
+          <div className="operator-identity" aria-label="Local Operator">
             <span className="operator-avatar">S</span>
             <span>Local Operator</span>
-            <ChevronDown size={14} aria-hidden="true" />
-          </button>
+          </div>
         </div>
       </header>
 
@@ -284,40 +278,34 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
         <nav className="console-nav" aria-label="Primary navigation">
           {CONSOLE_NAVIGATION.map(({ label, to, icon: Icon, active }) => (
             <div className="nav-entry" key={label}>
-              <NavLink
+              <Link
                 className={active(location.pathname, location.search) ? "nav-link nav-link--active" : "nav-link"}
-                end
                 to={to}
                 aria-current={active(location.pathname, location.search) ? "page" : undefined}
                 title={label}
               >
                 <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
                 <span className="nav-link__label">{label}</span>
-              </NavLink>
-              {label === "Workflows" && (
-                <Link className="nav-create" to="/workflows/new" aria-label="Create workflow">
-                  <Plus size={14} aria-hidden="true" />
-                  <span>Create workflow</span>
-                </Link>
-              )}
+              </Link>
             </div>
           ))}
         </nav>
 
         <div className="sidebar-footer">
-          <div className="engine-state">
-            <span className={"status-dot" + (!consoleHealth.isError && consoleHealth.data?.status === "healthy" ? " status-dot--healthy" : "")} aria-hidden="true" />
-            <span>Local Engine</span>
-            <small>{!consoleHealth.isError && consoleHealth.data ? statusLabel(consoleHealth.data.status) : consoleHealth.isError ? "Unavailable" : "Checking"}</small>
-          </div>
-          <div className="service-list" aria-label="Local services">
-            <ServiceRow icon={Server} name="Coordinator" value={statusLabel(healthComponent("coordinator").status)} healthy={healthComponent("coordinator").status === "healthy"} />
-            <ServiceRow icon={CalendarClock} name="PostgreSQL" value={statusLabel(healthComponent("postgres").status)} healthy={healthComponent("postgres").status === "healthy"} />
-            <ServiceRow icon={Database} name="pgvector" value={statusLabel(healthComponent("pgvector").status)} healthy={healthComponent("pgvector").status === "healthy"} />
-            <ServiceRow icon={Activity} name="Redis" value={healthComponent("redis").status === "degraded" && healthComponent("redis").polling_fallback_active ? "Polling fallback active" : statusLabel(healthComponent("redis").status)} healthy={healthComponent("redis").status === "healthy"} />
-            <ServiceRow icon={Workflow} name="Rust workers" value={workerDetail("rust_workers")} healthy={healthComponent("rust_workers").status === "healthy"} />
-            <ServiceRow icon={Workflow} name="Python workers" value={workerDetail("python_workers")} healthy={healthComponent("python_workers").status === "healthy"} />
-          </div>
+          <details className="sidebar-services">
+            <summary aria-label={`Local Engine · ${engineSummary}`}>
+              <span className={"status-dot" + (!consoleHealth.isError && consoleHealth.data?.status === "healthy" ? " status-dot--healthy" : "")} aria-hidden="true" />
+              <strong>Local Engine</strong><span>{engineSummary}</span><ChevronDown size={13} aria-hidden="true" />
+            </summary>
+            <div className="service-list" aria-label="Local services">
+              <ServiceRow icon={Server} name="Coordinator" value={statusLabel(healthComponent("coordinator").status)} healthy={healthComponent("coordinator").status === "healthy"} />
+              <ServiceRow icon={CalendarClock} name="PostgreSQL" value={statusLabel(healthComponent("postgres").status)} healthy={healthComponent("postgres").status === "healthy"} />
+              <ServiceRow icon={Database} name="pgvector" value={statusLabel(healthComponent("pgvector").status)} healthy={healthComponent("pgvector").status === "healthy"} />
+              <ServiceRow icon={Activity} name="Redis" value={healthComponent("redis").status === "degraded" && healthComponent("redis").polling_fallback_active ? "Polling fallback active" : statusLabel(healthComponent("redis").status)} healthy={healthComponent("redis").status === "healthy"} />
+              <ServiceRow icon={Workflow} name="Rust workers" value={workerDetail("rust_workers")} healthy={healthComponent("rust_workers").status === "healthy"} />
+              <ServiceRow icon={Workflow} name="Python workers" value={workerDetail("python_workers")} healthy={healthComponent("python_workers").status === "healthy"} />
+            </div>
+          </details>
           {version.data ? <p className="sidebar-version">{version.data.service} · v{version.data.version}</p> : null}
         </div>
       </aside>
@@ -344,7 +332,6 @@ function ServiceRow({
     <div className="service-row">
       <span className="service-icon"><Icon size={15} aria-hidden="true" /></span>
       <span className="service-copy"><strong>{name}</strong><small className={healthy ? "is-healthy" : ""}><i />{value}</small></span>
-      <ChevronRight size={13} className="service-chevron" aria-hidden="true" />
     </div>
   );
 }

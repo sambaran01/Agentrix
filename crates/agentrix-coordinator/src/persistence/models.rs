@@ -441,6 +441,11 @@ pub struct ConsoleAttentionItem {
     pub observed_at: DateTime<Utc>,
     pub count: i64,
     pub link_kind: String,
+    pub state: String,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolution_reason: Option<String>,
+    pub run_name: Option<String>,
+    pub recovery_worker_id: Option<Uuid>,
 }
 
 /// Bounded data-only projection for operational dashboard metrics.

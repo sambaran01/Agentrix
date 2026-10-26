@@ -69,13 +69,18 @@
   border: 1px solid var(--accent, #28665f);
   border-radius: var(--radius-sm, 0.25rem);
   background: var(--accent, #28665f);
-  color: var(--accent-ink, #fff);
+  color: var(--accent-ink, #05241e);
   padding: 0.5rem 0.7rem;
   font: inherit;
   font-size: 0.78rem;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.wf-button--primary {
+  color: #05241e;
 }
 
 .wf-button--quiet {

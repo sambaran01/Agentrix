@@ -17,7 +17,12 @@ export interface KpiDefinition {
 }
 
 export function createKpis(metrics: OverviewMetrics): KpiDefinition[] {
-  const rate = metrics.successRate === null ? null : `${metrics.successRate.toFixed(1)}%`;
+  const successSamples = metrics.metadata.success_rate?.sample_count ?? null;
+  const successValue = metrics.successRate === null
+    ? null
+    : successSamples !== null && successSamples < 20
+      ? `${metrics.completedRuns ?? 0} of ${successSamples}`
+      : `${metrics.successRate.toFixed(1)}%`;
   const definition = (
     label: string,
     value: string | null,
@@ -43,7 +48,7 @@ export function createKpis(metrics: OverviewMetrics): KpiDefinition[] {
   };
 
   return [
-    definition("Success rate", rate, "success_rate", "success", "green", "area", "Success rate trend"),
+    definition("Success rate", successValue, "success_rate", "success", "green", "area", "Success rate trend"),
     definition("Total runs", metrics.totalRuns?.toLocaleString() ?? null, "total_runs", "runs", "blue", "bars", "Total runs trend"),
     definition("Failed runs", metrics.failedRuns?.toLocaleString() ?? null, "terminal_failed", "failed", "red", "bars", "Failed runs trend"),
     definition("P95 latency", metrics.p95Latency, "p95_latency_ms", "latency", "indigo", "line", "P95 latency trend"),

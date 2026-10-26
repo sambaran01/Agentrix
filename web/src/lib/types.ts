@@ -180,6 +180,11 @@ export interface ConsoleAttentionItem {
   step_id: string | null;
   worker_id: string | null;
   observed_at: string;
+  state?: "active" | "resolved";
+  resolved_at?: string | null;
+  resolution_reason?: string | null;
+  run_name?: string | null;
+  recovery_worker_id?: string | null;
   count: number;
   link_kind: string;
 }

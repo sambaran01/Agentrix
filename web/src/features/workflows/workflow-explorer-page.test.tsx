@@ -61,4 +61,22 @@ describe("workflow explorer overview deep links", () => {
     expect(api.listWorkflows).not.toHaveBeenCalled();
     expect(screen.getByText("Completed", { selector: "span" })).toBeInTheDocument();
   });
+
+  it("keeps the cyan Create workflow action text high contrast", () => {
+    vi.mocked(api.listConsoleWorkflows).mockResolvedValue({
+      as_of: "2026-10-26T12:00:00Z",
+      window_start: "2026-10-25T12:00:00Z",
+      window_seconds: 86_400,
+      items: [],
+      limit: 50,
+      offset: 0,
+      total: 0,
+      sort: "created_at_desc",
+      time_basis: "created_at",
+    });
+    renderExplorer("/workflows");
+
+    const action = screen.getByRole("link", { name: "Create workflow" });
+    expect(getComputedStyle(action).color).toBe("rgb(5, 36, 30)");
+  });
 });

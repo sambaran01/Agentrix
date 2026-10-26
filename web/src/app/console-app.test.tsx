@@ -37,13 +37,10 @@ describe("console route registry", () => {
     ]);
   });
 
-  it("registers authoring and replay navigation in their intended sections", () => {
+  it("keeps workflow creation available as a page action instead of a navigation sub-item", () => {
     const navigation = appRouteModules.flatMap((module) => module.navigation);
-    expect(navigation).toContainEqual({
-      label: "Create workflow",
-      to: "/workflows/new",
-      section: "Execution",
-    });
+    expect(navigation).not.toContainEqual(expect.objectContaining({ label: "Create workflow" }));
+    expect(buildRouteRegistry(appRouteModules).map((route) => route.path)).toContain("/workflows/new");
     expect(navigation).toContainEqual({
       label: "Replay comparison",
       to: "/replays/compare",

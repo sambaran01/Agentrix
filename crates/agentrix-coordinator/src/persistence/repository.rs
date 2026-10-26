@@ -1672,9 +1672,10 @@ impl WorkflowRepository {
                           1::BIGINT AS count,
                           'worker'::TEXT AS link_kind
                    FROM worker_registrations w CROSS JOIN bounds b
-                   WHERE w.lifecycle_status = 'EXPIRED'
+                   WHERE (w.lifecycle_status = 'EXPIRED'
                       OR (w.lifecycle_status IN ('REGISTERED', 'ACTIVE', 'DRAINING')
-                          AND w.lease_expires_at <= b.as_of)
+                          AND w.lease_expires_at <= b.as_of))
+                     AND COALESCE(w.lease_expires_at, w.last_heartbeat_at, w.registered_at) >= b.window_start
                    ORDER BY COALESCE(w.lease_expires_at, w.last_heartbeat_at, w.registered_at) DESC, w.worker_id
                    LIMIT $3
                ), exhausted_retries AS (
@@ -1729,9 +1730,85 @@ impl WorkflowRepository {
                    UNION ALL SELECT * FROM exhausted_retries
                    UNION ALL SELECT * FROM recovery_events
                )
-               SELECT category, title, subtitle, severity, evidence_kind, evidence_id,
-                      workflow_id, step_id, worker_id, observed_at, count, link_kind
-               FROM items
+               SELECT item.category, item.title,
+                      CASE WHEN item.category = 'worker_recovery' AND related_run.name IS NOT NULL
+                           THEN related_run.name || COALESCE(' · ' || related_step.name, '')
+                           WHEN item.category = 'worker_disconnected' AND current_step.run_name IS NOT NULL
+                           THEN current_step.run_name || ' · ' || current_step.step_name
+                           ELSE item.subtitle END AS subtitle,
+                      item.severity, item.evidence_kind, item.evidence_id,
+                      COALESCE(item.workflow_id, current_step.workflow_id) AS workflow_id,
+                      COALESCE(item.step_id, current_step.step_id) AS step_id,
+                      COALESCE(item.worker_id, previous_attempt.worker_id, current_step.worker_id) AS worker_id,
+                      item.observed_at, item.count, item.link_kind,
+                      CASE
+                          WHEN item.category = 'worker_recovery'
+                               AND (replacement_attempt.id IS NOT NULL
+                                    OR related_run.status IN ('COMPLETED', 'FAILED', 'CANCELLED')) THEN 'resolved'
+                          WHEN item.category = 'worker_disconnected'
+                               AND current_step.step_id IS NULL THEN 'resolved'
+                          ELSE 'active'
+                      END AS state,
+                      CASE
+                          WHEN item.category = 'worker_recovery'
+                               AND (replacement_attempt.id IS NOT NULL
+                                    OR related_run.status IN ('COMPLETED', 'FAILED', 'CANCELLED'))
+                              THEN COALESCE(replacement_attempt.started_at, related_run.updated_at)
+                          WHEN item.category = 'worker_disconnected'
+                               AND current_step.step_id IS NULL THEN item.observed_at
+                          ELSE NULL
+                      END AS resolved_at,
+                      CASE
+                          WHEN item.category = 'worker_recovery' AND replacement_attempt.id IS NOT NULL
+                              THEN 'A replacement attempt was recorded.'
+                          WHEN item.category = 'worker_recovery' AND related_run.status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                              THEN 'The workflow reached a terminal state.'
+                          WHEN item.category = 'worker_recovery'
+                              THEN 'No replacement attempt has been recorded.'
+                          WHEN item.category = 'worker_disconnected' AND current_step.step_id IS NULL
+                              THEN 'No active workflow step remains assigned to this worker.'
+                          WHEN item.category = 'worker_disconnected'
+                              THEN 'An active workflow step remains assigned to this worker.'
+                          ELSE NULL
+                      END AS resolution_reason,
+                      COALESCE(related_run.name, current_step.run_name) AS run_name,
+                      replacement_attempt.worker_id AS recovery_worker_id
+               FROM items item
+               LEFT JOIN workflow_runs related_run ON related_run.id = item.workflow_id
+               LEFT JOIN workflow_steps related_step ON related_step.id = item.step_id
+               LEFT JOIN workflow_events recovery_event
+                 ON item.category = 'worker_recovery'
+                AND recovery_event.id::TEXT = item.evidence_id
+               LEFT JOIN LATERAL (
+                   SELECT attempt.id, attempt.workflow_run_id, attempt.step_id,
+                          attempt.attempt_number, attempt.worker_id, attempt.completed_at
+                   FROM workflow_step_attempts attempt
+                   WHERE attempt.id::TEXT = recovery_event.metadata ->> 'attempt_id'
+                     AND attempt.workflow_run_id = item.workflow_id
+                     AND attempt.step_id = item.step_id
+                   LIMIT 1
+               ) previous_attempt ON TRUE
+               LEFT JOIN LATERAL (
+                   SELECT attempt.id, attempt.worker_id, attempt.started_at
+                   FROM workflow_step_attempts attempt
+                   WHERE attempt.workflow_run_id = previous_attempt.workflow_run_id
+                     AND attempt.step_id = previous_attempt.step_id
+                     AND attempt.attempt_number > previous_attempt.attempt_number
+                   ORDER BY attempt.attempt_number
+                   LIMIT 1
+               ) replacement_attempt ON TRUE
+               LEFT JOIN LATERAL (
+                   SELECT step.id AS step_id, step.workflow_run_id AS workflow_id,
+                          step.lease_owner AS worker_id, run.name AS run_name, step.name AS step_name
+                   FROM workflow_steps step
+                   JOIN workflow_runs run ON run.id = step.workflow_run_id
+                   WHERE item.category = 'worker_disconnected'
+                     AND step.lease_owner = item.worker_id
+                     AND step.status = 'RUNNING'
+                     AND run.status IN ('PENDING', 'RUNNING')
+                   ORDER BY step.lease_expires_at, step.id
+                   LIMIT 1
+               ) current_step ON TRUE
                ORDER BY observed_at DESC, category, evidence_id
                LIMIT $3"#,
         )

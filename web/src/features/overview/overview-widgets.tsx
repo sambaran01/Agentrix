@@ -1,19 +1,18 @@
 import { useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
-  Activity, AlertCircle, ArrowRight, Check, ChevronRight,
+  Activity, AlertCircle, ArrowRight, Check,
   CircleHelp, Clock3, Copy, Database, ExternalLink, Info, Layers3, Minus,
   Network, Plus, Search, Server, ShieldCheck, TriangleAlert, Workflow,
 } from "lucide-react";
 import {
-  Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer,
+  Area, AreaChart, CartesianGrid, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
 import {
   useStepEvidence,
   type AttentionItem,
   type ChartDatum,
-  type FailureCategory,
   type OverviewRun,
   type RunGraphData,
   type StepEvidence,
@@ -59,20 +58,26 @@ function metricReasonLabel(reason: string | undefined): string | undefined {
 
 export function KpiCard({ metric, sparkline, failedRunHref, metricReason }: { metric: KpiDefinition; sparkline?: number[]; failedRunHref?: string; metricReason?: string }) {
   const queueDepthUnavailable = metric.metricKey === "queue_depth" && (metric.value === null || metric.availability === "unavailable");
+  const lowSuccessSample = metric.metricKey === "success_rate" && metric.sampleCount !== null && metric.sampleCount < 20;
   const reason = metricReasonLabel(metricReason);
   const p95Metadata = metric.metricKey === "p95_latency_ms"
     ? metric.value === null
-      ? [reason ?? (metric.availability === "unavailable" ? "Unavailable from source" : "No percentile value"), metric.sampleCount === null ? "sample count unavailable" : `${metric.sampleCount} duration observations`].join(" · ")
+      ? metric.sampleCount !== null && metric.sampleCount < 20
+        ? `Needs ≥20 runs (have ${metric.sampleCount})`
+        : reason ?? (metric.availability === "unavailable" ? "Unavailable from source" : "No percentile value")
       : `${metric.sampleCount ?? "Sample count unavailable"} duration observations${reason ? ` · ${reason}` : ""}`
     : undefined;
+  const meta = metric.metricKey === "success_rate" && lowSuccessSample
+    ? `Low confidence · ${metric.value ?? "0 of 0"} succeeded`
+    : metric.metricKey === "queue_depth"
+      ? queueDepthUnavailable ? "Unavailable · runnable steps" : metric.availability === "partial" ? "Partial · runnable steps" : "Runnable steps, unclaimed"
+      : p95Metadata ?? (metric.sampleCount === null ? metric.availability === "unavailable" ? "Unavailable" : metric.dataState : `n=${metric.sampleCount} samples`);
   const content = <article className={"kpi-card kpi-card--" + metric.color}>
     <span className="kpi-card__label">{metric.label}</span>
     <div className="kpi-card__value-row">
       <strong className={metric.value === null ? "is-unavailable" : ""}>{metric.value ?? "—"}</strong>
     </div>
-    <small className="kpi-card__meta" title={metric.metricKey === "queue_depth" ? "Database-ready backlog; it does not guarantee claimability by a compatible worker." : undefined}>
-      {metric.metricKey === "queue_depth" ? queueDepthUnavailable ? "Unavailable · DB-ready backlog" : metric.availability === "partial" ? "Partial · DB-ready backlog" : "DB-ready backlog" : p95Metadata ?? (metric.sampleCount === null ? metric.availability === "unavailable" ? "Unavailable" : metric.dataState : "n=" + metric.sampleCount + " samples")}
-    </small>
+    <small className="kpi-card__meta" title={metric.metricKey === "queue_depth" ? "Count of pending steps whose dependencies are complete and which have no current claim or approval block." : undefined}>{meta}</small>
     {sparkline && <Sparkline values={sparkline} color={metric.color} chartType={metric.chartType} label={metric.ariaLabel} />}
   </article>;
   if (metric.metricKey === "terminal_failed" && failedRunHref) {
@@ -93,11 +98,11 @@ interface LatencyTooltipProps {
   p99Availability: MetricAvailability;
 }
 
-function percentileTooltipValue(value: number | null, availability: MetricAvailability, sampleCount: number): string {
+function percentileTooltipValue(value: number | null, availability: MetricAvailability, sampleCount: number, minimumSamples: number): string {
   if (availability === "unavailable") return "Unavailable for this window";
   if (value !== null) return value.toFixed(2) + "s";
   return sampleCount > 0
-    ? `Insufficient samples · ${sampleCount} duration observations`
+    ? `Needs ≥${minimumSamples} runs (have ${sampleCount})`
     : "No valid duration observations";
 }
 
@@ -109,9 +114,9 @@ export function LatencyTooltip({ active, label, payload, p50Availability, p95Ava
     <strong>{label ?? point.time}</strong>
     <small>{count} duration observations</small>
     <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "4px 10px", margin: "8px 0 0" }}>
-      <dt>P50</dt><dd>{percentileTooltipValue(point.p50, p50Availability, count)}</dd>
-      <dt>P95</dt><dd>{percentileTooltipValue(point.p95, p95Availability, count)}</dd>
-      <dt>P99</dt><dd>{percentileTooltipValue(point.p99, p99Availability, count)}</dd>
+      <dt>P50</dt><dd>{percentileTooltipValue(point.p50, p50Availability, count, 1)}</dd>
+      <dt>P95</dt><dd>{percentileTooltipValue(point.p95, p95Availability, count, 20)}</dd>
+      <dt>P99</dt><dd>{percentileTooltipValue(point.p99, p99Availability, count, 100)}</dd>
     </dl>
   </div>;
 }
@@ -146,75 +151,57 @@ interface SeriesState {
   p99SeriesAvailability: MetricAvailability;
 }
 
-interface FailureState {
-  data: FailureCategory[] | null;
-  isPending: boolean;
-  isError: boolean;
-  availability: MetricAvailability;
-}
-
 function ChartPanel({ title, children, ariaLabel }: { title: string; children: ReactNode; ariaLabel: string }) {
   return <section className="panel chart-card" aria-label={ariaLabel}>
     <header className="chart-card__header"><h2>{title}</h2>{children}</header>
   </section>;
 }
 
-export function ExecutionCharts({ series, failures }: { series: SeriesState; failures: FailureState }) {
-  const hasActivity = Boolean(series.data?.some(point => (point.completed ?? 0) + (point.failed ?? 0) + (point.cancelled ?? 0) > 0));
-  const hasLatency = Boolean(series.data?.some(point => point.p50 !== null || point.p95 !== null || point.p99 !== null));
-  const visibleFailures = (failures.data ?? []).filter(item => item.count > 0);
-  const maxFailure = Math.max(1, ...visibleFailures.map(item => item.count));
+export function ExecutionCharts({ series, totalRuns }: { series: SeriesState; totalRuns: number | null }) {
+  const terminalRows = series.data?.reduce((sum, point) => sum + (point.completed ?? 0) + (point.failed ?? 0) + (point.cancelled ?? 0), 0) ?? 0;
+  const count = totalRuns ?? terminalRows;
+  if (series.isPending) return <ChartState title="Execution outcomes" text="" loading />;
+  if (series.isError || series.activityAvailability === "unavailable") return <ChartState title="Execution outcomes" text="Execution outcomes are unavailable from the coordinator." error />;
+  if (terminalRows === 0) return <ChartState title="Execution outcomes" text="No terminal workflow outcomes in this window." />;
+  if (count < 5) return <ChartState title="Execution outcomes" text={`Not enough runs in this window to chart (${count} runs)`} />;
 
-  return <div className="chart-grid" aria-label="Execution analytics">
-    {series.isError ? <ChartState title="Execution activity" text="Coordinator metrics are unavailable." error /> : series.isPending ? <ChartState title="Execution activity" text="" loading /> : series.activityAvailability === "unavailable" ? <ChartState title="Execution activity" text="Execution activity is unavailable from the coordinator." /> : !hasActivity ? <ChartState title="Execution activity" text="No terminal workflow outcomes in this window." /> :
-      <ChartPanel title="Execution activity" ariaLabel="Execution activity chart"><Legend items={[{ label: "Completed", color: CHART_COLORS.completed }, { label: "Failed", color: CHART_COLORS.failed }, { label: "Cancelled", color: CHART_COLORS.cancelled }]} />
-        <div className="chart-plot" role="img" aria-label="Persisted terminal workflow counts by time bucket">
-          <ResponsiveContainer width="100%" height="100%"><AreaChart data={series.data ?? []} margin={{ top: 5, right: 6, left: -16, bottom: 0 }}>
-            <defs>
-              <linearGradient id="activityCompleted" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.completed} stopOpacity=".35" /><stop offset="100%" stopColor={CHART_COLORS.completed} stopOpacity=".02" /></linearGradient>
-              <linearGradient id="activityFailed" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.failed} stopOpacity=".3" /><stop offset="100%" stopColor={CHART_COLORS.failed} stopOpacity=".02" /></linearGradient>
-              <linearGradient id="activityCancelled" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.cancelled} stopOpacity=".3" /><stop offset="100%" stopColor={CHART_COLORS.cancelled} stopOpacity=".02" /></linearGradient>
-            </defs>
-            <CartesianGrid stroke="#25313D" strokeDasharray="2 3" vertical={false} />
-            <XAxis dataKey="time" tick={{ fill: "#8B98A5", fontSize: 10 }} tickLine={false} axisLine={{ stroke: "#34414D" }} />
-            <YAxis allowDecimals={false} tick={{ fill: "#8B98A5", fontSize: 10 }} tickLine={false} axisLine={false} />
-            <Tooltip contentStyle={TOOLTIP_STYLE} />
-            <Area type="monotone" dataKey="completed" name="Completed" stackId="activity" stroke={CHART_COLORS.completed} fill="url(#activityCompleted)" isAnimationActive animationDuration={400} connectNulls={false} />
-            <Area type="monotone" dataKey="failed" name="Failed" stackId="activity" stroke={CHART_COLORS.failed} fill="url(#activityFailed)" isAnimationActive animationDuration={400} connectNulls={false} />
-            <Area type="monotone" dataKey="cancelled" name="Cancelled" stackId="activity" stroke={CHART_COLORS.cancelled} fill="url(#activityCancelled)" isAnimationActive animationDuration={400} connectNulls={false} />
-          </AreaChart></ResponsiveContainer>
-        </div>
-      </ChartPanel>}
-
-    {series.isError ? <ChartState title="Latency distribution" text="Coordinator metrics are unavailable." error /> : series.isPending ? <ChartState title="Latency distribution" text="" loading /> : series.latencyAvailability === "unavailable" ? <ChartState title="Latency distribution" text="Latency percentiles are unavailable from the coordinator." /> : !hasLatency ? <ChartState title="Latency distribution" text="No valid workflow durations meet the percentile sample thresholds in this window." /> :
-      <ChartPanel title="Latency distribution" ariaLabel="Latency distribution chart"><Legend items={[{ label: "P50", color: CHART_COLORS.p50 }, { label: "P95", color: CHART_COLORS.p95 }, { label: "P99", color: CHART_COLORS.p99 }]} />
-        <div className="chart-plot" role="img" aria-label="Persisted workflow duration percentiles in seconds">
-          <ResponsiveContainer width="100%" height="100%"><LineChart data={series.data ?? []} margin={{ top: 5, right: 6, left: -10, bottom: 0 }}>
-            <CartesianGrid stroke="#25313D" strokeDasharray="2 3" vertical={false} />
-            <XAxis dataKey="time" tick={{ fill: "#8B98A5", fontSize: 10 }} tickLine={false} axisLine={{ stroke: "#34414D" }} />
-            <YAxis tickFormatter={(value: number) => value === 0 ? "0" : value + "s"} tick={{ fill: "#8B98A5", fontSize: 10 }} tickLine={false} axisLine={false} />
-            <Tooltip filterNull={false} content={<LatencyTooltip p50Availability={series.p50SeriesAvailability} p95Availability={series.p95SeriesAvailability} p99Availability={series.p99SeriesAvailability} />} />
-            <Line type="monotone" dataKey="p50" name="P50" stroke={CHART_COLORS.p50} dot={false} connectNulls={false} isAnimationActive animationDuration={400} />
-            <Line type="monotone" dataKey="p95" name="P95" stroke={CHART_COLORS.p95} dot={false} connectNulls={false} isAnimationActive animationDuration={400} />
-            <Line type="monotone" dataKey="p99" name="P99" stroke={CHART_COLORS.p99} dot={false} connectNulls={false} isAnimationActive animationDuration={400} />
-          </LineChart></ResponsiveContainer>
-        </div>
-      </ChartPanel>}
-
-    {failures.isError ? <ChartState title="Failure categories" text="Failure evidence is unavailable from the coordinator." error /> : failures.isPending ? <ChartState title="Failure categories" text="" loading /> : failures.availability === "unavailable" || failures.data === null ? <ChartState title="Failure categories" text="Failure category totals are unavailable." /> : visibleFailures.length === 0 ? <ChartState title="Failure categories" text="No persisted failures in this window." /> :
-      <section className="panel chart-card" aria-label="Failure categories">
-        <header className="chart-card__header"><h2>Failure categories</h2>{visibleFailures.some(item => item.evidence === "partial") && <span className="evidence-badge">Includes partial diagnostic evidence</span>}</header>
-        <div className="failure-list">{visibleFailures.map(item => <div className="failure-row" key={item.label} title={item.evidence === "partial" ? "This category includes best-effort diagnostic evidence." : "Structured persisted failure evidence."}><span>{item.label}</span><div className="failure-bar-track" aria-hidden="true"><i style={{ width: (item.count / maxFailure * 100) + "%", background: item.color }} /></div><strong>{item.count}</strong></div>)}</div>
-      </section>}
-
-    {series.isError ? <ChartState title="Worker utilization" text="Coordinator health and metrics are unavailable." error /> : series.isPending ? <ChartState title="Worker utilization" text="" loading /> : series.workerUtilizationAvailability === "unavailable" ? <ChartState title="Worker utilization" text="No historical worker utilization observations are persisted." /> : <ChartState title="Worker utilization" text="No utilization points were returned for this window." />}
-  </div>;
+  return <ChartPanel title="Execution outcomes" ariaLabel="Execution outcomes chart"><Legend items={[{ label: "Completed", color: CHART_COLORS.completed }, { label: "Failed", color: CHART_COLORS.failed }, { label: "Cancelled", color: CHART_COLORS.cancelled }]} />
+    <div className="chart-plot" role="img" aria-label="Persisted terminal workflow outcomes by time bucket">
+      <ResponsiveContainer width="100%" height="100%"><AreaChart data={series.data ?? []} margin={{ top: 5, right: 6, left: -16, bottom: 0 }}>
+        <defs>
+          <linearGradient id="activityCompleted" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.completed} stopOpacity=".35" /><stop offset="100%" stopColor={CHART_COLORS.completed} stopOpacity=".02" /></linearGradient>
+          <linearGradient id="activityFailed" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.failed} stopOpacity=".3" /><stop offset="100%" stopColor={CHART_COLORS.failed} stopOpacity=".02" /></linearGradient>
+          <linearGradient id="activityCancelled" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={CHART_COLORS.cancelled} stopOpacity=".3" /><stop offset="100%" stopColor={CHART_COLORS.cancelled} stopOpacity=".02" /></linearGradient>
+        </defs>
+        <CartesianGrid stroke="#25313D" strokeDasharray="2 3" vertical={false} />
+        <XAxis dataKey="time" tick={{ fill: "#a5b1bd", fontSize: 12 }} tickLine={false} axisLine={{ stroke: "#34414D" }} />
+        <YAxis allowDecimals={false} tick={{ fill: "#a5b1bd", fontSize: 12 }} tickLine={false} axisLine={false} />
+        <Tooltip contentStyle={TOOLTIP_STYLE} />
+        <Area type="monotone" dataKey="completed" name="Completed" stackId="activity" stroke={CHART_COLORS.completed} fill="url(#activityCompleted)" isAnimationActive animationDuration={400} connectNulls={false} />
+        <Area type="monotone" dataKey="failed" name="Failed" stackId="activity" stroke={CHART_COLORS.failed} fill="url(#activityFailed)" isAnimationActive animationDuration={400} connectNulls={false} />
+        <Area type="monotone" dataKey="cancelled" name="Cancelled" stackId="activity" stroke={CHART_COLORS.cancelled} fill="url(#activityCancelled)" isAnimationActive animationDuration={400} connectNulls={false} />
+      </AreaChart></ResponsiveContainer>
+    </div>
+  </ChartPanel>;
 }
 
 function formatStartedAt(value: string | null): string {
   if (!value) return "Not recorded";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "Not recorded" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" }).format(date);
+}
+
+function relativeTime(value: string | null): string {
+  if (!value) return "Not recorded";
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "Not recorded";
+  const seconds = Math.round((timestamp - Date.now()) / 1000);
+  const absolute = Math.abs(seconds);
+  const [amount, unit] = absolute < 60 ? [seconds, "second"]
+    : absolute < 3_600 ? [Math.round(seconds / 60), "minute"]
+      : absolute < 86_400 ? [Math.round(seconds / 3_600), "hour"]
+        : [Math.round(seconds / 86_400), "day"];
+  return new Intl.RelativeTimeFormat(undefined, { numeric: "auto" }).format(amount, unit as Intl.RelativeTimeFormatUnit);
 }
 
 function workflowStatus(value: string): string {
@@ -264,12 +251,12 @@ export function RecentExecutions({ page, selectedId, statusFilter, sort, onSelec
         <tbody>{page.items.map(item => <tr key={item.id} className={item.id === selectedId ? "is-selected" : ""} aria-selected={item.id === selectedId} tabIndex={0} onClick={() => onSelect(item)} onKeyDown={(event: KeyboardEvent<HTMLTableRowElement>) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(item); } }}>
           <td><span className={"status-pill status-pill--" + workflowTone(item.status)}><i aria-hidden="true" />{workflowStatus(item.status)}</span></td>
           <td className="recent-table__workflow">{item.name}</td>
-          <td><button className="run-id-copy" type="button" title={item.id} onClick={event => { event.stopPropagation(); void navigator.clipboard?.writeText(item.id).catch(() => undefined); }}><Copy size={11} aria-hidden="true" /><code>{item.id}</code></button></td>
-          <td>{formatStartedAt(item.startedAt)}</td><td>{item.duration}</td><td>{item.retries}</td><td>{item.workerId ?? "Not attributed"}</td>
+          <td><button className="run-id-copy" type="button" title={item.id} aria-label={`Copy run ID ${item.id}`} onClick={event => { event.stopPropagation(); void navigator.clipboard?.writeText(item.id).catch(() => undefined); }}><Copy size={12} aria-hidden="true" /><code>{item.id.slice(0, 8)}</code></button></td>
+          <td><time dateTime={item.startedAt ?? undefined} title={formatStartedAt(item.startedAt)}>{relativeTime(item.startedAt)}</time></td><td>{item.duration}</td><td>{item.retries}</td><td className="recent-table__worker" title={item.workerId ?? "Not attributed"}>{item.workerId ? item.workerId.slice(0, 8) : "Not attributed"}</td>
           <td><Link className="run-open-link" aria-label={"Open workflow " + item.id} to={"/workflows/" + encodeURIComponent(item.id)} onClick={event => event.stopPropagation()}><ExternalLink size={13} aria-hidden="true" /></Link></td>
         </tr>)}</tbody>
       </table></div>
-      <footer className="recent-pagination"><span>{page.total === null ? "Results" : "Page " + pageNumber + (pageCount === null ? "" : " of " + pageCount) + " · " + page.total + " runs"}</span><div><button type="button" disabled={page.offset <= 0} onClick={() => onOffsetChange(Math.max(0, page.offset - page.limit))}>Previous</button><button type="button" disabled={page.total === null || page.offset + page.limit >= page.total} onClick={() => onOffsetChange(page.offset + page.limit)}>Next</button></div></footer>
+      {pageCount !== null && pageCount > 1 && <footer className="recent-pagination"><span>Page {pageNumber} of {pageCount} · {page.total} runs</span><div><button type="button" disabled={page.offset <= 0} onClick={() => onOffsetChange(Math.max(0, page.offset - page.limit))}>Previous</button><button type="button" disabled={page.offset + page.limit >= (page.total ?? 0)} onClick={() => onOffsetChange(page.offset + page.limit)}>Next</button></div></footer>}
     </>}
   </section>;
 }
@@ -280,14 +267,40 @@ function AttentionIcon({ item }: { item: AttentionItem }) {
 }
 
 export function NeedsAttention({ items, isPending, isError, isUnavailable, hasMore = false }: { items: AttentionItem[]; isPending: boolean; isError: boolean; isUnavailable: boolean; hasMore?: boolean }) {
-  const count = items.reduce((sum, item) => sum + item.count, 0);
-  const countLabel = isPending ? "…" : isError || isUnavailable ? "—" : String(count) + (hasMore ? "+" : "");
+  const count = items.reduce((sum, item) => sum + (item.state === "active" ? item.count : 0), 0);
+  const countLabel = isPending ? "…" : isError || isUnavailable ? "—" : String(count) + (hasMore && count > 0 ? "+" : "");
   return <section className="panel attention-card" aria-labelledby="needs-attention-title">
-    <header className="dashboard-card__header"><h2 id="needs-attention-title">Needs attention <span className="count-badge" aria-label={isPending ? "Attention count loading" : isError || isUnavailable ? "Attention count unavailable" : "Attention item count"}>{countLabel}</span></h2></header>
-    {isPending ? <div className="attention-skeleton" aria-label="Loading attention items" aria-busy="true"><i /><i /><i /></div> : isError || isUnavailable ? <div className="compact-empty is-error" role="alert"><AlertCircle size={16} aria-hidden="true" /><span>Attention evidence is unavailable from the coordinator.</span></div> : !items.length ? <div className="compact-empty" role="status"><Check size={16} aria-hidden="true" /><span>No actionable items were reported.</span></div> : <div className="attention-list">{items.map(item => <Link className="attention-row" to={item.to} key={item.evidenceKind + ":" + item.evidenceId + ":" + item.category}>
-      <AttentionIcon item={item} /><span className="attention-copy"><strong>{item.title}</strong><small>{item.subtitle}</small></span><ChevronRight size={15} aria-hidden="true" />
-    </Link>)}</div>}
+    <header className="dashboard-card__header"><h2 id="needs-attention-title">Needs attention <span className="count-badge" aria-label={isPending ? "Attention count loading" : isError || isUnavailable ? "Attention count unavailable" : `${count} active attention item${count === 1 ? "" : "s"}`}>{countLabel}</span></h2></header>
+    {isPending ? <div className="attention-skeleton" aria-label="Loading attention items" aria-busy="true"><i /><i /><i /></div> : isError || isUnavailable ? <div className="compact-empty is-error" role="alert"><AlertCircle size={16} aria-hidden="true" /><span>Attention evidence is unavailable from the coordinator.</span></div> : !items.length ? <div className="compact-empty" role="status"><Check size={16} aria-hidden="true" /><span>No actionable items were reported.</span></div> : <div className="attention-list">{items.map(item => {
+      const recoveredWorker = item.recoveryWorkerId ? shortId(item.recoveryWorkerId) : null;
+      const state = item.state ?? "unknown";
+      const sentence = item.category === "worker_recovery"
+        ? `Lease expired during ${item.runName ?? "a workflow run"}`
+        : item.title;
+      return <article className={`attention-row attention-row--${state}`} key={item.evidenceKind + ":" + item.evidenceId + ":" + item.category}>
+        <AttentionIcon item={item} />
+        <div className="attention-copy">
+          <strong>{sentence}</strong>
+          <div className="attention-meta"><span className={`attention-severity attention-severity--${item.tone}`}>{item.tone}</span><time dateTime={item.observedAt} title={formatStartedAt(item.observedAt)}>{relativeTime(item.observedAt)}</time><span className={`attention-state attention-state--${state}`}>{state === "resolved" ? "Resolved" : state === "active" ? "Active" : "Status unknown"}</span></div>
+          {state === "resolved" && <small>{item.category === "worker_recovery" && recoveredWorker ? `Recovered on worker ${recoveredWorker} at ${item.resolvedAt ? relativeTime(item.resolvedAt) : "a recorded time"}. ${item.resolutionReason ?? "A replacement attempt was recorded."}` : item.resolutionReason ?? "No active work remains associated with this lease."}</small>}
+          {state === "active" && (item.resolutionReason || item.category === "worker_recovery") && <small>{item.resolutionReason ?? "No replacement attempt has been recorded."}</small>}
+          {state === "unknown" && item.category.startsWith("worker_") && <small>Coordinator did not provide lease recovery status for this alert.</small>}
+          <div className="attention-identifiers">
+            {item.workflowId && <CopyIdentifier kind="run" value={item.workflowId} />}
+            {item.workerId && <CopyIdentifier kind="worker" value={item.workerId} />}
+            {recoveredWorker && <CopyIdentifier kind="recovered worker" value={item.recoveryWorkerId!} />}
+          </div>
+        </div>
+        <Link className="attention-investigate" to={item.to}>Investigate</Link>
+      </article>;
+    })}</div>}
   </section>;
+}
+
+function shortId(value: string): string { return value.slice(0, 8); }
+
+function CopyIdentifier({ kind, value }: { kind: string; value: string }) {
+  return <button className={`evidence-id evidence-id--${kind.replaceAll(" ", "-")}`} type="button" aria-label={`Copy ${kind} ID ${value}`} title={`${kind} ID ${value}`} onClick={() => void navigator.clipboard?.writeText(value).catch(() => undefined)}><span>{kind}</span><code>{shortId(value)}</code><Copy size={11} aria-hidden="true" /></button>;
 }
 
 function HealthIcon({ icon }: { icon: SystemHealthRow["icon"] }) {
@@ -313,11 +326,12 @@ export function SystemHealth({ rows, overallStatus, isPending, isError }: { rows
   const healthy = summaryStatus === "healthy";
   const label = summaryStatus === "unavailable" ? "Unavailable" : healthy ? "Healthy" : summaryStatus === "degraded" ? "Degraded" : "Unknown";
   const badgeClass = "health-badge" + (healthy ? "" : " health-badge--warning");
-  return <section className="panel health-card" aria-labelledby="system-health-title">
-    <header className="dashboard-card__header"><h2 id="system-health-title">System health</h2><span className={badgeClass}><i aria-hidden="true" />{label}</span></header>
-    {isPending ? <div className="health-skeleton" aria-label="Loading system health" aria-busy="true"><i /><i /><i /></div> : isError ? <div className="compact-empty is-error" role="alert"><AlertCircle size={16} aria-hidden="true" /><span>Health checks are unavailable from the coordinator.</span></div> : <div className="health-list">{rows.map(row => <div className="health-row" key={row.label}>
-      <HealthIcon icon={row.icon} /><span className="health-row__name">{row.label}</span><span className={"health-row__status" + (row.healthy === true ? " is-healthy" : row.healthy === false ? " is-warning" : "")}><i aria-hidden="true" />{row.status}</span><small>{row.detail}</small>
-    </div>)}</div>}
+  return <section className="health-strip" aria-label="System health">
+    <span className={badgeClass}><i aria-hidden="true" />{label}</span>
+    {isPending ? <span className="health-strip__message">Checking local services…</span> : isError ? <span className="health-strip__message is-error" role="alert">Health checks are unavailable from the coordinator.</span> : rows.map(row => {
+      const status = row.icon === "redis" && row.detail.toLocaleLowerCase().includes("polling fallback") ? row.detail : row.status;
+      return <span className={`health-strip__item ${row.healthy === true ? "is-healthy" : row.healthy === false ? "is-warning" : "is-unknown"}`} key={row.label} title={row.detail}><HealthIcon icon={row.icon} /><strong>{row.label}</strong><span>{status}</span></span>;
+    })}
   </section>;
 }
 

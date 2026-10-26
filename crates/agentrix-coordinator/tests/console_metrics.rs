@@ -563,3 +563,140 @@ async fn queue_depth_matches_claim_eligibility_and_marks_approval_binding_uncert
 
     database.cleanup().await;
 }
+
+#[tokio::test]
+async fn worker_recovery_attention_is_bound_to_persisted_attempts_and_resolution() {
+    let database = support::TestDatabase::migrated().await;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+
+    let recovered_run = Uuid::new_v4();
+    let recovered_step = Uuid::new_v4();
+    let old_worker = Uuid::new_v4();
+    let new_worker = Uuid::new_v4();
+    let abandoned = Uuid::new_v4();
+    let retry = Uuid::new_v4();
+    let recovered_event = Uuid::new_v4();
+    insert_workflow(
+        &database,
+        WorkflowSeed::new(recovered_run, "customer_support", "RUNNING", now),
+    )
+    .await;
+    insert_step(
+        &database,
+        StepSeed::new(recovered_run, recovered_step, "Search", "RETRY_WAIT", 0)
+            .eligible_at(now + Duration::seconds(10)),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, lease_lost_at) VALUES ($1, $2, $3, 1, $4, 1, 'ABANDONED', $5, $5, $5, $5, 'lease_expired', 'LEASE_EXPIRED', 'SCHEDULED', $5)",
+    )
+    .bind(abandoned)
+    .bind(recovered_run)
+    .bind(recovered_step)
+    .bind(old_worker)
+    .bind(now - Duration::seconds(30))
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at) VALUES ($1, $2, $3, 2, $4, 2, 'RUNNING', $5, $5, $6)",
+    )
+    .bind(retry)
+    .bind(recovered_run)
+    .bind(recovered_step)
+    .bind(new_worker)
+    .bind(now - Duration::seconds(10))
+    .bind(now + Duration::minutes(1))
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_events (id, workflow_run_id, workflow_step_id, sequence, event_type, occurred_at, metadata) VALUES ($1, $2, $3, 1, 'step.attempt_abandoned', $4, $5)",
+    )
+    .bind(recovered_event)
+    .bind(recovered_run)
+    .bind(recovered_step)
+    .bind(now - Duration::seconds(30))
+    .bind(json!({ "attempt_id": abandoned, "reason": "lease_expired" }))
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+
+    let unresolved_run = Uuid::new_v4();
+    let unresolved_step = Uuid::new_v4();
+    let unresolved_worker = Uuid::new_v4();
+    let unresolved_attempt = Uuid::new_v4();
+    let unresolved_event = Uuid::new_v4();
+    insert_workflow(
+        &database,
+        WorkflowSeed::new(unresolved_run, "research_agent", "PENDING", now),
+    )
+    .await;
+    insert_step(
+        &database,
+        StepSeed::new(unresolved_run, unresolved_step, "Generate", "PENDING", 0),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, error_code, outcome_category, retry_decision, lease_lost_at) VALUES ($1, $2, $3, 1, $4, 1, 'ABANDONED', $5, $5, $5, $5, 'lease_expired', 'LEASE_EXPIRED', 'SCHEDULED', $5)",
+    )
+    .bind(unresolved_attempt)
+    .bind(unresolved_run)
+    .bind(unresolved_step)
+    .bind(unresolved_worker)
+    .bind(now - Duration::seconds(5))
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_events (id, workflow_run_id, workflow_step_id, sequence, event_type, occurred_at, metadata) VALUES ($1, $2, $3, 1, 'step.attempt_abandoned', $4, $5)",
+    )
+    .bind(unresolved_event)
+    .bind(unresolved_run)
+    .bind(unresolved_step)
+    .bind(now - Duration::seconds(5))
+    .bind(json!({ "attempt_id": unresolved_attempt, "reason": "lease_expired" }))
+    .execute(database.repository.pool())
+    .await
+    .unwrap();
+
+    let attention = database
+        .repository
+        .console_attention(20, 3_600)
+        .await
+        .unwrap();
+    let recovered_item = attention
+        .items
+        .iter()
+        .find(|item| item.evidence_id == recovered_event.to_string())
+        .unwrap();
+    assert_eq!(recovered_item.state, "resolved");
+    assert_eq!(recovered_item.run_name.as_deref(), Some("customer_support"));
+    assert_eq!(recovered_item.worker_id, Some(old_worker));
+    assert_eq!(recovered_item.recovery_worker_id, Some(new_worker));
+    assert_eq!(
+        recovered_item.resolution_reason.as_deref(),
+        Some("A replacement attempt was recorded.")
+    );
+    assert!(recovered_item.resolved_at.is_some());
+
+    let unresolved_item = attention
+        .items
+        .iter()
+        .find(|item| item.evidence_id == unresolved_event.to_string())
+        .unwrap();
+    assert_eq!(unresolved_item.state, "active");
+    assert_eq!(unresolved_item.run_name.as_deref(), Some("research_agent"));
+    assert_eq!(unresolved_item.worker_id, Some(unresolved_worker));
+    assert_eq!(unresolved_item.recovery_worker_id, None);
+    assert_eq!(unresolved_item.resolved_at, None);
+    assert_eq!(
+        unresolved_item.resolution_reason.as_deref(),
+        Some("No replacement attempt has been recorded.")
+    );
+
+    database.cleanup().await;
+}

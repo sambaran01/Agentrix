@@ -168,6 +168,9 @@ export function WorkflowExplorerPage() {
             execution.
           </p>
         </div>
+        <Link className="wf-button wf-button--primary wf-create-workflow" to="/workflows/new">
+          Create workflow
+        </Link>
         <form className="wf-lookup" onSubmit={openWorkflow}>
           <label htmlFor="workflow-id-lookup">Open workflow ID</label>
           <div className="wf-lookup__controls">

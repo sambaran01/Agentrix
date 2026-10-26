@@ -57,6 +57,7 @@ function useConsoleMetrics(range: OverviewRange) {
 
 export interface OverviewMetrics {
   totalRuns: number | null;
+  completedRuns: number | null;
   successRate: number | null;
   failedRuns: number | null;
   p95Latency: string | null;
@@ -91,6 +92,7 @@ export function metricsForSnapshot(snapshot: ConsoleMetricsResponse | undefined)
   if (!snapshot) {
     return {
       totalRuns: null,
+      completedRuns: null,
       successRate: null,
       failedRuns: null,
       p95Latency: null,
@@ -111,6 +113,7 @@ export function metricsForSnapshot(snapshot: ConsoleMetricsResponse | undefined)
     : null;
   return {
     totalRuns: measuredValue(snapshot, "total_runs", snapshot.total_runs),
+    completedRuns: measuredValue(snapshot, "terminal_completed", snapshot.terminal_completed),
     successRate: measuredValue(snapshot, "success_rate", snapshot.success_rate),
     failedRuns: measuredValue(snapshot, "terminal_failed", snapshot.terminal_failed),
     p95Latency: formatLatency(measuredValue(snapshot, "p95_latency_ms", snapshot.p95_latency_ms)),
@@ -359,6 +362,11 @@ export interface AttentionItem {
   stepId: string | null;
   workerId: string | null;
   observedAt: string;
+  state: "active" | "resolved" | "unknown";
+  resolvedAt: string | null;
+  resolutionReason: string | null;
+  runName: string | null;
+  recoveryWorkerId: string | null;
   count: number;
 }
 
@@ -368,6 +376,8 @@ export interface AttentionPage {
   isPending: boolean;
   isError: boolean;
   isUnavailable: boolean;
+  isFetching: boolean;
+  refetch: () => Promise<unknown>;
 }
 
 function attentionDestination(item: ConsoleAttentionItem): string {
@@ -414,6 +424,11 @@ function mapAttentionItem(item: ConsoleAttentionItem): AttentionItem {
     stepId: item.step_id,
     workerId: item.worker_id,
     observedAt: item.observed_at,
+    state: item.state === "active" || item.state === "resolved" ? item.state : "unknown",
+    resolvedAt: item.resolved_at ?? null,
+    resolutionReason: item.resolution_reason ?? null,
+    runName: item.run_name ?? null,
+    recoveryWorkerId: item.recovery_worker_id ?? null,
     count: item.count,
   };
 }
@@ -434,6 +449,8 @@ export function useNeedsAttention(range: OverviewRange) {
     isPending: query.isPending,
     isError: query.isError,
     isUnavailable: query.isError,
+    isFetching: query.isFetching,
+    refetch: query.refetch,
   } satisfies AttentionPage;
 }
 

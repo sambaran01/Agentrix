@@ -55,6 +55,11 @@ function renderPage() {
   return render(<QueryClientProvider client={client}><MemoryRouter><OverviewPage /></MemoryRouter></QueryClientProvider>);
 }
 
+function openMore() {
+  const details = document.querySelector<HTMLDetailsElement>(".overview-more");
+  if (!details?.open) fireEvent.click(screen.getByText("More"));
+}
+
 function configureHooks() {
   hooks.metrics.mockReturnValue({
     data: metricSnapshot,
@@ -63,6 +68,7 @@ function configureHooks() {
     refetch: vi.fn(),
     metrics: {
       totalRuns: 4,
+      completedRuns: 3,
       successRate: 75,
       failedRuns: 1,
       p95Latency: "900ms",
@@ -85,7 +91,7 @@ function configureHooks() {
   hooks.series.mockReturnValue({ data: seriesData, isPending: false, isError: false, activityAvailability: "available", latencyAvailability: "available", workerUtilizationAvailability: "unavailable", runCreationAvailability: "available", retryAvailability: "available", successRateSeriesAvailability: "available", failedSeriesAvailability: "available", p50SeriesAvailability: "available", p95SeriesAvailability: "available", p99SeriesAvailability: "available" });
   hooks.failures.mockReturnValue({ data: [{ label: "Timeout", count: 1, color: "var(--danger)", evidence: "structured" }], isPending: false, isError: false, availability: "available" });
   hooks.recent.mockReturnValue({ items: [firstRun, failedRun], total: 2, limit: 5, offset: 0, isPending: false, isError: false, isUnavailable: false });
-  hooks.attention.mockReturnValue({ items: [{ title: "A failed workflow", subtitle: "HTTP_TIMEOUT · run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "run-2", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", count: 1 }], hasMore: false, isPending: false, isError: false, isUnavailable: false });
+  hooks.attention.mockReturnValue({ items: [{ title: "A failed workflow", subtitle: "HTTP_TIMEOUT · run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "run-2", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", state: "active", resolvedAt: null, resolutionReason: null, runName: null, recoveryWorkerId: null, count: 1 }], hasMore: false, isPending: false, isError: false, isUnavailable: false });
   hooks.health.mockReturnValue({ rows: [{ label: "Coordinator", status: "Healthy", detail: "Ready", healthy: true, icon: "coordinator" }, { label: "Redis", status: "Degraded", detail: "Redis unavailable — polling fallback active", healthy: false, icon: "redis" }], health: { data: { status: "degraded" }, isPending: false, isError: false }, isPending: false, isError: false });
   hooks.graph.mockReturnValue({ data: graphData, isPending: false, isError: false });
   hooks.evidence.mockReturnValue({ data: { attempts: [attempt], attemptsStatus: "available", events: [], timelineStatus: "available", timelineError: false, spans: [], traceStatus: "available", traceError: false, eventsPaginationComplete: false, spansPaginationComplete: false, timelineDiagnosticStatus: "partial", timelineDiagnosticReasonCodes: [], timelineKnownLimitations: [], traceCaptureStatus: "partial", traceReasonCodes: [], traceKnownLimitations: [], inputAvailability: "unavailable", outputAvailability: "unavailable", logsAvailability: "unavailable", unavailableReason: "No raw payloads are exposed." }, isPending: false, isError: false });
@@ -94,13 +100,134 @@ function configureHooks() {
 describe("real-data Overview", () => {
   beforeEach(() => { vi.clearAllMocks(); configureHooks(); });
 
+  it("renders a single visible dropdown indicator in the date-range control", () => {
+    renderPage();
+    const range = screen.getByRole("combobox", { name: "Date range" });
+
+    expect(range.closest("label")?.querySelectorAll("svg")).toHaveLength(1);
+  });
+
+  it("keeps the primary Overview concise and avoids percentage claims at low sample counts", () => {
+    renderPage();
+    const metrics = screen.getByRole("region", { name: "Overview key performance indicators" });
+    expect(metrics.querySelectorAll(".kpi-card")).toHaveLength(4);
+    expect(within(metrics).getByText("3 of 4")).toBeInTheDocument();
+    expect(within(metrics).getByText("Low confidence · 3 of 4 succeeded")).toBeInTheDocument();
+    expect(within(metrics).queryByText("75.0%")).not.toBeInTheDocument();
+    expect(screen.getByText("Not enough runs in this window to chart (4 runs)")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Latency distribution" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Failure categories" })).not.toBeInTheDocument();
+    expect(document.querySelector<HTMLDetailsElement>(".overview-more")?.open).toBe(false);
+    fireEvent.click(screen.getByText("More"));
+    expect(screen.getByRole("heading", { name: "Recent executions" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Step details" })).toBeInTheDocument();
+  });
+
+  it("shows recovery state and copyable typed identifiers without counting resolved alerts", () => {
+    hooks.attention.mockReturnValue({
+      items: [
+        {
+          title: "Worker lease expired",
+          subtitle: "customer_support · Search",
+          tone: "warning",
+          icon: "info",
+          to: "/workflows/run-2",
+          category: "worker_recovery",
+          evidenceKind: "workflow_event",
+          evidenceId: "event-1",
+          workflowId: "12345678-1234-1234-1234-123456789abc",
+          runName: "customer_support",
+          stepId: "step-1",
+          workerId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+          recoveryWorkerId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+          observedAt: "2026-10-26T10:12:11Z",
+          resolvedAt: "2026-10-26T10:14:00Z",
+          resolutionReason: "A retry was recorded on another worker.",
+          state: "resolved",
+          count: 1,
+        },
+        {
+          title: "Worker lease expired",
+          subtitle: "research_agent · Generate",
+          tone: "danger",
+          icon: "info",
+          to: "/workflows/run-3",
+          category: "worker_recovery",
+          evidenceKind: "workflow_event",
+          evidenceId: "event-2",
+          workflowId: "87654321-1234-1234-1234-123456789abc",
+          runName: "research_agent",
+          stepId: "step-2",
+          workerId: "cccccccc-cccc-cccc-cccc-cccccccccccc",
+          recoveryWorkerId: null,
+          observedAt: "2026-10-26T10:15:00Z",
+          resolvedAt: null,
+          resolutionReason: null,
+          state: "active",
+          count: 1,
+        },
+      ],
+      hasMore: false,
+      isPending: false,
+      isError: false,
+      isUnavailable: false,
+    });
+    renderPage();
+    const section = screen.getByRole("region", { name: /Needs attention/ });
+    expect(within(section).getByLabelText("1 active attention item")).toHaveTextContent("1");
+    expect(within(section).getByText(/Lease expired during customer_support/)).toBeInTheDocument();
+    expect(within(section).getByText(/Recovered on worker bbbbbbbb at/)).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "Copy run ID 12345678-1234-1234-1234-123456789abc" })).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "Copy worker ID aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" })).toBeInTheDocument();
+    expect(within(section).getAllByRole("link", { name: "Investigate" }).at(-1)).toHaveAttribute("href", "/workflows/run-3");
+  });
+
+  it("does not call a legacy worker lease alert active when the coordinator omitted its recovery state", () => {
+    hooks.attention.mockReturnValue({
+      items: [{ title: "Worker lease expired", subtitle: "worker-1", tone: "warning", icon: "info", to: "/workers/worker-1", category: "worker_disconnected", evidenceKind: "worker_registration", evidenceId: "worker-1", workflowId: null, stepId: null, workerId: "worker-1", observedAt: "2026-10-26T10:12:11Z", count: 1 }],
+      hasMore: false,
+      isPending: false,
+      isError: false,
+      isUnavailable: false,
+    });
+    renderPage();
+    const section = screen.getByRole("region", { name: /Needs attention/ });
+    expect(within(section).getByLabelText("0 active attention items")).toHaveTextContent("0");
+    expect(within(section).getByText("Status unknown")).toBeInTheDocument();
+    expect(within(section).getByText(/Coordinator did not provide lease recovery status/)).toBeInTheDocument();
+  });
+
+  it("explains when an expired worker still owns a running step", () => {
+    hooks.attention.mockReturnValue({
+      items: [{ title: "Worker lease expired", subtitle: "research_agent · Generate", tone: "warning", icon: "info", to: "/workflows/run-4", category: "worker_disconnected", evidenceKind: "worker_registration", evidenceId: "worker-4", workflowId: "run-4", stepId: "step-4", workerId: "worker-4", observedAt: "2026-10-26T10:12:11Z", state: "active", resolvedAt: null, resolutionReason: "An active workflow step remains assigned to this worker.", runName: "research_agent", recoveryWorkerId: null, count: 1 }],
+      hasMore: false,
+      isPending: false,
+      isError: false,
+      isUnavailable: false,
+    });
+    renderPage();
+
+    const section = screen.getByRole("region", { name: /Needs attention/ });
+    expect(within(section).getByLabelText("1 active attention item")).toHaveTextContent("1");
+    expect(within(section).getByText("An active workflow step remains assigned to this worker.")).toBeInTheDocument();
+  });
+
+  it("hides single-page controls and shortens run IDs while preserving full timestamps on hover", () => {
+    renderPage();
+    openMore();
+    expect(screen.queryByText(/Page 1 of 1/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy run ID run-1" })).toBeInTheDocument();
+    const started = screen.getByText("customer_support").closest("tr")?.querySelector("time");
+    expect(started).toHaveAttribute("title", expect.any(String));
+  });
+
   it("shows measured KPIs and only charts backed by persisted time-series", () => {
     renderPage();
     expect(screen.getByRole("heading", { name: "Overview" })).toBeInTheDocument();
-    expect(screen.getByText("75.0%")).toBeInTheDocument();
+    expect(screen.getByText("3 of 4")).toBeInTheDocument();
     expect(screen.getByText("4")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Execution activity chart" })).toBeInTheDocument();
-    expect(screen.getByText(/No historical worker utilization observations/)).toBeInTheDocument();
+    expect(screen.getByText("Not enough runs in this window to chart (4 runs)")).toBeInTheDocument();
+    openMore();
     expect(screen.getByRole("heading", { name: "Recent executions" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Failed runs/ })).toHaveAttribute("href", expect.stringContaining("status=FAILED"));
     expect(screen.getByRole("link", { name: /Failed runs/ })).toHaveAttribute("href", expect.stringContaining("window_seconds=3600"));
@@ -117,7 +244,7 @@ describe("real-data Overview", () => {
     const tooltip = screen.getByRole("tooltip");
     expect(within(tooltip).getByText("7 duration observations")).toBeInTheDocument();
     expect(within(tooltip).getByText("0.30s")).toBeInTheDocument();
-    expect(within(tooltip).getByText("Insufficient samples · 7 duration observations")).toBeInTheDocument();
+    expect(within(tooltip).getByText("Needs ≥20 runs (have 7)")).toBeInTheDocument();
     expect(within(tooltip).getByText("Unavailable for this window")).toBeInTheDocument();
   });
 
@@ -137,7 +264,7 @@ describe("real-data Overview", () => {
     renderPage();
     const card = screen.getByText("P95 latency").closest("article");
     expect(card).not.toBeNull();
-    expect(within(card as HTMLElement).getByText("Insufficient samples · 7 duration observations")).toBeInTheDocument();
+    expect(within(card as HTMLElement).getByText("Needs ≥20 runs (have 7)")).toBeInTheDocument();
   });
 
   it("shows the coordinator's overall health while preserving optional Redis status", () => {
@@ -154,8 +281,7 @@ describe("real-data Overview", () => {
     renderPage();
     const section = screen.getByRole("region", { name: /System health/ });
     expect(section.querySelector(".health-badge")).toHaveTextContent("Healthy");
-    expect(within(section).getByText("Not configured")).toBeInTheDocument();
-    expect(within(section).getByText("Polling fallback active")).toBeInTheDocument();
+    expect(within(section).getByText(/polling fallback active/i)).toBeInTheDocument();
   });
 
   it("does not show cached healthy status after the health query fails", () => {
@@ -210,17 +336,18 @@ describe("real-data Overview", () => {
 
   it("filters recent runs by status and resets pagination when the window changes", () => {
     renderPage();
+    openMore();
     fireEvent.change(screen.getByRole("combobox", { name: "Recent execution status" }), { target: { value: "FAILED" } });
     expect(hooks.recent).toHaveBeenLastCalledWith(metricSnapshot, "FAILED", 0, 5, "created_at_desc");
     fireEvent.change(screen.getByRole("combobox", { name: "Date range" }), { target: { value: "1h" } });
     expect(hooks.metrics).toHaveBeenLastCalledWith("1h");
     expect(hooks.series).toHaveBeenLastCalledWith("1h");
-    expect(hooks.failures).toHaveBeenLastCalledWith("1h");
     expect(hooks.attention).toHaveBeenLastCalledWith("1h");
   });
 
   it("selects a real run and renders selected step attempt and persisted graph edges", () => {
     renderPage();
+    openMore();
     fireEvent.click(screen.getByRole("button", { name: /Select step LLM Generate/ }));
     expect(hooks.evidence).toHaveBeenLastCalledWith("run-1", "step-model");
     expect(screen.getByText("Attempt 2")).toBeInTheDocument();
@@ -240,6 +367,7 @@ describe("real-data Overview", () => {
       logsAvailability: "unavailable", unavailableReason: "Raw payloads are not exposed.",
     }, isPending: true, isError: false });
     renderPage();
+    openMore();
     const stepSection = screen.getByRole("region", { name: /Step details/ });
     expect(stepSection.querySelector(".attempt-chip")).toHaveTextContent("Loading attempts");
     fireEvent.click(within(stepSection).getByRole("tab", { name: "Metrics" }));
@@ -258,6 +386,7 @@ describe("real-data Overview", () => {
       logsAvailability: "unavailable", unavailableReason: "Raw payloads are not exposed.",
     }, isPending: false, isError: true });
     renderPage();
+    openMore();
     const stepSection = screen.getByRole("region", { name: /Step details/ });
     expect(stepSection.querySelector(".attempt-chip")).toHaveTextContent("Attempts unavailable");
     fireEvent.click(within(stepSection).getByRole("tab", { name: "Metrics" }));
@@ -276,6 +405,7 @@ describe("real-data Overview", () => {
       logsAvailability: "unavailable", unavailableReason: "Raw payloads are not exposed.",
     }, isPending: false, isError: false });
     renderPage();
+    openMore();
     const stepSection = screen.getByRole("region", { name: /Step details/ });
     expect(stepSection.querySelector(".attempt-chip")).toHaveTextContent("No attempt recorded");
     fireEvent.click(within(stepSection).getByRole("tab", { name: "Metrics" }));
@@ -294,6 +424,7 @@ describe("real-data Overview", () => {
       unavailableReason: "Raw payloads are not exposed.",
     }, isPending: false, isError: false });
     renderPage();
+    openMore();
     const stepSection = screen.getByRole("region", { name: /Step details/ });
     fireEvent.click(within(stepSection).getByRole("tab", { name: "Metrics" }));
     const metrics = within(stepSection).getByRole("tabpanel");
@@ -311,6 +442,7 @@ describe("real-data Overview", () => {
       logsAvailability: "unavailable", unavailableReason: "Raw payloads are not exposed.",
     }, isPending: false, isError: false });
     renderPage();
+    openMore();
     const stepSection = screen.getByRole("region", { name: /Step details/ });
     fireEvent.click(within(stepSection).getByRole("tab", { name: "Metrics" }));
     const metrics = within(stepSection).getByRole("tabpanel");
@@ -350,8 +482,8 @@ describe("real-data Overview", () => {
     hooks.attention.mockReturnValue({ items: [], isPending: false, isError: false, isUnavailable: false });
     renderPage();
     expect(screen.getByText(/No terminal workflow outcomes in this window/)).toBeInTheDocument();
-    expect(screen.getByText(/No persisted failures in this window/)).toBeInTheDocument();
-    expect(screen.getByText(/No historical worker utilization observations/)).toBeInTheDocument();
+    expect(screen.queryByText(/No persisted failures in this window/)).not.toBeInTheDocument();
+    openMore();
     expect(screen.getByText(/No persisted executions match this window and filter/)).toBeInTheDocument();
     expect(screen.getByText(/No actionable items were reported/)).toBeInTheDocument();
   });
@@ -387,20 +519,20 @@ describe("real-data Overview", () => {
   });
 
   it("shows a bounded attention count and keeps only evidence-linked attention rows", () => {
-    const base = { title: "Persisted failure", subtitle: "run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", count: 1 };
+    const base = { title: "Persisted failure", subtitle: "run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", state: "active", count: 1 };
     hooks.attention.mockReturnValue({ items: Array.from({ length: 20 }, (_, index) => ({ ...base, evidenceId: "run-" + index })), hasMore: true, isPending: false, isError: false, isUnavailable: false });
     renderPage();
     const section = screen.getByRole("region", { name: /Needs attention/ });
     expect(within(section).getByText("20+")).toBeInTheDocument();
-    expect(within(section).getAllByRole("link", { name: /Persisted failure/ })[0]).toHaveAttribute("href", "/workflows/run-2");
+    expect(within(section).getAllByRole("link", { name: "Investigate" })[0]).toHaveAttribute("href", "/workflows/run-2");
     expect(within(section).queryByRole("link", { name: /View all/ })).not.toBeInTheDocument();
   });
 
   it("sums records represented by aggregated attention rows", () => {
     hooks.attention.mockReturnValue({
       items: [
-        { title: "4 pending approvals", subtitle: "Awaiting operator decision", tone: "warning", icon: "hourglass", to: "/approvals", category: "pending_approvals", evidenceKind: "approvals", evidenceId: "pending", workflowId: null, stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", count: 4 },
-        { title: "2 failed workflows", subtitle: "Last hour", tone: "danger", icon: "alert", to: "/workflows?status=FAILED", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "failures", workflowId: null, stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", count: 2 },
+        { title: "4 pending approvals", subtitle: "Awaiting operator decision", tone: "warning", icon: "hourglass", to: "/approvals", category: "pending_approvals", evidenceKind: "approvals", evidenceId: "pending", workflowId: null, stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", state: "active", count: 4 },
+        { title: "2 failed workflows", subtitle: "Last hour", tone: "danger", icon: "alert", to: "/workflows?status=FAILED", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "failures", workflowId: null, stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", state: "active", count: 2 },
       ],
       hasMore: false,
       isPending: false,
@@ -420,14 +552,14 @@ describe("real-data Overview", () => {
     expect(within(section).queryByText("0")).not.toBeInTheDocument();
 
     hooks.attention.mockReturnValue({
-      items: [{ title: "Persisted failed workflow", subtitle: "run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "run-2", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", count: 2 }],
+      items: [{ title: "Persisted failed workflow", subtitle: "run-2", tone: "danger", icon: "alert", to: "/workflows/run-2", category: "failed_workflow", evidenceKind: "workflow", evidenceId: "run-2", workflowId: "run-2", stepId: null, workerId: null, observedAt: "2026-10-26T10:12:11Z", state: "active", count: 2 }],
       hasMore: false,
       isPending: false,
       isError: false,
       isUnavailable: false,
     });
     fireEvent.change(screen.getByRole("combobox", { name: "Date range" }), { target: { value: "6h" } });
-    expect(within(section).getByLabelText("Attention item count")).toHaveTextContent("2");
+    expect(within(section).getByLabelText("2 active attention items")).toHaveTextContent("2");
   });
 
   it("labels unavailable queue depth without replacing its database-ready definition", () => {
@@ -444,10 +576,11 @@ describe("real-data Overview", () => {
       },
     });
     renderPage();
+    openMore();
     const card = screen.getByText("Queue depth").closest("article");
     expect(card).not.toBeNull();
     expect(within(card as HTMLElement).getByText("—")).toBeInTheDocument();
-    expect(within(card as HTMLElement).getByText("Unavailable · DB-ready backlog")).toBeInTheDocument();
+    expect(within(card as HTMLElement).getByText("Unavailable · runnable steps")).toBeInTheDocument();
   });
 
   it("shows coordinator capture metadata separately from capped pagination for empty events and nonempty traces", () => {
@@ -474,6 +607,7 @@ describe("real-data Overview", () => {
       unavailableReason: "No raw payloads are exposed.",
     }, isPending: false, isError: false });
     renderPage();
+    openMore();
     fireEvent.click(screen.getByRole("tab", { name: "Events" }));
     expect(screen.getByText("Coordinator diagnostic capture:").parentElement).toHaveTextContent("partial");
     expect(screen.getByText("Capture reason codes: diagnostic_attempt_count_mismatch")).toBeInTheDocument();
@@ -488,6 +622,7 @@ describe("real-data Overview", () => {
   it("reports no event or trace matches only when capture and pagination both completed", () => {
     hooks.evidence.mockReturnValue({ data: { attempts: [attempt], attemptsStatus: "available", events: [], timelineStatus: "available", timelineError: false, spans: [], traceStatus: "available", traceError: false, eventsPaginationComplete: true, spansPaginationComplete: true, timelineDiagnosticStatus: "complete", timelineDiagnosticReasonCodes: [], timelineKnownLimitations: [], traceCaptureStatus: "complete", traceReasonCodes: [], traceKnownLimitations: [], inputAvailability: "unavailable", outputAvailability: "unavailable", logsAvailability: "unavailable", unavailableReason: "No raw payloads are exposed." }, isPending: false, isError: false });
     renderPage();
+    openMore();
     fireEvent.click(screen.getByRole("tab", { name: "Events" }));
     expect(screen.getByText("No persisted workflow events are correlated with this step.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Traces" }));
@@ -497,6 +632,7 @@ describe("real-data Overview", () => {
   it("does not claim empty traces when coordinator capture is partial even if pagination ended", () => {
     hooks.evidence.mockReturnValue({ data: { attempts: [attempt], attemptsStatus: "available", events: [], timelineStatus: "available", timelineError: false, spans: [], traceStatus: "available", traceError: false, eventsPaginationComplete: true, spansPaginationComplete: true, timelineDiagnosticStatus: "complete", timelineDiagnosticReasonCodes: [], timelineKnownLimitations: [], traceCaptureStatus: "partial", traceReasonCodes: ["worker_reported_incomplete_capture"], traceKnownLimitations: ["Some span records may be missing."], inputAvailability: "unavailable", outputAvailability: "unavailable", logsAvailability: "unavailable", unavailableReason: "No raw payloads are exposed." }, isPending: false, isError: false });
     renderPage();
+    openMore();
     fireEvent.click(screen.getByRole("tab", { name: "Traces" }));
     expect(screen.getByText(/No matching spans were returned for this step/)).toBeInTheDocument();
     expect(screen.getByText(/Coordinator capture is partial and pagination coverage is complete; absence is not confirmed/)).toBeInTheDocument();
