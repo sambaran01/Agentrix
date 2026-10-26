@@ -32,7 +32,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tracing::Instrument;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 #[cfg(feature = "otel")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 #[cfg(feature = "otel")]
@@ -410,6 +410,7 @@ async fn run_execution_control_loop(
     let mut next_claim = Instant::now();
     let mut hint_wake_allowed = true;
     let mut last_hint_trigger: Option<Instant> = None;
+    let mut redis_hint_claim_sequence: Option<u64> = None;
     let mut active_tasks = tokio::task::JoinSet::new();
     let concurrency = usize::from(config.capabilities.max_concurrency);
 
@@ -497,8 +498,27 @@ async fn run_execution_control_loop(
                 registration_generation: current.registration_generation,
                 max_tasks: MAX_REMOTE_TASKS_PER_CLAIM,
             };
+            let hint_sequence_for_claim = redis_hint_claim_sequence.take();
+            if let Some(hint_sequence) = hint_sequence_for_claim {
+                debug!(
+                    worker_id = %config.worker_id,
+                    hint_sequence,
+                    "worker.redis_hint_claim_started"
+                );
+            }
             match claim_task(&config, &client, &claim_request).await {
                 Ok(TaskClaimResponse::Assigned { task }) => {
+                    if let Some(hint_sequence) = hint_sequence_for_claim {
+                        debug!(
+                            worker_id = %config.worker_id,
+                            hint_sequence,
+                            workflow_id = %task.workflow_id,
+                            attempt_id = %task.attempt_id,
+                            registration_generation = task.registration_generation,
+                            fencing_token = task.fencing_token,
+                            "worker.redis_hint_claim_assigned"
+                        );
+                    }
                     next_claim = Instant::now();
                     hint_wake_allowed = true;
                     retry_round = 0;
@@ -516,6 +536,11 @@ async fn run_execution_control_loop(
                     continue;
                 }
                 Ok(TaskClaimResponse::NoWorkAvailable { retry_after_ms }) => {
+                    debug!(
+                        worker_id = %config.worker_id,
+                        retry_after_ms,
+                        "worker.task_claim_no_work"
+                    );
                     next_claim =
                         Instant::now() + Duration::from_millis(retry_after_ms.clamp(50, 5_000));
                     hint_wake_allowed = true;
@@ -564,6 +589,9 @@ async fn run_execution_control_loop(
                     if accept_redis_wake(hint_wake_allowed, last_hint_trigger, now) {
                         next_claim = now;
                         last_hint_trigger = Some(now);
+                        redis_hint_claim_sequence = redis_wake
+                            .as_ref()
+                            .map(|receiver| *receiver.borrow());
                     }
                 } else {
                     redis_wake = None;

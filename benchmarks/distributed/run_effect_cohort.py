@@ -30,6 +30,7 @@ from agentrix.durable import AsyncDurableClient  # noqa: E402
 from agentrix.durable.models import (  # noqa: E402
     DurableRetryPolicy,
     DurableStepInput,
+    ErrorCategory,
     HandlerRetrySafety,
     WorkflowStatus,
 )
@@ -74,8 +75,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not args.database_url:
         parser.error("--database-url or AGENTRIX_DURABLE_TEST_DATABASE_URL is required")
-    if args.workflows < 1 or args.warmups < 0 or not 1 <= args.concurrency <= 100:
-        parser.error("workflows >= 1, warmups >= 0, concurrency 1..100 required")
+    if args.workflows < 2 or args.warmups < 0 or not 1 <= args.concurrency <= 100:
+        parser.error("workflows >= 2, warmups >= 0, concurrency 1..100 required")
     if not 0 <= args.delay_after_commit_ms <= 30000:
         parser.error("--delay-after-commit-ms must be 0..30000")
     if not 1 <= args.restart_after_commits <= args.workflows:
@@ -92,6 +93,8 @@ def _provider_audit(base_url: str) -> dict[str, Any]:
         "committed_effect_count",
         "duplicate_committed_effect_count",
         "idempotent_replay_count",
+        "provider_invocation_count",
+        "lost_ack_count",
     ):
         if not isinstance(audit.get(field), int):
             raise ValueError(f"provider audit missing integer {field}")
@@ -211,8 +214,179 @@ async def _wait_active_provider_commits(
     )
 
 
+def _lost_ack_retry_state(
+    database_url: str, workflow_id: UUID
+) -> dict[str, str | int] | None:
+    with psycopg.connect(database_url, connect_timeout=3) as connection:
+        row = connection.execute(
+            """
+            SELECT operation.status,
+                   operation.operation_key::text,
+                   step.status,
+                   attempt.status,
+                   attempt.retry_decision,
+                   attempt.attempt_number,
+                   attempt.id::text
+            FROM workflow_external_operations AS operation
+            JOIN workflow_steps AS step
+              ON step.workflow_run_id = operation.workflow_run_id
+             AND step.id = operation.step_id
+            JOIN workflow_step_attempts AS attempt
+              ON attempt.id = operation.last_attempt_id
+            WHERE operation.workflow_run_id = %s
+            """,
+            (workflow_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    (
+        operation_status,
+        operation_key,
+        step_status,
+        attempt_status,
+        retry_decision,
+        number,
+        attempt_id,
+    ) = row
+    if (
+        operation_status != "UNKNOWN"
+        or step_status != "RETRY_WAIT"
+        or attempt_status != "AMBIGUOUS"
+        or retry_decision != "SCHEDULED"
+    ):
+        return None
+    return {
+        "external_operation_status": str(operation_status),
+        "operation_key": str(operation_key),
+        "step_status": str(step_status),
+        "attempt_status": str(attempt_status),
+        "retry_decision": str(retry_decision),
+        "attempt_number": int(number),
+        "attempt_id": str(attempt_id),
+    }
+
+
+def _attempt_history(database_url: str, workflow_id: UUID) -> list[dict[str, Any]]:
+    with psycopg.connect(database_url, connect_timeout=3) as connection:
+        rows = connection.execute(
+            """
+            SELECT id::text,
+                   attempt_number,
+                   worker_id::text,
+                   fencing_token,
+                   status,
+                   outcome_category,
+                   retry_decision,
+                   error_code,
+                   started_at,
+                   completed_at
+            FROM workflow_step_attempts
+            WHERE workflow_run_id = %s
+            ORDER BY attempt_number
+            """,
+            (workflow_id,),
+        ).fetchall()
+    return [
+        {
+            "attempt_id": str(attempt_id),
+            "attempt_number": int(attempt_number),
+            "worker_id": str(worker_id),
+            "fencing_token": int(fencing_token),
+            "status": str(status),
+            "outcome_category": outcome,
+            "retry_decision": retry_decision,
+            "error_code": error_code,
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat() if completed_at else None,
+        }
+        for (
+            attempt_id,
+            attempt_number,
+            worker_id,
+            fencing_token,
+            status,
+            outcome,
+            retry_decision,
+            error_code,
+            started_at,
+            completed_at,
+        ) in rows
+    ]
+
+
+async def _wait_for_lost_ack_retry_state(
+    database_url: str, workflow_id: UUID, timeout: float
+) -> dict[str, str | int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = await asyncio.to_thread(
+            _lost_ack_retry_state, database_url, workflow_id
+        )
+        if state is not None:
+            return state
+        await asyncio.sleep(0.05)
+    raise TimeoutError(
+        "lost-ack workflow did not persist UNKNOWN/RETRY_WAIT/SCHEDULED before restart"
+    )
+
+
+async def _wait_provider_lost_ack(
+    base_url: str, minimum_lost_acks: int, timeout: float
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            audit = await asyncio.to_thread(_provider_audit, base_url)
+        except httpx.HTTPError:
+            await asyncio.sleep(0.05)
+            continue
+        if audit["lost_ack_count"] >= minimum_lost_acks:
+            return audit
+        await asyncio.sleep(0.05)
+    raise TimeoutError("provider did not drop the configured acknowledgment")
+
+
+async def _unsafe_explicit_repeat_probe(
+    base_url: str, operation_id: str
+) -> dict[str, int]:
+    before = await asyncio.to_thread(_provider_audit, base_url)
+    for _ in range(2):
+        response = await asyncio.to_thread(
+            httpx.post,
+            f"{base_url}/effect",
+            json={"operation_id": operation_id, "idempotency_key": None},
+            timeout=3,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        if response.json().get("committed") is not True:
+            raise RuntimeError(
+                "explicit unsafe replay probe unexpectedly did not commit"
+            )
+    after = await asyncio.to_thread(_provider_audit, base_url)
+    return {
+        "provider_invocations": (
+            after["provider_invocation_count"] - before["provider_invocation_count"]
+        ),
+        "committed_effects": (
+            after["committed_effect_count"] - before["committed_effect_count"]
+        ),
+        "duplicate_committed_effects": (
+            after["duplicate_committed_effect_count"]
+            - before["duplicate_committed_effect_count"]
+        ),
+        "idempotent_replays": (
+            after["idempotent_replay_count"] - before["idempotent_replay_count"]
+        ),
+    }
+
+
 async def _create_effect_workflow(
-    client: AsyncDurableClient, sample_index: int, delay_ms: int
+    client: AsyncDurableClient,
+    sample_index: int,
+    delay_ms: int,
+    *,
+    drop_ack_once: bool = False,
 ) -> UUID:
     workflow = await client.create_workflow(
         name=f"m6-effect-{sample_index}",
@@ -220,9 +394,17 @@ async def _create_effect_workflow(
             DurableStepInput(
                 name="idempotent-effect",
                 handler_id="test.provider_effect_idempotent",
-                input={"delay_after_commit_ms": delay_ms},
+                input={
+                    "delay_after_commit_ms": delay_ms,
+                    "drop_ack_once": drop_ack_once,
+                },
                 retry_policy=DurableRetryPolicy(
                     max_attempts=2,
+                    initial_delay_ms=60_000 if drop_ack_once else 1_000,
+                    max_delay_ms=60_000,
+                    retryable_error_categories=(
+                        [ErrorCategory.UNAVAILABLE] if drop_ack_once else []
+                    ),
                     handler_safety=HandlerRetrySafety.PROVIDER_IDEMPOTENT,
                 ),
             )
@@ -305,21 +487,39 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
             async def submit(index: int) -> str:
                 async with semaphore:
-                    return await _create_effect_workflow(
-                        client, index, args.delay_after_commit_ms
+                    workflow_id = await _create_effect_workflow(
+                        client,
+                        index,
+                        args.delay_after_commit_ms,
+                        drop_ack_once=index == 0,
                     )
+                    return str(workflow_id)
 
             started = time.perf_counter()
             workflow_ids = await asyncio.gather(
                 *(submit(index) for index in range(args.workflows))
             )
+            parsed_workflow_ids = [UUID(value) for value in workflow_ids]
+            lost_ack_workflow_id = parsed_workflow_ids[0]
             await _wait_provider_commits(
                 provider_url,
                 audit_before["committed_effect_count"] + args.restart_after_commits,
                 timeout=30,
             )
-            active_provider_commits = await _wait_active_provider_commits(
-                scoped_url, workflow_ids, timeout=5
+            (
+                active_provider_commits,
+                lost_ack_retry_state,
+                lost_ack_audit_before_restart,
+            ) = await asyncio.gather(
+                _wait_active_provider_commits(
+                    scoped_url, parsed_workflow_ids, timeout=5
+                ),
+                _wait_for_lost_ack_retry_state(
+                    scoped_url, lost_ack_workflow_id, timeout=10
+                ),
+                _wait_provider_lost_ack(
+                    provider_url, audit_before["lost_ack_count"] + 1, timeout=10
+                ),
             )
             old_pid = coordinator.process.pid
             restart_started = time.perf_counter()
@@ -344,12 +544,15 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
             statuses = await asyncio.gather(
-                *(wait_for_result(value) for value in workflow_ids)
+                *(wait_for_result(value) for value in parsed_workflow_ids)
             )
             elapsed_seconds = time.perf_counter() - started
             audit_after = await asyncio.to_thread(_provider_audit, provider_url)
             operations = await asyncio.to_thread(
-                _operation_evidence, scoped_url, workflow_ids
+                _operation_evidence, scoped_url, parsed_workflow_ids
+            )
+            lost_ack_attempt_history = await asyncio.to_thread(
+                _attempt_history, scoped_url, lost_ack_workflow_id
             )
         commits = (
             audit_after["committed_effect_count"]
@@ -379,11 +582,46 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             audit_after["idempotent_replay_count"]
             - audit_before["idempotent_replay_count"]
         )
+        provider_invocations = (
+            audit_after["provider_invocation_count"]
+            - audit_before["provider_invocation_count"]
+        )
+        lost_ack_count = audit_after["lost_ack_count"] - audit_before["lost_ack_count"]
+        lost_ack_operation_key = str(lost_ack_retry_state["operation_key"])
+        lost_ack_commit_count = sum(
+            record["operation_id"] == lost_ack_operation_key
+            for record in audit_after["commits"]
+        )
+        lost_ack_provider_before_restart = {
+            "lost_ack_count_delta": (
+                lost_ack_audit_before_restart["lost_ack_count"]
+                - audit_before["lost_ack_count"]
+            ),
+            "idempotent_replay_count_delta": (
+                lost_ack_audit_before_restart["idempotent_replay_count"]
+                - audit_before["idempotent_replay_count"]
+            ),
+            "committed_effects_for_operation": sum(
+                record["operation_id"] == lost_ack_operation_key
+                for record in lost_ack_audit_before_restart["commits"]
+            ),
+        }
         recovered_committed_operations = sum(
             item["workflow_id"] in operations
             and operations[str(item["workflow_id"])]["external_operation_status"]
             == "CONFIRMED_APPLIED"
             for item in active_provider_commits
+        )
+        lost_ack_operation = operations.get(str(lost_ack_workflow_id), {})
+        lost_ack_recovered = (
+            lost_ack_operation.get("external_operation_status") == "CONFIRMED_APPLIED"
+            and len(lost_ack_attempt_history) == 2
+            and lost_ack_attempt_history[0]["status"] == "AMBIGUOUS"
+            and lost_ack_attempt_history[0]["retry_decision"] == "SCHEDULED"
+            and lost_ack_attempt_history[1]["status"] == "SUCCEEDED"
+        )
+        unsafe_probe = await _unsafe_explicit_repeat_probe(
+            provider_url, f"unsafe-probe-{run_id}"
         )
         raw_audit_output = output_path.with_suffix(".provider-audit.jsonl")
         shutil.copyfile(audit_path, raw_audit_output)
@@ -397,6 +635,24 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 and duplicates == 0
                 and audit_matches_persisted_keys
                 and recovered_committed_operations > 0
+                and lost_ack_retry_state["retry_decision"] == "SCHEDULED"
+                and lost_ack_provider_before_restart["lost_ack_count_delta"] == 1
+                and lost_ack_provider_before_restart["idempotent_replay_count_delta"]
+                == 0
+                and lost_ack_provider_before_restart["committed_effects_for_operation"]
+                == 1
+                and lost_ack_recovered
+                and provider_replays == 1
+                and provider_invocations == args.workflows + 1
+                and lost_ack_count == 1
+                and lost_ack_commit_count == 1
+                and unsafe_probe
+                == {
+                    "provider_invocations": 2,
+                    "committed_effects": 2,
+                    "duplicate_committed_effects": 1,
+                    "idempotent_replays": 0,
+                }
                 else "failed"
             ),
             "environment": machine_metadata(args.database_url),
@@ -411,6 +667,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 "concurrency": args.concurrency,
                 "delay_after_commit_ms": args.delay_after_commit_ms,
                 "restart_after_provider_commits": args.restart_after_commits,
+                "lost_ack_workflow_id": str(lost_ack_workflow_id),
                 "measured_duration_seconds": elapsed_seconds,
             },
             "coordinator_restart": {
@@ -424,6 +681,15 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 "provider_committed_effects": commits,
                 "provider_duplicate_committed_effects": duplicates,
                 "provider_idempotent_replays": provider_replays,
+                "provider_invocations": provider_invocations,
+                "provider_lost_acknowledgments": lost_ack_count,
+                "lost_ack_provider_evidence_before_restart": (
+                    lost_ack_provider_before_restart
+                ),
+                "lost_ack_retry_state_before_restart": lost_ack_retry_state,
+                "lost_ack_recovered_after_restart": lost_ack_recovered,
+                "lost_ack_attempt_history": lost_ack_attempt_history,
+                "provider_only_unsafe_explicit_repeat": unsafe_probe,
                 "active_provider_commits_at_crash": active_provider_commits,
                 "committed_operations_recovered_from_evidence": (
                     recovered_committed_operations

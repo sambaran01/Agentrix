@@ -324,6 +324,54 @@ async fn independent_workers_execute_a_sequential_workflow() {
     }
     assert_ne!(executing_workers[0], executing_workers[1]);
 
+    let slow_workflow =
+        create_delayed_remote_workflow(&client, &coordinator_url, "remote-slow-worker", 5_000)
+            .await;
+    let slow_attempt = wait_for_started_attempt(&client, &coordinator_url, &slow_workflow).await;
+    let slow_worker_id = slow_attempt["worker_id"].as_str().unwrap();
+
+    let fast_workflow =
+        create_identity_remote_workflow(&client, &coordinator_url, "remote-fast-on-free-worker")
+            .await;
+    wait_for_workflow_status(&client, &coordinator_url, &fast_workflow, "COMPLETED").await;
+
+    let slow_state = client
+        .get(format!("{coordinator_url}/v1/workflows/{slow_workflow}"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(slow_state["status"], "RUNNING");
+
+    let fast_steps = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{fast_workflow}/steps"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    let fast_attempts = client
+        .get(format!(
+            "{coordinator_url}/v1/workflows/{fast_workflow}/steps/{}/attempts?limit=10",
+            fast_steps[0]["id"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(fast_attempts.len(), 1);
+    assert_ne!(
+        fast_attempts[0]["worker_id"].as_str().unwrap(),
+        slow_worker_id
+    );
+
     let crash_workflow =
         create_delayed_remote_workflow(&client, &coordinator_url, "remote-worker-crash", 8_000)
             .await;

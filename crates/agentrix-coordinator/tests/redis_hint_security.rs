@@ -1,12 +1,20 @@
 mod support;
 
-use std::{net::TcpListener as StdTcpListener, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::TcpListener as StdTcpListener,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use agentrix_core::WorkerId;
+use redis::streams::StreamRangeReply;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
     time::{sleep, timeout},
@@ -16,19 +24,97 @@ use uuid::Uuid;
 const TOKEN: &str = "redis-hint-test-token-with-more-than-32-bytes";
 const STREAM: &str = "agentrix:work:wake:v1";
 
-struct ChildProcess(Child);
+struct ChildProcess {
+    child: Child,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+}
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        let _ = self.0.start_kill();
+        let _ = self.child.start_kill();
     }
 }
 
 impl ChildProcess {
-    async fn kill(&mut self) {
-        let _ = self.0.start_kill();
-        let _ = timeout(Duration::from_secs(5), self.0.wait()).await;
+    fn capture(mut child: Child) -> Self {
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stdout) = child.stdout.take() {
+            capture_process_output(stdout, stderr_lines.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            capture_process_output(stderr, stderr_lines.clone());
+        }
+        Self {
+            child,
+            stderr_lines,
+        }
     }
+
+    fn logs(&self) -> Vec<String> {
+        self.stderr_lines
+            .lock()
+            .expect("worker stderr capture mutex is not poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    async fn kill(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+}
+
+fn capture_process_output<R>(reader: R, captured_lines: Arc<Mutex<VecDeque<String>>>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut captured = captured_lines
+                .lock()
+                .expect("child output capture mutex is not poisoned");
+            if captured.len() == 256 {
+                captured.pop_front();
+            }
+            captured.push_back(line);
+        }
+    });
+}
+
+async fn wait_worker_log(process: &ChildProcess, needles: &[&str], deadline: Duration) -> String {
+    timeout(deadline, async {
+        loop {
+            if let Some(line) = process
+                .logs()
+                .into_iter()
+                .find(|line| needles.iter().all(|needle| line.contains(needle)))
+            {
+                return line;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let redis_url = std::env::var("AGENTRIX_REDIS_URL").unwrap_or_default();
+        let recent_logs = process
+            .logs()
+            .into_iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|line| {
+                line.replace(TOKEN, "[REDACTED]")
+                    .replace(&redis_url, "[REDACTED]")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        panic!("worker log did not contain {needles:?}; recent sanitized stderr:\n{recent_logs}")
+    })
 }
 
 #[tokio::test]
@@ -74,13 +160,42 @@ async fn duplicate_and_forged_redis_hints_cannot_authorize_a_result() {
 
     let first = create_identity_workflow(&client, &base_url).await;
     wait_completed(&client, &base_url, &first).await;
+    let stale_attempt = first_attempt_json(&client, &base_url, &first).await;
+    xadd_hint(
+        redis_address,
+        &[
+            ("kind", "wake".to_owned()),
+            ("worker_id", worker_id.to_string()),
+            (
+                "attempt_id",
+                stale_attempt["id"]
+                    .as_str()
+                    .expect("persisted attempt ID")
+                    .to_owned(),
+            ),
+            (
+                "fencing_token",
+                stale_attempt["fencing_token"]
+                    .as_u64()
+                    .expect("persisted fencing token")
+                    .to_string(),
+            ),
+        ],
+    )
+    .await;
     for _ in 0..3 {
         xadd_hint(redis_address, &[("kind", "wake".to_owned())]).await;
     }
     let second = create_identity_workflow(&client, &base_url).await;
     wait_completed(&client, &base_url, &second).await;
     assert_single_authoritative_completion(&client, &base_url, &first, worker_id).await;
-    assert_single_authoritative_completion(&client, &base_url, &second, worker_id).await;
+    let second_attempt_id =
+        assert_single_authoritative_completion(&client, &base_url, &second, worker_id).await;
+    assert_ne!(
+        second_attempt_id,
+        stale_attempt["id"].as_str().unwrap_or_default(),
+        "stale Redis hint cannot assign the completed attempt"
+    );
 
     let steps = client
         .get(format!("{base_url}/v1/workflows/{first}/steps"))
@@ -103,6 +218,64 @@ async fn duplicate_and_forged_redis_hints_cannot_authorize_a_result() {
         .expect("first attempts JSON");
     assert_ne!(attempts[0]["id"], fake_attempt.to_string());
     assert_ne!(attempts[0]["fencing_token"], 999999);
+
+    worker.kill().await;
+    coordinator.kill().await;
+    database.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and disposable loopback Redis; run serially"]
+async fn coordinator_hint_is_consumed_and_schedules_a_postgres_claim() {
+    let redis_url = std::env::var("AGENTRIX_REDIS_URL")
+        .expect("AGENTRIX_REDIS_URL must identify a disposable loopback Redis instance");
+    let database = support::TestDatabase::migrated().await;
+    let database_url = database.connection_url();
+    let address = reserve_address();
+    let base_url = format!("http://{address}");
+    let client = http_client();
+    let mut coordinator = spawn_coordinator(&database_url, address, &redis_url);
+    wait_ready(&client, &base_url).await;
+    let worker_id = WorkerId::new();
+    let mut worker = spawn_worker(worker_id, &base_url, &redis_url);
+    wait_worker(&client, &base_url, worker_id).await;
+
+    // Establish that the worker received a real no-work response with the
+    // maximum polling delay before placing the workflow into PostgreSQL.
+    let idle = wait_worker_log(
+        &worker,
+        &["worker.task_claim_no_work", "retry_after_ms=5000"],
+        Duration::from_secs(15),
+    )
+    .await;
+    assert!(idle.contains("retry_after_ms=5000"));
+    let previous_hint_id = latest_stream_id(&redis_url).await;
+
+    let workflow_id = create_identity_workflow(&client, &base_url).await;
+    let hint_id = wait_new_stream_id(&redis_url, previous_hint_id.as_deref()).await;
+    let consumed = wait_worker_log(
+        &worker,
+        &[
+            "worker.redis_hint_consumed",
+            &format!("stream_id={hint_id}"),
+        ],
+        Duration::from_secs(5),
+    )
+    .await;
+    let sequence =
+        field_value(&consumed, "hint_sequence").expect("consumed hint includes its sequence");
+    wait_worker_log(
+        &worker,
+        &[
+            "worker.redis_hint_claim_started",
+            &format!("hint_sequence={sequence}"),
+        ],
+        Duration::from_secs(5),
+    )
+    .await;
+
+    wait_completed(&client, &base_url, &workflow_id).await;
+    assert_single_authoritative_completion(&client, &base_url, &workflow_id, worker_id).await;
 
     worker.kill().await;
     coordinator.kill().await;
@@ -216,6 +389,7 @@ fn spawn_coordinator(
         .env("AGENTRIX_WORKER_AUTH_TOKEN", TOKEN)
         .env("AGENTRIX_DATABASE_MIGRATION_MODE", "apply")
         .env("AGENTRIX_EXECUTION_MODE", "remote")
+        .env("AGENTRIX_WORKER_POLL_INTERVAL_MS", "5000")
         .env("AGENTRIX_REDIS_URL", redis_url)
         .env("RUST_LOG", "error")
         .stdin(Stdio::null())
@@ -223,7 +397,7 @@ fn spawn_coordinator(
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn coordinator OS process");
-    ChildProcess(child)
+    ChildProcess::capture(child)
 }
 
 fn spawn_worker(worker_id: WorkerId, coordinator_url: &str, redis_url: &str) -> ChildProcess {
@@ -238,13 +412,51 @@ fn spawn_worker(worker_id: WorkerId, coordinator_url: &str, redis_url: &str) -> 
         .env("AGENTRIX_WORKER_RETRY_BASE_MS", "100")
         .env("AGENTRIX_WORKER_RETRY_MAX_MS", "250")
         .env("AGENTRIX_REDIS_URL", redis_url)
-        .env("RUST_LOG", "error")
+        .env("RUST_LOG", "debug")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn independent Rust worker OS process");
-    ChildProcess(child)
+    ChildProcess::capture(child)
+}
+
+async fn latest_stream_id(redis_url: &str) -> Option<String> {
+    let client = redis::Client::open(redis_url).expect("test Redis URL is valid");
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to disposable Redis");
+    let range = redis::cmd("XREVRANGE")
+        .arg(STREAM)
+        .arg("+")
+        .arg("-")
+        .arg("COUNT")
+        .arg(1)
+        .query_async::<StreamRangeReply>(&mut connection)
+        .await
+        .expect("read latest disposable stream entry");
+    range.ids.first().map(|entry| entry.id.clone())
+}
+
+async fn wait_new_stream_id(redis_url: &str, previous_id: Option<&str>) -> String {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(id) = latest_stream_id(redis_url).await
+                && Some(id.as_str()) != previous_id
+            {
+                return id;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("coordinator publishes the persisted workflow hint")
+}
+
+fn field_value(line: &str, field: &str) -> Option<String> {
+    line.split_whitespace()
+        .find_map(|part| part.strip_prefix(&format!("{field}=")).map(str::to_owned))
 }
 
 fn worker_binary_path() -> PathBuf {
@@ -345,7 +557,7 @@ async fn assert_single_authoritative_completion(
     base_url: &str,
     workflow_id: &str,
     worker_id: WorkerId,
-) {
+) -> String {
     let workflow = client
         .get(format!("{base_url}/v1/workflows/{workflow_id}"))
         .send()
@@ -404,4 +616,34 @@ async fn assert_single_authoritative_completion(
         .await
         .expect("results JSON");
     assert_eq!(results.len(), 1, "one persisted result");
+    attempts[0]["id"]
+        .as_str()
+        .expect("persisted attempt ID")
+        .to_owned()
+}
+
+async fn first_attempt_json(client: &Client, base_url: &str, workflow_id: &str) -> Value {
+    let steps = client
+        .get(format!("{base_url}/v1/workflows/{workflow_id}/steps"))
+        .send()
+        .await
+        .expect("fetch steps")
+        .json::<Vec<Value>>()
+        .await
+        .expect("steps JSON");
+    let step_id = steps
+        .first()
+        .and_then(|step| step["id"].as_str())
+        .expect("step ID");
+    let attempts = client
+        .get(format!(
+            "{base_url}/v1/workflows/{workflow_id}/steps/{step_id}/attempts?limit=10"
+        ))
+        .send()
+        .await
+        .expect("fetch attempts")
+        .json::<Vec<Value>>()
+        .await
+        .expect("attempts JSON");
+    attempts.into_iter().next().expect("persisted attempt")
 }

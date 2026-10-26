@@ -64,9 +64,18 @@
 **M5.1 exit:** Dashboard pages use persisted evidence, missing telemetry stays explicit, and local browser access remains loopback-only. M5 as a whole remains in progress until later scope is accepted.
 **Risks:** sensitive trace data; misleading unsupported metrics. Hosted multi-user access is outside M5.1.
 
-## M6 — Distributed workers and benchmarking [IN PROGRESS]
+## M6 — Distributed workers and benchmarking [TECHNICALLY ACCEPTED LOCALLY; RELEASE SECURITY BLOCKED; HOSTED CI UNVERIFIED]
 **Tasks:** Rust distributed coordination with Redis Streams and PostgreSQL truth; horizontal worker claims; duplicate delivery tests; backpressure; load generator; 1,000-workflow fault/restart experiment; baseline comparisons; CI gates.
 **Exit:** Reproducible report of completion, throughput, recovery, p95/p99, peak resources, and duplicate committed effects **for supported idempotent tools**. Publish failures and limitations.
 **Risks:** non-idempotent external services; environment-dependent benchmarks.
+
+M6 technical acceptance passed locally on 2026-10-26. Three comparable
+1,000-workflow profiles, the combined worker-crash/coordinator-restart/Redis
+outage profile, live Redis hint/outage tests, provider-side idempotency evidence,
+PostgreSQL fault tests, and Rust/Python regressions passed. Sampled resource
+collection errors and unavailable worker recovery latencies are documented.
+Release-security approval remains blocked by unresolved Chroma advisories;
+hosted CI is unverified and production readiness is not assessed. See
+[M6 distributed acceptance](docs/M6_DISTRIBUTED_ACCEPTANCE.md).
 
 See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.md), and [test strategy](docs/TESTING_STRATEGY.md).

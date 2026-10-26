@@ -16,6 +16,12 @@ param(
     [ValidateRange(1, 100)]
     [int]$LivenessRuns = 1,
     [ValidateRange(0, 1000)]
+    [int]$RestartCoordinatorAfter = 0,
+    [ValidateRange(0, 1000)]
+    [int]$CrashPythonWorkerAfter = 0,
+    [ValidateRange(0, 100000)]
+    [int]$RedisOutageAfter = 0,
+    [ValidateRange(0, 1000)]
     [int]$LivenessProxyDelayMilliseconds = 0,
     [switch]$LivenessBelowNormalPriority,
     [string]$Output = "target/distributed/m46-stress.json",
@@ -27,6 +33,9 @@ param(
     [switch]$RunRustWorkerProcessAcceptance,
     [switch]$RunPostgresRestartTest,
     [switch]$RunM461DatabaseAcceptance,
+    [switch]$RunM62RedisAcceptance,
+    [switch]$RunM62EffectAcceptance,
+    [switch]$RequireRedis,
     [switch]$RunM51ConsoleApiTests,
     [switch]$RunFullAcceptance,
     [switch]$SkipStress
@@ -69,6 +78,38 @@ function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
     }
 }
 
+function Select-VerifiedLocalDockerContext {
+    $contextOutput = @(& docker context show 2>$null)
+    $contextExitCode = $LASTEXITCODE
+    $context = if ($contextOutput.Count -gt 0) { [string]$contextOutput[0] } else { "" }
+    $context = $context.Trim()
+    if ($contextExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($context)) {
+        throw "Could not determine the selected Docker context."
+    }
+    $endpointOutput = @(& docker context inspect --format '{{.Endpoints.docker.Host}}' $context 2>$null)
+    $endpointExitCode = $LASTEXITCODE
+    $endpoint = if ($endpointOutput.Count -gt 0) { [string]$endpointOutput[0] } else { "" }
+    $endpoint = $endpoint.Trim()
+    if ($endpointExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($endpoint)) {
+        throw "Could not inspect the selected Docker context endpoint."
+    }
+    $localEndpoint = $endpoint -match '^npipe:////\./pipe/docker(DesktopLinuxEngine|_engine)$' -or
+        $endpoint -match '^unix:///var/run/docker\.sock$' -or
+        $endpoint -match '^tcp://(127\.0\.0\.1|localhost|\[::1\]):\d+$'
+    if (-not $localEndpoint) {
+        throw "Refusing Docker context '$context' because its endpoint is not a recognized local engine."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:DOCKER_HOST) -and
+        $env:DOCKER_HOST -notmatch '^npipe:////\./pipe/docker(DesktopLinuxEngine|_engine)$' -and
+        $env:DOCKER_HOST -notmatch '^unix:///var/run/docker\.sock$' -and
+        $env:DOCKER_HOST -notmatch '^tcp://(127\.0\.0\.1|localhost|\[::1\]):\d+$') {
+        throw "Refusing a non-local DOCKER_HOST override."
+    }
+    Set-TaskEnvironment "DOCKER_HOST" $null
+    Set-TaskEnvironment "DOCKER_CONTEXT" $context
+    return $context
+}
+
 try {
     if ($RustWorkers -lt 2 -or $PythonWorkers -lt 2) {
         throw "M4.6 acceptance requires at least two Rust and two Python workers."
@@ -82,9 +123,22 @@ try {
     if (($LivenessProxyDelayMilliseconds -gt 0 -or $LivenessBelowNormalPriority) -and -not $RunCombinedAcceptance) {
         throw "Liveness delay and priority perturbation require -RunCombinedAcceptance."
     }
+    if (($RestartCoordinatorAfter -gt 0 -or $CrashPythonWorkerAfter -gt 0) -and $SkipStress) {
+        throw "M6 stress fault thresholds cannot be used with -SkipStress."
+    }
+    if ($RedisOutageAfter -gt 0 -and ($SkipStress -or $RedisOutageAfter -ge $Workflows)) {
+        throw "-RedisOutageAfter requires stress execution and a threshold below -Workflows."
+    }
+    if (($RequireRedis -or $RunM62RedisAcceptance -or $RedisOutageAfter -gt 0) -and [string]::IsNullOrWhiteSpace($env:AGENTRIX_REDIS_URL)) {
+        throw "AGENTRIX_REDIS_URL is required for the requested M6 Redis acceptance."
+    }
+    if ($RunM62RedisAcceptance -and [string]::IsNullOrWhiteSpace($env:AGENTRIX_M62_REDIS_CONTAINER)) {
+        throw "AGENTRIX_M62_REDIS_CONTAINER must identify the wrapper-owned disposable Redis container."
+    }
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw "Docker is required for the disposable PostgreSQL acceptance database."
     }
+    $null = Select-VerifiedLocalDockerContext
     if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
         throw "uv is required to run the repository Python environment."
     }
@@ -352,6 +406,18 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
             if ($Otlp) {
                 $arguments += "--otlp"
             }
+            if ($RequireRedis) {
+                $arguments += "--require-redis"
+            }
+            if ($RestartCoordinatorAfter -gt 0) {
+                $arguments += @("--restart-coordinator-after", "$RestartCoordinatorAfter")
+            }
+            if ($CrashPythonWorkerAfter -gt 0) {
+                $arguments += @("--crash-python-worker-after", "$CrashPythonWorkerAfter")
+            }
+            if ($RedisOutageAfter -gt 0) {
+                $arguments += @("--redis-outage-after", "$RedisOutageAfter")
+            }
             uv run @arguments
             if ($LASTEXITCODE -ne 0) {
                 throw "M4.6 distributed stress harness exited with $LASTEXITCODE."
@@ -400,6 +466,16 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
         }
         if ($RunM51ConsoleApiTests) {
             Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "console_api", "--", "--test-threads=1")
+        }
+        if ($RunM62RedisAcceptance) {
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-worker")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "redis_hint_security", "--features", "test-support", "--", "--ignored", "--test-threads=1")
+            Invoke-Checked "cargo" @("test", "--locked", "-p", "agentrix-coordinator", "--test", "redis_lifecycle_acceptance", "--features", "test-support", "--", "--ignored", "--test-threads=1")
+        }
+        if ($RunM62EffectAcceptance) {
+            Invoke-Checked "cargo" @("build", "--locked", "-p", "agentrix-coordinator", "--features", "test-support")
+            Invoke-Checked "uv" @("run", "python", "benchmarks/distributed/run_effect_cohort.py", "--workflows", "10", "--warmups", "1", "--concurrency", "2", "--delay-after-commit-ms", "5000", "--restart-after-commits", "1", "--output", "target/distributed/m6-effect-cohort.json")
         }
     } finally {
         Pop-Location

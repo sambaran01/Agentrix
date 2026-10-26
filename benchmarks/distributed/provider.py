@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import socket
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -21,6 +22,29 @@ MAX_COMMITS = 10000
 IDENTIFIER = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
 
 
+def parse_effect_request(body: object) -> tuple[str, str | None, bool]:
+    if (
+        not isinstance(body, dict)
+        or not {"operation_id", "idempotency_key"}.issubset(body)
+        or set(body) - {"operation_id", "idempotency_key", "drop_ack_once"}
+    ):
+        raise ValueError("invalid_request")
+    operation_id = body["operation_id"]
+    key = body["idempotency_key"]
+    drop_ack_once = body.get("drop_ack_once", False)
+    if (
+        not isinstance(operation_id, str)
+        or IDENTIFIER.fullmatch(operation_id) is None
+        or (
+            key is not None
+            and (not isinstance(key, str) or IDENTIFIER.fullmatch(key) is None)
+        )
+        or type(drop_ack_once) is not bool
+    ):
+        raise ValueError("invalid_identifier")
+    return operation_id, key, drop_ack_once
+
+
 class AuditProvider(HTTPServer):
     def __init__(self, port: int, audit_path: Path) -> None:
         super().__init__(("127.0.0.1", port), ProviderHandler)
@@ -28,6 +52,9 @@ class AuditProvider(HTTPServer):
         self.commits: list[dict[str, str | None]] = []
         self.by_key: dict[str, dict[str, str | None]] = {}
         self.replays = 0
+        self.invocations = 0
+        self.lost_acknowledgments = 0
+        self.lost_acknowledgment_dropped = False
         if audit_path.exists():
             for line in audit_path.read_text(encoding="utf-8").splitlines():
                 record = json.loads(line)
@@ -61,6 +88,29 @@ class AuditProvider(HTTPServer):
             self.by_key[key] = record
         return HTTPStatus.OK, {"effect_id": record["effect_id"], "committed": True}
 
+    def invoke(
+        self, operation_id: str, key: str | None, *, drop_ack_once: bool = False
+    ) -> tuple[int, dict[str, Any], bool]:
+        """Commit or replay an effect and report whether this response is lost.
+
+        The deterministic lost-ack control is confined to this loopback test
+        fixture. A dropped response is selected only after an effect commit,
+        and only once for that operation ID. Repeating a safe key therefore
+        exercises provider idempotency without inventing a successful ACK.
+        """
+        self.invocations += 1
+        status, response = self.commit(operation_id, key)
+        should_drop_ack = (
+            status == HTTPStatus.OK
+            and response.get("committed") is True
+            and drop_ack_once
+            and not self.lost_acknowledgment_dropped
+        )
+        if should_drop_ack:
+            self.lost_acknowledgment_dropped = True
+            self.lost_acknowledgments += 1
+        return status, response, should_drop_ack
+
     def snapshot(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for commit in self.commits:
@@ -73,6 +123,8 @@ class AuditProvider(HTTPServer):
                 count - 1 for count in counts.values() if count > 1
             ),
             "idempotent_replay_count": self.replays,
+            "provider_invocation_count": getattr(self, "invocations", 0),
+            "lost_ack_count": getattr(self, "lost_acknowledgments", 0),
             "commits": self.commits,
         }
 
@@ -104,25 +156,22 @@ class ProviderHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
             return
-        if not isinstance(body, dict) or set(body) != {
-            "operation_id",
-            "idempotency_key",
-        }:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request"})
+        try:
+            operation_id, key, drop_ack_once = parse_effect_request(body)
+        except ValueError as error:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
-        operation_id = body["operation_id"]
-        key = body["idempotency_key"]
-        if (
-            not isinstance(operation_id, str)
-            or IDENTIFIER.fullmatch(operation_id) is None
-            or (
-                key is not None
-                and (not isinstance(key, str) or IDENTIFIER.fullmatch(key) is None)
-            )
-        ):
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_identifier"})
+        status, response, drop_response = self.server.invoke(
+            operation_id, key, drop_ack_once=drop_ack_once
+        )
+        if drop_response:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
             return
-        status, response = self.server.commit(operation_id, key)
         self._json(status, response)
 
     def _json(self, status: int, payload: dict[str, Any]) -> None:

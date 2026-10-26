@@ -185,7 +185,12 @@ class Worker:
                             active, return_when=asyncio.FIRST_COMPLETED
                         )
                         for task in done:
-                            task.result()
+                            try:
+                                task.result()
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception:
+                                _LOGGER.exception("worker assignment failed")
                         continue
                     try:
                         response = await self._claim(client)

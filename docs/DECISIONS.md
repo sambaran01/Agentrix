@@ -1267,7 +1267,9 @@ CI, and production-readiness verdicts.
 
 ### Status
 
-Implementation in progress. Real-process M6 acceptance is not yet established.
+Local technical acceptance passed on 2026-10-26. Release-security approval
+remains blocked by Chroma advisories, hosted CI is unverified, and production
+readiness is not assessed.
 
 ### Context
 
@@ -1302,7 +1304,14 @@ enable remote effectful Python handlers or describe the cohorts as one workload.
 Redis improves wake-up latency only when reachable; it does not replace the
 claim poll or provide exactly-once execution. The effect cohort is an explicit
 simulated-provider test of supported idempotency semantics, not a claim about
-arbitrary external services. M6 technical acceptance still requires real
-Redis/PostgreSQL runs, the measured fault/restart experiment, baseline
-comparisons, and independent security and CI evidence. The existing Chroma
-release blocker and unverified hosted CI status remain separate.
+arbitrary external services. The local M6 report records three matched
+1,000-workflow profiles, live Redis/process fault evidence, sampled resources,
+provider commit counts, and limitations. Security and hosted CI gates remain
+separate from local technical acceptance.
+
+The M6.1 follow-up adds test-only correlation between a consumed stream ID and
+the claim sequence it wakes, plus a provider fixture that can commit and drop a
+configured acknowledgment before an idempotent replay. M6.2 verified these
+paths against disposable Redis and PostgreSQL. The publisher's capacity-one
+queue drops excess wake hints without blocking; correctness still comes from
+PostgreSQL polling and fenced claims. See `docs/M6_DISTRIBUTED_ACCEPTANCE.md`.

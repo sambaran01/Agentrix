@@ -487,6 +487,8 @@ fn register_test_support_handlers(
     #[serde(deny_unknown_fields)]
     struct ProviderEffectInput {
         delay_after_commit_ms: u64,
+        #[serde(default)]
+        drop_ack_once: bool,
     }
 
     handlers.register_with_context::<ProviderEffectInput, Value, _, _>(
@@ -511,6 +513,7 @@ fn register_test_support_handlers(
                 .json(&serde_json::json!({
                     "operation_id": operation_id,
                     "idempotency_key": operation_id,
+                    "drop_ack_once": input.drop_ack_once,
                 }))
                 .send()
                 .await;

@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import sys
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -17,7 +18,14 @@ from benchmarks.distributed.run_stress import (  # noqa: E402
     SampleResult,
     _all_invariants_passed,
     _build_metrics,
+    _parse_redis_client_count,
+    _read_resp,
+    _stop_m62_redis_container,
     _submission_notifier,
+    _wait_for_post_outage_attempt,
+    _wait_for_running_attempt,
+    parse_args,
+    summarize_redis_samples,
     validate_redis_url,
 )
 from benchmarks.distributed.workers import (  # noqa: E402
@@ -114,6 +122,44 @@ def test_fault_trigger_waits_for_all_batch_submissions() -> None:
     assert not event.is_set()
     submitted()
     assert event.is_set()
+
+
+def test_running_attempt_probe_preserves_schema_scoped_database_url(
+    monkeypatch: object,
+) -> None:
+    import benchmarks.distributed.run_stress as run_stress
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class Connection:
+        def __enter__(self) -> Connection:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, query: str, params: tuple[object, ...] = ()) -> object:
+            calls.append((query, params))
+            if query.lstrip().startswith("SELECT id::text"):
+                return SimpleNamespace(fetchone=lambda: ("attempt-1",))
+            return SimpleNamespace(fetchone=lambda: None)
+
+    connect_kwargs: dict[str, object] = {}
+
+    def connect(_database_url: str, **kwargs: object) -> Connection:
+        connect_kwargs.update(kwargs)
+        return Connection()
+
+    monkeypatch.setattr(run_stress.psycopg, "connect", connect)  # type: ignore[attr-defined]
+
+    attempt_id = _wait_for_running_attempt(
+        "postgresql://localhost/agentrix_test?options=-c+search_path%3Dtest_schema",
+        None,
+    )
+
+    assert attempt_id == "attempt-1"
+    assert "options" not in connect_kwargs
+    assert calls[0][0] == "SET statement_timeout = '1s'"
 
 
 def test_stress_workloads_are_deterministic_and_cover_required_classes() -> None:
@@ -237,6 +283,192 @@ def test_redis_benchmark_target_is_loopback_only() -> None:
         except ValueError:
             continue
         raise AssertionError(f"unsafe Redis benchmark URL accepted: {url}")
+
+
+def test_empty_redis_environment_value_disables_redis_for_polling_profile(
+    monkeypatch: object,
+) -> None:
+    monkeypatch.setenv(  # type: ignore[attr-defined]
+        "AGENTRIX_DURABLE_TEST_DATABASE_URL", "postgresql://127.0.0.1/agentrix_test"
+    )
+    monkeypatch.setenv("AGENTRIX_REDIS_URL", "")  # type: ignore[attr-defined]
+
+    args = parse_args(["--workflows", "1"])
+
+    assert args.redis_url is None
+
+
+def test_redis_outage_only_targets_verified_m62_disposable_container(
+    monkeypatch: object,
+) -> None:
+    calls: list[list[str]] = []
+    container_name = "agentrix-m62-redis-" + "b" * 32
+    label = "b" * 32
+
+    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"/{container_name}|{label}",
+            stderr="",
+        )
+
+    monkeypatch.setattr(  # type: ignore[attr-defined]
+        "benchmarks.distributed.run_stress.subprocess.run", fake_run
+    )
+
+    try:
+        _stop_m62_redis_container("unrelated-container")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Redis outage accepted a non-M6 disposable container")
+
+    assert calls == []
+    _stop_m62_redis_container(container_name)
+    assert len(calls) == 2
+    assert calls[0][1] == "inspect"
+    assert calls[1][1:4] == ["stop", "--time", "5"]
+
+    calls.clear()
+    label = "c" * 32
+    try:
+        _stop_m62_redis_container(container_name)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("Redis outage accepted a mismatched container label")
+    assert len(calls) == 1
+
+
+def test_redis_outage_requires_explicit_required_redis_mode(
+    monkeypatch: object,
+) -> None:
+    monkeypatch.setenv(  # type: ignore[attr-defined]
+        "AGENTRIX_DURABLE_TEST_DATABASE_URL", "postgresql://127.0.0.1/agentrix_test"
+    )
+    arguments = [
+        "--workflows",
+        "2",
+        "--redis-url",
+        "redis://127.0.0.1:6379/0",
+        "--redis-outage-after",
+        "1",
+    ]
+    try:
+        parse_args(arguments)
+    except SystemExit as error:
+        assert error.code == 2
+    else:
+        raise AssertionError("Redis outage accepted a run without --require-redis")
+
+    args = parse_args([*arguments, "--require-redis"])
+    assert args.redis_outage_after == 1
+
+
+def test_post_outage_fallback_requires_persisted_worker_attempt(
+    monkeypatch: object,
+) -> None:
+    import benchmarks.distributed.run_stress as run_stress
+
+    outage_started_at = datetime.now(UTC)
+    row = ("attempt-1", "workflow-1", "worker-1", 3, outage_started_at)
+    queries: list[tuple[str, tuple[object, ...]]] = []
+
+    class Connection:
+        def __enter__(self) -> Connection:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, query: str, params: tuple[object, ...] = ()) -> object:
+            queries.append((query, params))
+            if query.lstrip().startswith("SELECT clock_timestamp"):
+                return SimpleNamespace(fetchone=lambda: (outage_started_at,))
+            if "FROM workflow_step_attempts" in query:
+                return SimpleNamespace(fetchone=lambda: row)
+            return SimpleNamespace(fetchone=lambda: None)
+
+    def connect(_database_url: str, **_kwargs: object) -> Connection:
+        return Connection()
+
+    monkeypatch.setattr(run_stress.psycopg, "connect", connect)  # type: ignore[attr-defined]
+
+    evidence = _wait_for_post_outage_attempt(
+        "postgresql://localhost/test", {"worker-1"}
+    )
+
+    assert evidence["attempt_id"] == "attempt-1"
+    assert evidence["workflow_run_id"] == "workflow-1"
+    assert evidence["worker_id"] == "worker-1"
+    assert evidence["fencing_token"] == 3
+    assert queries[2][1] == (outage_started_at,)
+    assert "started_at >= %s" in queries[2][0]
+
+
+def test_redis_resp2_parser_reads_expected_scalar_and_array_types() -> None:
+    assert _read_resp(BytesIO(b"+PONG\r\n")) == "PONG"
+    assert _read_resp(BytesIO(b":17\r\n")) == 17
+    assert _read_resp(BytesIO(b"$3\r\nabc\r\n")) == b"abc"
+    assert _read_resp(BytesIO(b"*-1\r\n")) is None
+    assert _read_resp(BytesIO(b"*2\r\n:2\r\n$1\r\nx\r\n")) == [2, b"x"]
+
+
+def test_redis_resp2_parser_rejects_oversized_bulk_response() -> None:
+    try:
+        _read_resp(BytesIO(b"$1048577\r\n"))
+    except RuntimeError as error:
+        assert "limit" in str(error)
+    else:
+        raise AssertionError("unbounded Redis bulk response was accepted")
+
+
+def test_redis_resp2_parser_rejects_oversized_response_line() -> None:
+    try:
+        _read_resp(BytesIO(b"+" + b"x" * (64 * 1024 + 1) + b"\r\n"))
+    except RuntimeError as error:
+        assert "oversized" in str(error)
+    else:
+        raise AssertionError("unbounded Redis response line was accepted")
+
+
+def test_redis_usage_summary_reports_partial_measurement_and_scope() -> None:
+    report = summarize_redis_samples(
+        [(1.0, 3, 10), (1.25, 5, 14), (1.5, 4, 12)], collection_errors=1
+    )
+
+    assert report["status"] == "partial"
+    assert report["sample_count"] == 3
+    assert report["collection_errors"] == 1
+    assert report["connected_clients"] == {
+        "unit": "clients",
+        "includes_harness_sampler_connection": True,
+        "initial": 3,
+        "peak": 5,
+        "final": 4,
+    }
+    assert report["wake_stream_length"]["initial"] == 10
+    assert report["wake_stream_length"]["peak"] == 14
+    assert report["wake_stream_length"]["final"] == 12
+    assert report["wake_stream_length"]["delta"] == 2
+    assert "server-wide" in report["scope"]
+
+
+def test_redis_usage_summary_marks_missing_samples_unavailable() -> None:
+    report = summarize_redis_samples([], collection_errors=2)
+
+    assert report["status"] == "unavailable"
+    assert report["sample_count"] == 0
+    assert report["collection_errors"] == 2
+    assert report["connected_clients"] is None
+    assert report["wake_stream_length"] is None
+
+
+def test_redis_info_client_count_is_parsed_from_clients_section() -> None:
+    info = b"# Clients\r\nconnected_clients:12\r\nblocked_clients:0\r\n"
+
+    assert _parse_redis_client_count(info) == 12
 
 
 def test_throughput_uses_total_measurement_window_not_longest_sample() -> None:

@@ -92,4 +92,18 @@ mod tests {
         }
         task.abort();
     }
+
+    #[test]
+    fn full_wake_queue_drops_extra_notifications_without_blocking() {
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let publisher = RedisWakePublisher(sender);
+
+        publisher.notify();
+        assert_eq!(publisher.0.capacity(), 0);
+
+        publisher.notify();
+        assert_eq!(publisher.0.capacity(), 0);
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+    }
 }

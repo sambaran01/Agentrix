@@ -12,8 +12,10 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid4
 
@@ -78,6 +80,11 @@ PYTHON_HANDLER_IDS = (
 )
 RETRY_HANDLER_TIMEOUT_SECONDS = 4
 WORKFLOW_WAIT_TIMEOUT_SECONDS = 90
+REDIS_WAKE_STREAM = "agentrix:work:wake:v1"
+REDIS_MAX_RESPONSE_LINE_BYTES = 64 * 1024
+REDIS_MAX_BULK_RESPONSE_BYTES = 64 * 1024
+REDIS_MAX_ARRAY_LENGTH = 16
+REDIS_MAX_RESPONSE_NESTING = 2
 
 
 @dataclass(frozen=True)
@@ -289,7 +296,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--redis-url",
-        default=os.environ.get("AGENTRIX_REDIS_URL"),
+        default=os.environ.get("AGENTRIX_REDIS_URL") or None,
         help="isolated loopback Redis URL; defaults to AGENTRIX_REDIS_URL",
     )
     parser.add_argument(
@@ -319,6 +326,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "crash the first Python worker during its in-flight attempt "
             "after this many submissions"
+        ),
+    )
+    parser.add_argument(
+        "--redis-outage-after",
+        type=int,
+        help=(
+            "stop wrapper-owned disposable Redis at the next workflow-batch "
+            "boundary after this measured submission threshold"
         ),
     )
     parser.add_argument("--command-timeout-seconds", type=int, default=1800)
@@ -377,7 +392,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("at least two and at most 64 Rust and Python workers are required")
     if not 1 <= args.worker_concurrency <= 64:
         parser.error("--worker-concurrency must be between 1 and 64")
-    for name in ("restart_coordinator_after", "crash_python_worker_after"):
+    for name in (
+        "restart_coordinator_after",
+        "crash_python_worker_after",
+        "redis_outage_after",
+    ):
         value = getattr(args, name)
         if value is not None and value < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -400,6 +419,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(str(error))
     elif args.require_redis:
         parser.error("--require-redis requires --redis-url or AGENTRIX_REDIS_URL")
+    if args.redis_outage_after is not None and args.redis_url is None:
+        parser.error("--redis-outage-after requires a configured Redis URL")
+    if args.redis_outage_after is not None and not args.require_redis:
+        parser.error("--redis-outage-after requires --require-redis")
     return args
 
 
@@ -422,48 +445,337 @@ def validate_redis_url(redis_url: str) -> tuple[str, int]:
     return host, port
 
 
-def _preflight_redis(redis_url: str, address: tuple[str, int]) -> None:
-    parsed = urlsplit(redis_url)
+def _read_resp_line(reader: BinaryIO) -> bytes:
+    line = reader.readline(REDIS_MAX_RESPONSE_LINE_BYTES + 3)
+    if len(line) > REDIS_MAX_RESPONSE_LINE_BYTES + 2 or not line.endswith(b"\r\n"):
+        raise RuntimeError("invalid or oversized Redis response line")
+    return line[:-2]
 
-    def command(connection: socket.socket, *parts: str) -> bytes:
+
+def _read_resp(reader: BinaryIO, depth: int = 0) -> Any:
+    if depth > REDIS_MAX_RESPONSE_NESTING:
+        raise RuntimeError("Redis response nesting exceeds limit")
+    prefix = reader.read(1)
+    if prefix in {b"+", b"-"}:
+        payload = _read_resp_line(reader)
+        if prefix == b"-":
+            raise RuntimeError("Redis command rejected")
+        return payload.decode("utf-8", errors="replace")
+    if prefix == b":":
+        return int(_read_resp_line(reader))
+    if prefix == b"$":
+        length = int(_read_resp_line(reader))
+        if length == -1:
+            return None
+        if length < -1:
+            raise RuntimeError("invalid Redis bulk response length")
+        if length > REDIS_MAX_BULK_RESPONSE_BYTES:
+            raise RuntimeError("Redis bulk response exceeds limit")
+        payload = reader.read(length)
+        if len(payload) != length or reader.read(2) != b"\r\n":
+            raise RuntimeError("invalid Redis bulk response")
+        return payload
+    if prefix == b"*":
+        length = int(_read_resp_line(reader))
+        if length == -1:
+            return None
+        if length < -1:
+            raise RuntimeError("invalid Redis array response length")
+        if length > REDIS_MAX_ARRAY_LENGTH:
+            raise RuntimeError("Redis array response exceeds limit")
+        return [_read_resp(reader, depth + 1) for _ in range(length)]
+    raise RuntimeError("unsupported Redis response")
+
+
+class _RedisWireConnection:
+    """Small RESP2 client for bounded local benchmark probes."""
+
+    def __init__(self, redis_url: str, address: tuple[str, int]) -> None:
+        parsed = urlsplit(redis_url)
+        self.socket = socket.create_connection(address, timeout=2)
+        self.socket.settimeout(2)
+        self.reader = self.socket.makefile("rb")
+        try:
+            if parsed.username is not None or parsed.password is not None:
+                username = unquote(parsed.username or "")
+                password = unquote(parsed.password or "")
+                auth = ("AUTH", username, password) if username else ("AUTH", password)
+                if self.command(*auth) != "OK":
+                    raise RuntimeError("Redis authentication failed")
+            database = parsed.path.strip("/")
+            if database and self.command("SELECT", database) != "OK":
+                raise RuntimeError("Redis database selection failed")
+        except Exception:
+            self.close()
+            raise
+
+    def command(self, *parts: str) -> Any:
         encoded = [part.encode("utf-8") for part in parts]
         request = b"*" + str(len(encoded)).encode() + b"\r\n"
         request += b"".join(
             b"$" + str(len(part)).encode() + b"\r\n" + part + b"\r\n"
             for part in encoded
         )
-        connection.sendall(request)
-        return connection.recv(4096).split(b"\r\n", 1)[0]
+        self.socket.sendall(request)
+        return _read_resp(self.reader)
 
+    def close(self) -> None:
+        self.reader.close()
+        self.socket.close()
+
+
+def _preflight_redis(redis_url: str, address: tuple[str, int]) -> None:
+    connection: _RedisWireConnection | None = None
     try:
-        with socket.create_connection(address, timeout=2) as connection:
-            connection.settimeout(2)
-            if parsed.password is not None:
-                password = unquote(parsed.password)
-                username = unquote(parsed.username or "")
-                auth = ("AUTH", username, password) if username else ("AUTH", password)
-                if command(connection, *auth) != b"+OK":
-                    raise RuntimeError
-            database = parsed.path.strip("/")
-            if database and command(connection, "SELECT", database) != b"+OK":
-                raise RuntimeError
-            if command(connection, "PING") != b"+PONG":
-                raise RuntimeError
-    except (OSError, RuntimeError):
+        connection = _RedisWireConnection(redis_url, address)
+        if connection.command("PING") != "PONG":
+            raise RuntimeError("Redis PING failed")
+    except (OSError, RuntimeError, ValueError):
         raise RuntimeError(
             "configured loopback Redis did not pass the bounded PING preflight"
         ) from None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _stop_m62_redis_container(container_name: str) -> None:
+    match = re.fullmatch(r"agentrix-m62-redis-([a-f0-9]{32})", container_name)
+    if match is None:
+        raise ValueError("Redis outage requires the wrapper-owned disposable container")
+    ownership = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            '{{.Name}}|{{index .Config.Labels "com.agentrix.m62-run"}}',
+            container_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    observed_name, separator, observed_label = ownership.stdout.strip().partition("|")
+    if (
+        ownership.returncode != 0
+        or separator != "|"
+        or observed_name.lstrip("/") != container_name
+        or observed_label != match.group(1)
+    ):
+        raise RuntimeError(
+            "Redis outage refused: disposable container ownership was not verified"
+        )
+    stopped = subprocess.run(
+        ["docker", "stop", "--time", "5", container_name],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if stopped.returncode != 0:
+        raise RuntimeError(
+            "Redis outage could not stop the verified disposable container"
+        )
+
+
+def _wait_for_redis_unavailable(
+    redis_url: str, address: tuple[str, int], timeout_seconds: float = 15
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            _preflight_redis(redis_url, address)
+        except RuntimeError:
+            return
+        time.sleep(0.1)
+    raise TimeoutError(
+        "Redis continued to answer PING after its disposable container stopped"
+    )
+
+
+def _wait_for_post_outage_attempt(
+    database_url: str,
+    expected_worker_ids: set[str],
+    timeout_seconds: float = 30,
+) -> dict[str, str | int]:
+    deadline = time.monotonic() + timeout_seconds
+    query = """
+        SELECT id::text, workflow_run_id::text, worker_id::text,
+               fencing_token, started_at
+        FROM workflow_step_attempts
+        WHERE started_at >= %s
+        ORDER BY started_at
+        LIMIT 1
+    """
+    with psycopg.connect(
+        database_url,
+        connect_timeout=3,
+        autocommit=True,
+    ) as connection:
+        connection.execute("SET statement_timeout = '1s'")
+        outage_started_at = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+        while time.monotonic() < deadline:
+            row = connection.execute(query, (outage_started_at,)).fetchone()
+            if row is not None:
+                attempt_id, workflow_run_id, worker_id, fence, started_at = row
+                if worker_id not in expected_worker_ids:
+                    raise RuntimeError(
+                        "post-outage PostgreSQL attempt has unexpected "
+                        "worker attribution"
+                    )
+                return {
+                    "attempt_id": str(attempt_id),
+                    "workflow_run_id": str(workflow_run_id),
+                    "worker_id": str(worker_id),
+                    "fencing_token": int(fence),
+                    "started_at_utc": started_at.isoformat(),
+                    "outage_started_at_utc": outage_started_at.isoformat(),
+                }
+            time.sleep(0.05)
+    raise TimeoutError(
+        "no PostgreSQL attempt was persisted while Redis was verified unavailable"
+    )
+
+
+def _parse_redis_client_count(info: bytes) -> int:
+    for line in info.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("connected_clients:"):
+            return int(line.partition(":")[2])
+    raise RuntimeError("Redis INFO response omitted connected_clients")
+
+
+def summarize_redis_samples(
+    samples: list[tuple[float, int, int]], collection_errors: int
+) -> dict[str, Any]:
+    if not samples:
+        return {
+            "status": "unavailable",
+            "reason": "No Redis usage samples were collected.",
+            "sample_count": 0,
+            "collection_errors": collection_errors,
+            "connected_clients": None,
+            "wake_stream_length": None,
+        }
+    clients = [sample[1] for sample in samples]
+    stream_lengths = [sample[2] for sample in samples]
+    return {
+        "status": "measured" if collection_errors == 0 else "partial",
+        "sample_count": len(samples),
+        "sample_interval_seconds": samples[1][0] - samples[0][0]
+        if len(samples) > 1
+        else None,
+        "collection_errors": collection_errors,
+        "connected_clients": {
+            "unit": "clients",
+            "includes_harness_sampler_connection": True,
+            "initial": clients[0],
+            "peak": max(clients),
+            "final": clients[-1],
+        },
+        "wake_stream_length": {
+            "stream": REDIS_WAKE_STREAM,
+            "unit": "entries",
+            "initial": stream_lengths[0],
+            "peak": max(stream_lengths),
+            "final": stream_lengths[-1],
+            "delta": stream_lengths[-1] - stream_lengths[0],
+        },
+        "scope": (
+            "Redis INFO connected_clients is server-wide. Use a dedicated Redis "
+            "instance to attribute counts to this run."
+        ),
+    }
+
+
+class RedisMetricsSampler:
+    """Sample connection count and wake stream length on one bounded connection."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        address: tuple[str, int],
+        interval_seconds: float = 0.25,
+    ) -> None:
+        self.redis_url = redis_url
+        self.address = address
+        self.interval_seconds = interval_seconds
+        self.stop_event = threading.Event()
+        self.ready_event = threading.Event()
+        self.samples: list[tuple[float, int, int]] = []
+        self.errors = 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+        self.ready_event.wait(timeout=3)
+
+    def stop(self) -> dict[str, Any]:
+        self.stop_event.set()
+        self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            return {
+                "status": "unavailable",
+                "reason": "Redis metrics sampler did not stop within 5 seconds.",
+                "sample_count": len(self.samples),
+                "collection_errors": self.errors,
+            }
+        return summarize_redis_samples(self.samples, self.errors)
+
+    def _run(self) -> None:
+        connection: _RedisWireConnection | None = None
+        while not self.stop_event.is_set():
+            try:
+                if connection is None:
+                    connection = _RedisWireConnection(self.redis_url, self.address)
+                info = connection.command("INFO", "clients")
+                stream_length = connection.command("XLEN", REDIS_WAKE_STREAM)
+                if not isinstance(info, bytes) or not isinstance(stream_length, int):
+                    raise RuntimeError("Redis metrics response had an unexpected type")
+                self.samples.append(
+                    (
+                        time.monotonic(),
+                        _parse_redis_client_count(info),
+                        stream_length,
+                    )
+                )
+            except (OSError, RuntimeError, ValueError):
+                self.errors += 1
+                if connection is not None:
+                    connection.close()
+                    connection = None
+            finally:
+                self.ready_event.set()
+            self.stop_event.wait(
+                max(self.interval_seconds, 1.0)
+                if connection is None
+                else self.interval_seconds
+            )
+        if connection is not None:
+            connection.close()
 
 
 async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
     database_url = str(args.database_url)
     _require_pgvector(database_url)
     redis_address = None
+    redis_container_name: str | None = None
     if args.redis_url is not None:
         redis_address = validate_redis_url(args.redis_url)
         _preflight_redis(args.redis_url, redis_address)
     elif args.require_redis:
         raise ValueError("Redis is required for this M6 run")
+    if args.redis_outage_after is not None:
+        redis_container_name = os.environ.get("AGENTRIX_M62_REDIS_CONTAINER")
+        if (
+            args.redis_url is None
+            or redis_container_name is None
+            or re.fullmatch(r"agentrix-m62-redis-[a-f0-9]{32}", redis_container_name)
+            is None
+        ):
+            raise ValueError(
+                "Redis outage requires a wrapper-owned disposable Redis container"
+            )
     coordinator_binary = (
         args.otel_coordinator_binary if args.otlp else args.coordinator_binary
     )
@@ -488,6 +800,13 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
     process_roles: list[tuple[str, Process]] = []
     fault_events: list[dict[str, Any]] = []
     receiver: Any | None = None
+    redis_sampler: RedisMetricsSampler | None = None
+    redis_usage: dict[str, Any] = {
+        "status": "not_configured",
+        "reason": "Redis wake hints are disabled for this run.",
+        "connected_clients": None,
+        "wake_stream_length": None,
+    }
     output_path = Path(args.output)
     if not output_path.is_absolute():
         output_path = ROOT / output_path
@@ -654,6 +973,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             resource_sampler = ProcessResourceSampler(process_roles)
             connection_sampler.start()
             resource_sampler.start()
+            if args.redis_url is not None and redis_address is not None:
+                redis_sampler = RedisMetricsSampler(args.redis_url, redis_address)
+                redis_sampler.start()
             measurement_started = time.perf_counter()
             deadline = (
                 measurement_started + args.duration_seconds
@@ -664,6 +986,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             measured_target = args.workflows
             coordinator_restarted = False
             python_worker_crashed = False
+            redis_outage_injected = False
             while True:
                 if deadline is None and next_sample_index >= measured_target:
                     break
@@ -694,6 +1017,11 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                     args.crash_python_worker_after is not None
                     and not python_worker_crashed
                     and next_sample_index >= args.crash_python_worker_after
+                )
+                inject_redis_outage = (
+                    args.redis_outage_after is not None
+                    and not redis_outage_injected
+                    and next_sample_index >= args.redis_outage_after
                 )
                 submissions_complete = asyncio.Event()
                 mark_submitted = _submission_notifier(batch_size, submissions_complete)
@@ -729,6 +1057,24 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     )
                     python_worker_crashed = True
+                if inject_redis_outage:
+                    assert redis_container_name is not None
+                    assert args.redis_url is not None
+                    assert redis_address is not None
+                    fault_tasks.append(
+                        asyncio.create_task(
+                            _inject_redis_outage_after_submission(
+                                submissions_complete,
+                                next_sample_index + batch_size,
+                                redis_container_name,
+                                args.redis_url,
+                                redis_address,
+                                scoped_url,
+                                {str(worker_id) for worker_id in worker_ids},
+                            )
+                        )
+                    )
+                    redis_outage_injected = True
                 batch = await asyncio.gather(
                     *(
                         _run_sample(
@@ -736,7 +1082,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                             workload=WORKLOADS[index % len(WORKLOADS)],
                             sample_index=index,
                             on_submitted=mark_submitted if fault_tasks else None,
-                            tolerate_coordinator_outage=bool(fault_tasks),
+                            tolerate_coordinator_outage=inject_coordinator,
                         )
                         for index in indices
                     )
@@ -752,6 +1098,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             measurement_ended = time.perf_counter()
             connection_metrics = connection_sampler.stop()
             sampled_resources = resource_sampler.stop()
+            if redis_sampler is not None:
+                redis_usage = redis_sampler.stop()
+                redis_sampler = None
             process_after = _process_snapshot(process_roles)
             storage_after = _storage_snapshot(scoped_url)
 
@@ -795,7 +1144,17 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             for value in (
                 args.restart_coordinator_after,
                 args.crash_python_worker_after,
+                args.redis_outage_after,
             )
+        )
+        redis_measurement_valid = (
+            not args.require_redis or redis_usage.get("sample_count", 0) > 0
+        )
+        redis_outage_evidence_valid = args.redis_outage_after is None or any(
+            event.get("type") == "redis_outage"
+            and event.get("redis_ping_unavailable_verified") is True
+            and event.get("postgres_claim_after_outage") is not None
+            for event in fault_events
         )
         report = {
             "schema_version": "agentrix-distributed-stress/v1",
@@ -805,6 +1164,8 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 if failures == 0
                 and _all_invariants_passed(violations)
                 and len(fault_events) == requested_faults
+                and redis_measurement_valid
+                and redis_outage_evidence_valid
                 else "failed"
             ),
             "seed": SEED,
@@ -842,7 +1203,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 "preflight": "passed" if redis_address is not None else "not_run",
                 "host": None if redis_address is None else redis_address[0],
                 "port": None if redis_address is None else redis_address[1],
+                "hint_consumption": "not_observed_by_load_harness",
             },
+            "redis_usage": redis_usage,
             "fault_events": fault_events,
             "fault_schedule": {
                 "restart_coordinator_after_submissions": (
@@ -851,6 +1214,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 "crash_python_worker_after_submissions": (
                     args.crash_python_worker_after
                 ),
+                "redis_outage_after_submissions": args.redis_outage_after,
                 "requested_fault_count": requested_faults,
                 "observed_fault_count": len(fault_events),
             },
@@ -921,6 +1285,8 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
         _preserve_failure_logs(processes, output_path)
         raise
     finally:
+        if redis_sampler is not None:
+            redis_sampler.stop()
         for process in reversed(processes):
             process.stop()
         if receiver is not None:
@@ -942,6 +1308,38 @@ def _submission_notifier(expected: int, event: asyncio.Event) -> Callable[[], No
     return mark
 
 
+async def _inject_redis_outage_after_submission(
+    submissions_complete: asyncio.Event,
+    submitted_workflow_count: int,
+    container_name: str,
+    redis_url: str,
+    redis_address: tuple[str, int],
+    database_url: str,
+    expected_worker_ids: set[str],
+) -> dict[str, Any]:
+    await asyncio.wait_for(submissions_complete.wait(), timeout=30)
+    await asyncio.to_thread(_stop_m62_redis_container, container_name)
+    await asyncio.to_thread(
+        _wait_for_redis_unavailable,
+        redis_url,
+        redis_address,
+    )
+    post_outage_attempt = await asyncio.to_thread(
+        _wait_for_post_outage_attempt,
+        database_url,
+        expected_worker_ids,
+    )
+    return {
+        "type": "redis_outage",
+        "trigger": "submitted_batch",
+        "submitted_workflow_count": submitted_workflow_count,
+        "container_ownership_verified": True,
+        "redis_ping_unavailable_verified": True,
+        "postgres_claim_after_outage": post_outage_attempt,
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+    }
+
+
 def _wait_for_running_attempt(database_url: str, worker_id: UUID | None) -> str:
     deadline = time.monotonic() + 30
     query = """
@@ -956,8 +1354,8 @@ def _wait_for_running_attempt(database_url: str, worker_id: UUID | None) -> str:
         database_url,
         connect_timeout=3,
         autocommit=True,
-        options="-c statement_timeout=1000",
     ) as connection:
+        connection.execute("SET statement_timeout = '1s'")
         while time.monotonic() < deadline:
             row = connection.execute(
                 query, (str(worker_id) if worker_id else None,) * 2

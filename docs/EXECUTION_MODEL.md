@@ -305,6 +305,11 @@ of handler/reconciler declarations.
 
 No universal exactly-once claim.
 
+The M6 worker records Redis hint consumption separately from the authenticated
+claim it schedules. This is test observability only: Redis content still cannot
+assign a task, and the coordinator validates claim ownership and fencing in
+PostgreSQL.
+
 ## M3.5 Python durable client boundary
 
 The optional `agentrix[durable]` client submits JSON workflow definitions to
