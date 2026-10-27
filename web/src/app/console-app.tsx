@@ -102,7 +102,7 @@ const CONSOLE_NAVIGATION: NavigationEntry[] = [
   // Simulation is currently launched from the existing workflow authoring surface.
   { label: "Simulation Lab", to: "/workflows/new", icon: FlaskConical, active: (path) => path === "/workflows/new" },
   // Persisted traces are inspected from each workflow's detail route.
-  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => /^\/workflows\/[^/]+$/.test(path) || (path === "/workflows" && new URLSearchParams(search).get("tab") === "traces") },
+  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => (path !== "/workflows/new" && /^\/workflows\/[^/]+$/.test(path)) || (path === "/workflows" && new URLSearchParams(search).get("tab") === "traces") },
   { label: "Replay", to: "/replays/compare", icon: History, active: (path) => path.startsWith("/replays") },
   { label: "Evaluations", to: "/evaluations", icon: ShieldCheck, active: (path) => path.startsWith("/evaluations") },
   { label: "Workers & Infra", to: "/workers", icon: Server, active: (path) => path.startsWith("/workers") },

@@ -55,6 +55,14 @@ describe("ConsoleShell search", () => {
     expect(screen.getByRole("link", { name: "Workflows" })).not.toHaveAttribute("aria-current", "page");
   });
 
+  it("marks only Simulation Lab active on the workflow creation route", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/workflows/new"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+
+    expect(screen.getByRole("link", { name: "Simulation Lab" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Traces" })).not.toHaveAttribute("aria-current", "page");
+  });
+
   it("keeps expanded service details inside the sidebar and exposes operator identity without a fake menu", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     render(<QueryClientProvider client={client}><MemoryRouter><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
