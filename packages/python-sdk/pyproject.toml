@@ -16,6 +16,7 @@ otel = [
 langchain = ["langchain-core>=1.6,<2"]
 langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.6,<2"]
 openai = ["openai>=3.0,<4"]
+ollama = ["httpx>=0.28,<1"]
 chroma = ["chromadb>=1.5,<2"]
 qdrant = ["qdrant-client>=1.19,<2"]
 pgvector = ["pgvector>=0.5,<1", "psycopg[binary]>=3.3,<4"]
@@ -25,6 +26,7 @@ rag = [
     "pgvector>=0.5,<1",
     "psycopg[binary]>=3.3,<4",
 ]
+studio = ["fastapi>=0.115,<1", "httpx>=0.28,<1", "uvicorn>=0.30,<1"]
 
 [project.scripts]
 agentrix = "agentrix.cli:main"

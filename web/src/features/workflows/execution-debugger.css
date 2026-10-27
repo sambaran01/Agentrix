@@ -1,0 +1,217 @@
+.wf-debugger {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.wf-debugger__toolbar {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1.25rem;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: 0.85rem;
+  background: var(--surface, #fff);
+}
+
+.wf-debugger__description {
+  max-width: 62rem;
+  margin: 0.25rem 0 0;
+  color: var(--muted, #5d6c65);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.wf-debugger__resizers {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 1rem;
+}
+
+.wf-debugger__resizers label {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--muted, #5d6c65);
+  font-size: 0.75rem;
+}
+
+.wf-debugger__resizers input {
+  width: 8rem;
+  accent-color: var(--accent, #166c54);
+}
+
+.wf-debugger__panels {
+  display: grid;
+  grid-template-columns: var(--wf-debugger-columns, minmax(15rem, 1fr) minmax(20rem, 1.5fr) minmax(18rem, 1fr));
+  align-items: start;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.wf-debugger__panel {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: 0.85rem;
+  background: var(--surface, #fff);
+}
+
+.wf-debugger__panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--border, #d7deda);
+}
+
+.wf-debugger__panel-heading h2 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.wf-debugger__panel-heading > span {
+  color: var(--muted, #5d6c65);
+  font-size: 0.75rem;
+  text-align: right;
+}
+
+.wf-debugger__panel > :not(.wf-debugger__panel-heading) {
+  margin-left: 0.85rem;
+  margin-right: 0.85rem;
+}
+
+.wf-debugger__panel > .wf-debugger__panel-heading + * {
+  margin-top: 0.85rem;
+}
+
+.wf-debugger__panel > :last-child {
+  margin-bottom: 0.85rem;
+}
+
+.wf-debugger__step-filter {
+  display: grid;
+  gap: 0.3rem;
+  margin-bottom: 0.6rem;
+  color: var(--muted, #5d6c65);
+  font-size: 0.8rem;
+}
+
+.wf-debugger__step-filter select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.wf-debugger__notice {
+  padding: 0.65rem 0.75rem;
+  border-left: 3px solid var(--warning, #b77b18);
+  background: var(--warning-surface, #fff8e9);
+  color: var(--text, #26342d);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.wf-debugger__muted {
+  color: var(--muted, #5d6c65);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.wf-debugger__step-facts {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.85rem;
+  font-size: 0.8rem;
+}
+
+.wf-debugger__step-facts > div {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, 0.7fr) minmax(0, 1.3fr);
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.wf-debugger__step-facts dt {
+  color: var(--muted, #5d6c65);
+}
+
+.wf-debugger__step-facts dd {
+  margin: 0;
+}
+
+.wf-debugger__step-facts code {
+  overflow-wrap: anywhere;
+}
+
+.wf-debugger__attempt-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
+  margin-top: 0.9rem;
+  padding: 0.6rem;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: 0.6rem;
+}
+
+.wf-debugger__attempt-picker legend {
+  padding: 0 0.25rem;
+  color: var(--muted, #5d6c65);
+  font-size: 0.75rem;
+}
+
+.wf-debugger__attempt-picker button[aria-pressed="true"] {
+  border-color: var(--accent, #166c54);
+  color: var(--accent, #166c54);
+}
+
+.wf-debugger .wf-execution-graph__viewport {
+  max-height: 35rem;
+}
+
+.wf-debugger .wf-timeline__scroll {
+  max-height: 35rem;
+}
+
+.wf-debugger .wf-panel {
+  min-width: 0;
+}
+
+.wf-debugger :focus-visible {
+  outline: 3px solid var(--focus, #2167c4);
+  outline-offset: 2px;
+}
+
+@media (max-width: 1200px) {
+  .wf-debugger__panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wf-debugger__panel--timeline {
+    order: 1;
+  }
+
+  .wf-debugger__panel--graph {
+    order: 2;
+  }
+
+  .wf-debugger__panel--inspector {
+    order: 3;
+  }
+}
+
+@media (max-width: 700px) {
+  .wf-debugger__toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .wf-debugger__resizers {
+    justify-content: space-between;
+  }
+
+  .wf-debugger__resizers input {
+    width: min(38vw, 9rem);
+  }
+}

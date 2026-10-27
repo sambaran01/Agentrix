@@ -287,8 +287,8 @@ class SimulationSession:
                 success=False,
                 started_ns=started_ns,
                 error_category=_tool_error_category(error),
-                fault_injected=isinstance(
-                    error, (ToolTimeoutError, SimulatedServiceError)
+                fault_injected=(
+                    isinstance(error, ToolExecutionError) and error.fault_injected
                 ),
             )
             raise
@@ -335,8 +335,8 @@ class SimulationSession:
                 success=False,
                 started_ns=started_ns,
                 error_category=_tool_error_category(error),
-                fault_injected=isinstance(
-                    error, (ToolTimeoutError, SimulatedServiceError)
+                fault_injected=(
+                    isinstance(error, ToolExecutionError) and error.fault_injected
                 ),
             )
             raise
@@ -507,8 +507,19 @@ class SimulationSession:
             error = ToolTimeoutError(
                 "Simulated tool timed out after execution; response was suppressed."
             )
+        elif behavior is FaultBehavior.INVALID_TOOL_CALL:
+            error = ToolExecutionError(
+                "The injected tool call was rejected before execution.",
+                code=ToolErrorCode.TOOL_REJECTED,
+            )
+        elif behavior is FaultBehavior.INVALID_TOOL_ARGUMENTS:
+            error = ToolExecutionError(
+                "Injected invalid tool arguments were rejected before execution.",
+                code=ToolErrorCode.INVALID_ARGUMENTS,
+            )
         else:
             error = SimulatedServiceError()
+        error.fault_injected = True
         self._record_error(
             name,
             invocation_id,
@@ -544,6 +555,8 @@ class SimulationSession:
         if behavior in (
             FaultBehavior.TIMEOUT_BEFORE_EXECUTION,
             FaultBehavior.ERROR_RESPONSE,
+            FaultBehavior.INVALID_TOOL_CALL,
+            FaultBehavior.INVALID_TOOL_ARGUMENTS,
         ):
             self._raise_scheduled_fault(behavior, name, invocation_id, attempt_id, key)
         context = ToolExecutionContext(
@@ -611,6 +624,8 @@ class SimulationSession:
         if behavior in (
             FaultBehavior.TIMEOUT_BEFORE_EXECUTION,
             FaultBehavior.ERROR_RESPONSE,
+            FaultBehavior.INVALID_TOOL_CALL,
+            FaultBehavior.INVALID_TOOL_ARGUMENTS,
         ):
             self._raise_scheduled_fault(behavior, name, invocation_id, attempt_id, key)
         context = ToolExecutionContext(

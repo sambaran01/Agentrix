@@ -146,6 +146,35 @@ def test_successful_recording_captures_read_only_tool_request_and_response(
     assert interaction.effect_ids == ()
 
 
+def test_tool_response_field_does_not_trigger_provider_metadata_schema(
+    tmp_path: Path,
+) -> None:
+    app = Agentrix(report_dir=tmp_path / "runs", recording_dir=tmp_path / "recordings")
+    app.register_reference_tools()
+
+    async def agent(input_data: dict[str, object], context: ExecutionContext):
+        return await context.tools.call("lookup_order", order_id="123")
+
+    app.register_agent("test-agent", agent)
+    result = asyncio.run(app.run(make_scenario(), record=True))
+    assert result.recording_path is not None
+    recording_path = Path(result.recording_path)
+    payload = json.loads(recording_path.read_text(encoding="utf-8"))
+    assert payload["recording_schema_version"] == 1
+    payload["interactions"][0]["response"]["canonical_json"] = (
+        '{"provider_model_id":"tool-output"}'
+    )
+    recording_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    recording = read_recording(result.recording_id, tmp_path / "recordings")
+
+    assert recording.recording_schema_version == 1
+    assert recording.interactions[0].response is not None
+    assert recording.interactions[0].response.canonical_json == (
+        '{"provider_model_id":"tool-output"}'
+    )
+
+
 @pytest.mark.parametrize(
     ("behavior", "expected_outcome", "expected_effect_count"),
     [

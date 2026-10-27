@@ -73,6 +73,7 @@ class _ObservedInteraction:
     fault_metadata: tuple[str, ...] | None
     fault_seed: int | None
     fault_latency_ms: int | None
+    provider_metadata_present: bool
     invocation_id: str
     invocation_event_id: str
     request_arguments: CapturedPayload
@@ -153,6 +154,7 @@ class RecordingCapture:
                 fault_metadata=None,
                 fault_seed=None,
                 fault_latency_ms=None,
+                provider_metadata_present=False,
                 invocation_id=invocation_id,
                 invocation_event_id=invocation_event_id,
                 request_arguments=request,
@@ -220,6 +222,23 @@ class RecordingCapture:
                 if error is None
                 else getattr(error, "code", None)
             )
+            provider_request_id = (
+                self._safe_provider_request_id(
+                    getattr(error, "provider_request_id", None)
+                )
+                if interaction.boundary_type == "model"
+                else None
+            )
+            interaction.provider_metadata_present = (
+                interaction.boundary_type == "model"
+                and (
+                    (
+                        isinstance(response, Mapping)
+                        and response.get("provider_model_id") is not None
+                    )
+                    or provider_request_id is not None
+                )
+            )
             if outcome is None:
                 if fault_behavior == "timeout_before_execution":
                     outcome = RecordingOutcome.TIMEOUT_BEFORE_EXECUTION
@@ -266,6 +285,7 @@ class RecordingCapture:
                         if error is None
                         else getattr(error, "invocation_number", None)
                     ),
+                    provider_request_id=provider_request_id,
                 )
             interaction.outcome = outcome
             interaction.fault_behavior = fault_behavior
@@ -308,6 +328,23 @@ class RecordingCapture:
             or interaction.fault_latency_ms is not None
             for interaction in self._interactions.values()
         )
+        uses_provider_metadata_schema = any(
+            interaction.provider_metadata_present
+            for interaction in self._interactions.values()
+        )
+        uses_fault_schema_v5 = any(
+            interaction.fault_behavior
+            in {
+                "provider_unavailable",
+                "partial_provider_response",
+                "retry_exhaustion",
+                "context_overflow",
+                "invalid_tool_call",
+                "invalid_tool_arguments",
+            }
+            for interaction in self._interactions.values()
+        )
+        uses_extended_boundaries = uses_extended_boundaries or uses_fault_schema_v5
         records: list[RecordingInteraction] = []
         ordered_interactions = sorted(
             self._interactions.values(), key=lambda item: item.sequence
@@ -385,7 +422,11 @@ class RecordingCapture:
         )
         return Recording(
             recording_schema_version=(
-                3
+                5
+                if uses_fault_schema_v5
+                else 4
+                if uses_provider_metadata_schema
+                else 3
                 if uses_retrieval_fault_schema
                 else 2
                 if uses_extended_boundaries
@@ -426,6 +467,17 @@ class RecordingCapture:
             or interaction.operation not in (None, "call")
             for interaction in self._interactions.values()
         )
+
+    @staticmethod
+    def _safe_provider_request_id(value: object) -> str | None:
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > 256
+            or any(ord(character) < 32 for character in value)
+        ):
+            return None
+        return value
 
     def _capture_payload(self, value: object) -> CapturedPayload:
         byte_limit = min(

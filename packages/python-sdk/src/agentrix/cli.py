@@ -37,11 +37,58 @@ app = typer.Typer(
 )
 app.add_typer(durable_app, name="durable")
 app.add_typer(worker_app, name="worker")
+studio_app = typer.Typer(help="Run the optional loopback-only local Studio API.")
+app.add_typer(studio_app, name="studio")
 
 
 @app.callback()
 def main_callback() -> None:
     """Run local agent reliability checks."""
+
+
+@studio_app.command("serve")
+def studio_serve(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Loopback IP literal to bind (default 127.0.0.1)."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Local API port."),
+    ] = 8765,
+    scenarios_dir: Annotated[
+        Path,
+        typer.Option(
+            "--scenarios-dir", help="Trusted local directory scanned at startup."
+        ),
+    ] = Path("scenarios"),
+    allow_live_provider_calls: Annotated[
+        bool,
+        typer.Option(
+            "--allow-live-provider-calls",
+            help="Explicitly permit configured provider calls from Studio comparisons.",
+        ),
+    ] = False,
+) -> None:
+    """Start the bounded Python Studio API on loopback."""
+    try:
+        from agentrix.studio.server import run_studio_server
+
+        run_studio_server(
+            host=host,
+            port=port,
+            scenario_directory=scenarios_dir,
+            allow_live_provider_calls=allow_live_provider_calls,
+        )
+    except ImportError:
+        typer.echo("Install `agentrix[studio]` to run the local Studio API.", err=True)
+        raise typer.Exit(code=2) from None
+    except ValueError as error:
+        typer.echo(f"Invalid Studio server configuration: {error}", err=True)
+        raise typer.Exit(code=2) from None
+    except RuntimeError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from None
 
 
 @app.command()

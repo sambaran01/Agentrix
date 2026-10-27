@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, ApiRequestError } from "@/lib/api";
 import type { WorkflowSummary } from "@/lib/types";
-import { authoringRoutes } from "./routes";
+import { WorkflowEditorPage } from "./workflow-editor-page";
 
 const created: WorkflowSummary = {
   id: "returned-run-42", name: "Draft run", status: "PENDING", version: 1,
@@ -23,7 +23,7 @@ function renderPage() {
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/workflows/new"]}>
         <Routes>
-          {authoringRoutes.routes.map((route) => <Route key={route.path} path={route.path} element={route.element} />)}
+          <Route path="/workflows/new" element={<WorkflowEditorPage />} />
           <Route path="/workflows/:workflowId" element={<CreatedWorkflow />} />
         </Routes>
       </MemoryRouter>

@@ -29,9 +29,12 @@ describe("console route registry", () => {
       "/workflows/:workflowId",
       "/approvals",
       "/workflows/new",
+      "/simulation",
       "/workers",
       "/workers/:workerId",
+      "/traces",
       "/evaluations",
+      "/providers",
       "/replays/compare",
       "/system",
     ]);
@@ -44,6 +47,11 @@ describe("console route registry", () => {
     expect(navigation).toContainEqual({
       label: "Replay comparison",
       to: "/replays/compare",
+      section: "Testing",
+    });
+    expect(navigation).toContainEqual({
+      label: "Simulation Lab",
+      to: "/simulation",
       section: "Testing",
     });
   });

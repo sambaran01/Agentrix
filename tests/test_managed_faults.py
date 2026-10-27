@@ -64,6 +64,53 @@ def test_model_and_retrieval_fault_targets_validate_their_own_behaviors() -> Non
     assert scenario.limits.max_retrieval_calls == 4
 
 
+@pytest.mark.parametrize(
+    ("target_type", "target", "behavior"),
+    [
+        ("model", "offline", "provider_unavailable"),
+        ("model", "offline", "partial_provider_response"),
+        ("model", "offline", "retry_exhaustion"),
+        ("model", "offline", "context_overflow"),
+        ("tool", "send_message", "invalid_tool_call"),
+        ("tool", "send_message", "invalid_tool_arguments"),
+    ],
+)
+def test_new_fault_behaviors_validate_only_for_their_boundary(
+    target_type: str, target: str, behavior: str
+) -> None:
+    fault = Fault(
+        target_type=target_type,
+        target=target,
+        occurrence=1,
+        behavior=behavior,
+    )
+
+    assert fault.behavior == behavior
+    assert FaultSchedule([fault]).begin_attempt(target, target_type=target_type) is (
+        FaultBehavior(behavior)
+    )
+
+
+@pytest.mark.parametrize(
+    ("target_type", "target", "behavior"),
+    [
+        ("retriever", "policies", "provider_unavailable"),
+        ("model", "offline", "invalid_tool_arguments"),
+        ("tool", "send_message", "context_overflow"),
+    ],
+)
+def test_new_fault_behaviors_reject_wrong_boundary(
+    target_type: str, target: str, behavior: str
+) -> None:
+    with pytest.raises(ValidationError):
+        Fault(
+            target_type=target_type,
+            target=target,
+            occurrence=1,
+            behavior=behavior,
+        )
+
+
 def test_fault_rejects_behavior_for_wrong_boundary_kind() -> None:
     with pytest.raises(ValidationError):
         Fault(

@@ -1423,3 +1423,68 @@ are durably stored. Dashboard rows link to persisted run evidence and never
 include raw workflow payloads. Empty data and failed requests must be visually
 distinct. Release security, hosted CI, and production readiness remain separate
 gates.
+
+## ADR-042 — Version observed provider model metadata (2026-10-27)
+
+### Status
+
+Accepted for the managed OpenAI provider contract hardening.
+
+### Context
+
+The managed request already records the caller-selected model, and the boundary
+records the provider alias and measured duration. OpenAI can return a different
+model identifier and can attach request IDs to failed status responses. The
+current `ModelResponse` and recording error contracts cannot preserve all of
+that evidence, while strict replay rejects unknown response fields.
+
+### Decision
+
+Add optional `provider_model_id` to `ModelResponse` and optional
+`provider_request_id` to safe model errors and their recording details. Use
+recording schema v4 when a managed model response captures the provider-selected
+model ID or a failed model interaction captures a provider request ID. Keep the
+reader compatible with schemas v1–v4. Continue to fail closed for unavailable or
+redacted response data and never infer absent provider metadata.
+
+### Consequences and limits
+
+Current Agentrix versions continue to read v1–v3 artifacts. Earlier versions
+that only understand v1–v3 will reject v4 artifacts until upgraded. Provider
+model and request IDs are attribution metadata, not proof of model identity or
+request authenticity. Token usage and duration remain separately attributed to
+the returned response and measured managed boundary.
+
+## ADR-043 — Keep AI Studio operations local and explicitly gated (2026-10-27)
+
+### Status
+
+Accepted for the AI capability and developer-experience expansion.
+
+### Context
+
+The console needs a supported way to run registered scenarios, inspect provider
+configuration, evaluate bounded RAG data, compare registered models, and request
+an optional semantic groundedness judgment. The Rust coordinator does not own
+these Python SDK operations, and its PostgreSQL store remains authoritative for
+durable workflow state.
+
+### Decision
+
+Expose only typed, bounded Python Studio routes behind the loopback Vite proxy.
+Provider calls require the server-side live-call gate and registered provider/model
+identities. The provider test uses a fixed prompt and one-token limit; local model
+adapters verify installation before generating. A groundedness request is explicit,
+bounded to 16 evidence documents and 48 KiB of query/answer/evidence, and uses the
+existing versioned rubric. Its stored artifact contains score, label, observed usage,
+and provenance only; it never stores the query, candidate answer, evidence content,
+or raw judge response. Deterministic RAG metrics remain separate from fallible model
+judgments. No AI Studio operation changes M7 policy or approval semantics.
+
+### Consequences and limits
+
+The optional Python server is a second local process and remains an unauthenticated
+local-user development boundary, not a multi-user or production service. Enabling
+live calls can send user-supplied data to a provider and incur charges. A groundedness
+score is a model judgment, not objective ground truth. Provider metadata and local
+artifacts do not imply that live network services are configured or available.

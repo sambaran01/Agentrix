@@ -1,0 +1,498 @@
+.sim-page {
+  display: grid;
+  gap: 1rem;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 1.25rem clamp(1rem, 2.5vw, 2rem) 2rem;
+}
+
+.sim-header,
+.sim-panel-heading,
+.sim-select-row,
+.sim-run-actions,
+.sim-run-card__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.sim-header {
+  align-items: flex-start;
+  padding: 0.2rem 0 0.45rem;
+}
+
+.sim-header h1,
+.sim-panel h2,
+.sim-panel h3 {
+  margin: 0;
+}
+
+.sim-header h1 {
+  font-size: clamp(1.5rem, 2vw, 2rem);
+  letter-spacing: -0.035em;
+}
+
+.sim-eyebrow,
+.sim-step {
+  margin: 0 0 0.35rem;
+  color: var(--accent);
+  font: 650 0.64rem var(--mono);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.sim-intro {
+  max-width: 58rem;
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.55;
+}
+
+.sim-local-badge,
+.sim-schema,
+.sim-count {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.33rem 0.5rem;
+  color: var(--muted);
+  font: 600 0.62rem var(--mono);
+}
+
+.sim-local-badge {
+  border-color: rgb(25 211 182 / 35%);
+  color: var(--accent);
+  letter-spacing: 0.055em;
+}
+
+.sim-panel {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 1rem;
+  background: var(--surface);
+}
+
+.sim-panel-heading {
+  align-items: flex-start;
+  margin-bottom: 0.85rem;
+}
+
+.sim-panel-heading h2 {
+  font-size: 0.95rem;
+  letter-spacing: -0.015em;
+}
+
+.sim-select-panel {
+  padding: 0.9rem 1rem;
+}
+
+.sim-select-panel .sim-panel-heading {
+  margin-bottom: 0.6rem;
+}
+
+.sim-select-row {
+  align-items: flex-end;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.sim-select-row > label,
+.sim-fault-fields label {
+  display: grid;
+  gap: 0.3rem;
+  color: var(--muted);
+  font-size: 0.67rem;
+  font-weight: 600;
+}
+
+.sim-select-row select {
+  width: min(100%, 40rem);
+  min-width: min(24rem, 80vw);
+  min-height: 2.25rem;
+}
+
+.sim-page input,
+.sim-page select {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--canvas);
+  color: var(--ink);
+  font: 0.72rem var(--mono);
+}
+
+.sim-page input[type="number"],
+.sim-page select {
+  min-height: 2rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.sim-page input:disabled,
+.sim-page select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sim-pagination {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--muted);
+  font: 0.65rem var(--mono);
+}
+
+.sim-pagination button,
+.sim-button {
+  min-height: 2rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.35rem 0.65rem;
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-size: 0.68rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.sim-pagination button:disabled,
+.sim-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sim-button--primary {
+  border-color: rgb(25 211 182 / 55%);
+  background: rgb(25 211 182 / 11%);
+  color: var(--accent);
+}
+
+.sim-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  align-items: start;
+  gap: 1rem;
+}
+
+.sim-note,
+.sim-running-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.68rem;
+  line-height: 1.5;
+}
+
+.sim-metadata-grid,
+.sim-limits,
+.sim-run-stats,
+.sim-delta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin: 0.85rem 0;
+}
+
+.sim-metadata-grid > div,
+.sim-limits > div,
+.sim-run-stats > div,
+.sim-delta-grid > div {
+  min-width: 0;
+  border-left: 1px solid var(--border-strong);
+  padding-left: 0.55rem;
+}
+
+.sim-metadata-grid dt,
+.sim-limits dt,
+.sim-run-stats dt,
+.sim-delta-grid dt {
+  margin-bottom: 0.25rem;
+  color: var(--muted);
+  font-size: 0.62rem;
+}
+
+.sim-metadata-grid dd,
+.sim-limits dd,
+.sim-run-stats dd,
+.sim-delta-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font: 0.68rem var(--mono);
+}
+
+.sim-panel code {
+  overflow-wrap: anywhere;
+  color: #c7d7e4;
+  font: 0.65rem var(--mono);
+}
+
+.sim-boundary-list,
+.sim-assertions,
+.sim-run-assertions {
+  margin-top: 0.8rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.7rem;
+}
+
+.sim-boundary-list h3,
+.sim-assertions h3,
+.sim-run-assertions h3 {
+  margin-bottom: 0.45rem;
+  color: var(--muted);
+  font-size: 0.64rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.sim-boundary-list ul,
+.sim-assertions ul,
+.sim-run-assertions ul {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sim-boundary-list li,
+.sim-run-assertions li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.4rem 0.5rem;
+  background: var(--canvas);
+}
+
+.sim-boundary-list li > span:last-of-type {
+  margin-left: auto;
+  color: var(--muted);
+  font: 0.62rem var(--mono);
+}
+
+.sim-boundary-list small,
+.sim-run-assertions small {
+  color: var(--muted-dim);
+  font: 0.6rem var(--mono);
+}
+
+.sim-target {
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0.13rem 0.38rem;
+  color: var(--muted);
+  font: 650 0.56rem var(--mono);
+  text-transform: uppercase;
+}
+
+.sim-target--model { border-color: rgb(59 130 246 / 45%); color: #8ab8ff; }
+.sim-target--retriever { border-color: rgb(139 92 246 / 45%); color: #b89cff; }
+.sim-target--tool { border-color: rgb(245 158 11 / 45%); color: #f5bd55; }
+
+.sim-assertions li {
+  border-left: 2px solid var(--accent);
+  padding: 0.35rem 0.5rem;
+  background: var(--surface-raised);
+}
+
+.sim-limits {
+  margin-bottom: 0;
+}
+
+.sim-fault-list {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.sim-fault-card {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.7rem;
+  background: var(--canvas);
+}
+
+.sim-fault-card > legend {
+  padding: 0 0.3rem;
+  color: var(--ink);
+  font-size: 0.69rem;
+  font-weight: 650;
+}
+
+.sim-fault-card > legend label,
+.sim-transform-list label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+
+.sim-page input[type="checkbox"] {
+  width: 0.95rem;
+  height: 0.95rem;
+  accent-color: var(--accent);
+}
+
+.sim-fault-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.65rem;
+}
+
+.sim-fault-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.sim-transform-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.75rem;
+  margin: 0.65rem 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem;
+}
+
+.sim-transform-list legend {
+  padding: 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.61rem;
+}
+
+.sim-transform-list label {
+  color: var(--muted);
+  font: 0.6rem var(--mono);
+}
+
+.sim-transform-note {
+  margin: 0.45rem 0 0;
+  color: var(--muted-dim);
+  font-size: 0.6rem;
+}
+
+.sim-run-actions {
+  justify-content: flex-start;
+  margin-top: 0.8rem;
+}
+
+.sim-run-message,
+.sim-inline-error {
+  margin: 0.65rem 0 0;
+  font-size: 0.68rem;
+  line-height: 1.5;
+}
+
+.sim-run-message--error,
+.sim-inline-error { color: var(--danger); }
+.sim-run-message--cancelled { color: var(--warning); }
+
+.sim-results-panel {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.sim-results-panel > .sim-panel-heading { margin-bottom: 0; }
+
+.sim-delta-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.65rem;
+  background: var(--surface-raised);
+}
+
+.sim-delta-grid dd {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.sim-delta-grid dd b { color: var(--muted-dim); }
+
+.sim-result-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.sim-run-card {
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.7rem;
+  background: var(--canvas);
+}
+
+.sim-run-card__heading {
+  align-items: flex-start;
+  margin-bottom: 0.5rem;
+}
+
+.sim-run-card__heading > div { display: grid; gap: 0.2rem; min-width: 0; }
+
+.sim-run-kind {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.sim-status {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0.18rem 0.4rem;
+  color: var(--muted);
+  font: 650 0.58rem var(--mono);
+}
+
+.sim-status--passed { border-color: rgb(34 197 94 / 45%); color: #6cdb91; }
+.sim-status--failed,
+.sim-status--error { border-color: rgb(239 68 68 / 45%); color: #ff857b; }
+.sim-status--timed_out { border-color: rgb(245 158 11 / 45%); color: #f5bd55; }
+
+.sim-run-stats {
+  gap: 0.45rem;
+  margin: 0.65rem 0;
+}
+
+.sim-run-stats dd { font-size: 0.62rem; }
+
+.sim-run-assertions li { justify-content: flex-start; }
+.sim-run-assertions small { margin-left: auto; }
+.sim-assertion-pass { color: #6cdb91; font: 700 0.58rem var(--mono); }
+.sim-assertion-fail { color: #ff857b; font: 700 0.58rem var(--mono); }
+
+.sim-empty { margin-top: 0.55rem; }
+
+@media (max-width: 980px) {
+  .sim-workspace { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 720px) {
+  .sim-header { align-items: flex-start; flex-direction: column; }
+  .sim-select-row { align-items: stretch; flex-direction: column; }
+  .sim-select-row select { min-width: 0; width: 100%; }
+  .sim-delta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 540px) {
+  .sim-page { padding-right: 0.75rem; padding-left: 0.75rem; }
+  .sim-panel { padding: 0.75rem; }
+  .sim-result-grid { grid-template-columns: minmax(0, 1fr); }
+  .sim-fault-fields { grid-template-columns: minmax(0, 1fr); }
+  .sim-panel-heading { align-items: flex-start; }
+}

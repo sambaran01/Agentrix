@@ -141,6 +141,65 @@ def test_answer_checks_citations_facts_schema_and_abstention() -> None:
     ).passed
 
 
+def test_forbidden_claim_alone_is_not_observed_as_a_fixture_contradiction() -> None:
+    result = evaluate_answer(
+        {"answer": "A refund is available within 90 days.", "citations": []},
+        (),
+        AnswerEvaluationSpec(
+            forbidden_claims=("90 days",),
+            contradictory_facts=("90 days",),
+            required_facts=("30 days",),
+        ),
+    )
+
+    forbidden = next(
+        check for check in result.checks if check.name == "forbidden_claims"
+    )
+    contradiction = next(
+        check for check in result.checks if check.name == "fixture_contradictions"
+    )
+    assert forbidden.status == "FAIL"
+    assert contradiction.status == "UNAVAILABLE"
+    assert contradiction.observed_count == 0
+
+
+def test_fixture_contradiction_requires_a_retrieved_counterfact_anchor() -> None:
+    result = evaluate_answer(
+        {"answer": "A refund is available within 90 days.", "citations": []},
+        (RetrievalDocument(document_id="policy-a", content="Refunds within 30 days."),),
+        AnswerEvaluationSpec(
+            contradictory_facts=("90 days",),
+            required_facts=("30 days",),
+        ),
+    )
+
+    contradiction = next(
+        check for check in result.checks if check.name == "fixture_contradictions"
+    )
+    assert contradiction.status == "FAIL"
+    assert contradiction.observed_count == 1
+
+
+def test_fixture_contradiction_does_not_join_counterfacts_across_documents() -> None:
+    result = evaluate_answer(
+        {"answer": "A refund is available within 90 days.", "citations": []},
+        (
+            RetrievalDocument(document_id="policy-a", content="Refunds within 30"),
+            RetrievalDocument(document_id="policy-b", content="days total."),
+        ),
+        AnswerEvaluationSpec(
+            contradictory_facts=("90 days",),
+            required_facts=("30 days",),
+        ),
+    )
+
+    contradiction = next(
+        check for check in result.checks if check.name == "fixture_contradictions"
+    )
+    assert contradiction.status == "UNAVAILABLE"
+    assert contradiction.observed_count == 0
+
+
 def test_answer_evaluation_bounds_untrusted_answer_payloads() -> None:
     with pytest.raises(ValueError, match="size limit"):
         evaluate_answer(

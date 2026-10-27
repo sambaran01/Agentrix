@@ -490,14 +490,24 @@ to zero automatic retries. Set `AGENTRIX_MODEL_PROVIDER=openai` and
 `AGENTRIX_OPENAI_MODEL=<model-id>` only to explicitly opt the reference CLI
 plugin into live calls. Never put credentials in YAML or CLI arguments.
 
+`OpenAIProvider` applies its retry bound to an injected official SDK client with
+the SDK's per-call `with_options(max_retries=...)` interface. An injected client
+without that interface is accepted only when `max_retries=0`; a requested retry
+budget is never silently ignored. `ModelResponse.provider_model_id` is present
+only when the response identifies the model selected by the provider. Successful
+request IDs remain optional response metadata, and request IDs from typed
+provider failures are carried in safe errors when supplied by the provider.
+
 New model/retrieval captures use recording schema v2 and keep tool-only schema-v1
-recordings readable. Strict replay matches boundary kind, operation, identifier,
-canonical request, and ordered outcome; it never consults registered provider or
-retriever implementations. Redacted requests/responses are unavailable, not
-placeholders. Regression delegates to this same replay cursor. Concurrent calls
-are sequenced by entry at the managed boundary; concurrent scheduler ordering is
-not promised reproducible. Direct provider, vector-store, or HTTP calls outside
-these APIs remain unobserved.
+recordings readable. Schema v3 adds retrieval fault metadata; schema v4 records
+provider-selected model IDs and provider request IDs on failed model calls. The
+reader continues to support schemas v1 through v4. Strict replay matches
+boundary kind, operation, identifier, canonical request, and ordered outcome; it
+never consults registered provider or retriever implementations. Redacted
+requests/responses are unavailable, not placeholders. Regression delegates to
+this same replay cursor. Concurrent calls are sequenced by entry at the managed
+boundary; concurrent scheduler ordering is not promised reproducible. Direct
+provider, vector-store, or HTTP calls outside these APIs remain unobserved.
 
 ## M3.6 contract audit
 M3.6 does not change the Rust `/v1` wire contract or the Python client's

@@ -8,6 +8,7 @@ import { StatusLabel } from "@/components/status-label";
 import { api } from "@/lib/api";
 import type { EvaluationEvent } from "@/lib/types";
 import { formatTimestamp } from "@/lib/format";
+import { EvaluationWorkbench } from "@/features/evaluations/evaluation-workbench";
 import "@/features/evaluations/evaluations.css";
 
 const PAGE_SIZE = 50;
@@ -111,6 +112,7 @@ function EvidenceRows({ items }: { items: EvaluationEvent[] }) {
 }
 
 export function EvaluationsPage() {
+  const [view, setView] = useState<"evidence" | "workbench">("evidence");
   const [operation, setOperation] = useState<OperationFilter>("");
   const [status, setStatus] = useState<StatusFilter>("");
   const [faultInjected, setFaultInjected] = useState<FaultFilter>("");
@@ -126,7 +128,8 @@ export function EvaluationsPage() {
   const query = useQuery({
     queryKey: ["evaluation-evidence", queryArgs],
     queryFn: ({ signal }) => api.listEvaluations(queryArgs, signal),
-    refetchInterval: 15_000,
+    enabled: view === "evidence",
+    refetchInterval: view === "evidence" ? 15_000 : false,
     refetchIntervalInBackground: false,
   });
 
@@ -140,14 +143,22 @@ export function EvaluationsPage() {
       <PageHeader
         eyebrow="Retrieval quality evidence"
         title="RAG evaluations"
-        description="Inspect persisted retrieval and evaluation spans, including fault injection and attempt correlation. Document and prompt bodies are not shown."
-        actions={
+        description={view === "evidence"
+          ? "Inspect persisted retrieval and evaluation spans, including fault injection and attempt correlation. Document and prompt bodies are not shown."
+          : "Run deterministic RAG evidence checks or bounded comparisons using the local Studio API."}
+        actions={view === "evidence" ? (
           <button className="button button--quiet" type="button" onClick={() => void query.refetch()} disabled={query.isFetching}>
             {query.isFetching ? "Refreshing…" : "Refresh"}
           </button>
-        }
+        ) : undefined}
       />
 
+      <nav className="evaluation-page-tabs" aria-label="Evaluation views">
+        <button className="button button--quiet" type="button" aria-pressed={view === "evidence"} onClick={() => setView("evidence")}>Persisted evidence</button>
+        <button className="button button--quiet" type="button" aria-pressed={view === "workbench"} onClick={() => setView("workbench")}>Evaluation workbench</button>
+      </nav>
+
+      {view === "workbench" ? <EvaluationWorkbench /> : <>
       <QualityMetricsUnavailable />
 
       <section className="panel evaluation-feed" aria-labelledby="evaluation-feed-heading">
@@ -210,6 +221,7 @@ export function EvaluationsPage() {
           )}
         </div>
       </section>
+      </>}
     </main>
   );
 }

@@ -1,0 +1,124 @@
+.command-palette-backdrop {
+  position: fixed;
+  z-index: 1000;
+  inset: 0;
+  display: grid;
+  align-items: start;
+  justify-items: center;
+  overflow: auto;
+  padding: min(16vh, 8rem) 1rem 2rem;
+  background: rgb(3 8 12 / 72%);
+}
+
+.command-palette {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: min(42rem, 100%);
+  overflow: hidden;
+  border: 1px solid #394957;
+  border-radius: 0.8rem;
+  background: #111a23;
+  color: #e9f0f4;
+  box-shadow: 0 1.5rem 5rem rgb(0 0 0 / 42%);
+}
+
+.command-palette > input {
+  min-width: 0;
+  border: 0;
+  border-bottom: 1px solid #2d3946;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  padding: 1rem 1.1rem;
+  font: inherit;
+}
+
+.command-palette > input:focus-visible {
+  box-shadow: inset 0 0 0 2px #19d3b6;
+}
+
+.command-palette__close {
+  align-self: center;
+  margin: 0 0.8rem;
+  border: 1px solid #394957;
+  border-radius: 0.3rem;
+  background: #18232d;
+  color: #b8c4cc;
+  padding: 0.25rem 0.45rem;
+  font: 0.7rem ui-monospace, monospace;
+  cursor: pointer;
+}
+
+.command-palette__options {
+  grid-column: 1 / -1;
+  display: grid;
+  max-height: min(55vh, 28rem);
+  overflow: auto;
+  padding: 0.4rem;
+}
+
+.command-palette__option {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.8rem;
+  min-width: 0;
+  border: 0;
+  border-radius: 0.4rem;
+  background: transparent;
+  color: inherit;
+  padding: 0.7rem 0.75rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.command-palette__option small {
+  overflow: hidden;
+  color: #9aabb7;
+  font: 0.72rem ui-monospace, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette__option:hover,
+.command-palette__option.is-active {
+  background: #1d303a;
+}
+
+.command-palette__empty {
+  margin: 0;
+  color: #a9b6bf;
+  padding: 0.8rem;
+  font-size: 0.82rem;
+}
+
+.command-palette__hint {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  border-top: 1px solid #2d3946;
+  color: #9aabb7;
+  padding: 0.6rem 0.8rem;
+  font-size: 0.68rem;
+}
+
+.command-palette__hint kbd {
+  border: 1px solid #394957;
+  border-radius: 0.25rem;
+  background: #18232d;
+  color: #dce6eb;
+  padding: 0.1rem 0.3rem;
+  font: inherit;
+}
+
+@media (max-width: 540px) {
+  .command-palette-backdrop { padding: 7vh 0.5rem 1rem; }
+  .command-palette__option { display: grid; gap: 0.15rem; }
+  .command-palette__hint { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .command-palette-backdrop,
+  .command-palette { scroll-behavior: auto; }
+}

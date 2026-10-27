@@ -7,6 +7,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from agentrix.managed.models import (
     MAX_MANAGED_PAYLOAD_BYTES,
     RetrievalDocument,
@@ -16,7 +18,9 @@ from agentrix.managed.models import (
 )
 from agentrix.rag.embeddings import (
     EmbeddingContractError,
+    EmbeddingProfile,
     EmbeddingProvider,
+    RemoteEmbeddings,
     validate_embedding,
 )
 
@@ -40,6 +44,59 @@ class VectorStoreConfigurationError(ValueError):
 
 class OptionalVectorDependencyError(ImportError):
     """Raised when an optional vector adapter dependency is not installed."""
+
+
+class VectorIndexProfile(BaseModel):
+    """Persist alongside an index; pgvector callers supply this recorded manifest.
+
+    This is a compatibility assertion, not authenticated proof of index provenance.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: Literal[1] = 1
+    index_id: str = Field(min_length=1, max_length=256)
+    embedding: EmbeddingProfile
+
+
+def embedding_profile(provider: EmbeddingProvider) -> EmbeddingProfile:
+    profile = getattr(provider, "profile", None)
+    if isinstance(profile, EmbeddingProfile):
+        try:
+            if (
+                profile.model_id != provider.model_id
+                or profile.dimension != provider.dimension
+            ):
+                raise ValueError
+        except Exception:
+            raise VectorStoreConfigurationError(
+                "embedding provider profile conflicts with its declared contract"
+            ) from None
+        return profile
+    if profile is not None:
+        raise VectorStoreConfigurationError("invalid embedding profile")
+    try:
+        return EmbeddingProfile(
+            provider="custom",
+            model_id=provider.model_id,
+            dimension=provider.dimension,
+            normalization="none",
+        )
+    except ValueError:
+        raise VectorStoreConfigurationError("invalid embedding profile") from None
+
+
+def parse_index_profile(value: object) -> VectorIndexProfile | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            if len(value.encode("utf-8")) > 4096:
+                raise ValueError
+            return VectorIndexProfile.model_validate_json(value)
+        return VectorIndexProfile.model_validate(value)
+    except ValueError:
+        raise VectorStoreConfigurationError("invalid vector index profile") from None
 
 
 _METADATA_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
@@ -102,16 +159,54 @@ class ManagedVectorRetriever:
         *,
         embedding_provider: EmbeddingProvider,
         metric_identity: str,
+        index_profile: VectorIndexProfile | None = None,
+        index_id: str | None = None,
     ) -> None:
         if not isinstance(metric_identity, str) or not metric_identity.strip():
             raise VectorStoreConfigurationError("vector metric identity is required")
         self.embedding_provider = embedding_provider
         self.metric_identity = metric_identity
+        self.index_profile = index_profile
+        self._index_id = index_id
+        if index_profile is not None:
+            self._validate_index_profile(index_profile)
+
+    def _load_index_profile(self) -> VectorIndexProfile | None:
+        return self.index_profile
+
+    def _validate_index_profile(self, profile: VectorIndexProfile | None) -> None:
+        if profile is None:
+            if isinstance(self.embedding_provider, RemoteEmbeddings):
+                raise VectorStoreConfigurationError(
+                    "real embeddings require a recorded vector index profile"
+                )
+            return
+        if (
+            profile.embedding != embedding_profile(self.embedding_provider)
+            or (self._index_id is not None and profile.index_id != self._index_id)
+            or (self.index_profile is not None and profile != self.index_profile)
+        ):
+            raise VectorStoreConfigurationError(
+                "vector index embedding profile conflict"
+            )
 
     async def search(self, request: RetrievalRequest, /) -> RetrievalResponse:
         return await asyncio.to_thread(self._search_sync, request)
 
     def _search_sync(self, request: RetrievalRequest) -> RetrievalResponse:
+        try:
+            self._validate_index_profile(self._load_index_profile())
+        except VectorStoreConfigurationError:
+            raise
+        except Exception:
+            raise VectorStoreError("vector index profile lookup failed") from None
+        if isinstance(self.embedding_provider, RemoteEmbeddings) and (
+            request.query_embedding is not None
+            and request.embedding_model != self.embedding_provider.model_id
+        ):
+            raise VectorStoreConfigurationError(
+                "caller-supplied query embedding must identify the registered model"
+            )
         if request.embedding_model is not None and (
             request.embedding_model != self.embedding_provider.model_id
         ):

@@ -49,6 +49,7 @@
 }
 
 .wf-lookup input,
+.wf-filter input,
 .wf-filter select,
 .wf-timeline__controls select {
   min-width: 0;
@@ -137,11 +138,36 @@
   font-size: 0.8rem;
 }
 
+.wf-filter input {
+  min-width: 12rem;
+  font-size: 0.8rem;
+}
+
+.wf-saved-filters {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.wf-saved-filters__status {
+  align-self: center;
+  min-height: 1em;
+  color: var(--muted, #667477);
+  font-size: 0.75rem;
+}
+
 .wf-toolbar__meta {
   margin-left: auto;
   padding-bottom: 0.35rem;
   color: var(--muted, #667477);
   font: 0.7rem var(--mono, ui-monospace, monospace);
+}
+
+.wf-unsupported-action {
+  margin: -0.75rem 0 0;
+  color: var(--muted, #667477);
+  font-size: 0.72rem;
 }
 
 .wf-refresh {
@@ -409,6 +435,7 @@
 .wf-detail__tab:focus-visible,
 .wf-button:focus-visible,
 .wf-lookup input:focus-visible,
+.wf-filter input:focus-visible,
 .wf-filter select:focus-visible,
 .wf-timeline__controls select:focus-visible,
 .wf-timeline__row:focus-visible,

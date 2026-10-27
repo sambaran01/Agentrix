@@ -1,8 +1,8 @@
 import type { ConsoleRouteModule } from "@/app/console-app";
-import { ReplayComparisonPage } from "./replay-comparison-page";
+import { lazyRouteElement } from "@/app/lazy-route-element";
 
 export const replayComparisonRoutes: ConsoleRouteModule = {
   id: "replays",
-  routes: [{ path: "/replays/compare", element: <ReplayComparisonPage /> }],
+  routes: [{ path: "/replays/compare", element: lazyRouteElement(() => import("./replay-comparison-page").then((module) => ({ default: module.ReplayComparisonPage }))) }],
   navigation: [{ label: "Replay comparison", to: "/replays/compare", section: "Testing" }],
 };

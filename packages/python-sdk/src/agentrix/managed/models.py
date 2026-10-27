@@ -101,6 +101,7 @@ class ModelResponse(ManagedModel):
         default=(), max_length=MAX_MODEL_TOOLS
     )
     usage: TokenUsage | None = None
+    provider_model_id: str | None = Field(default=None, min_length=1, max_length=256)
     provider_request_id: str | None = Field(default=None, max_length=256)
 
     @model_validator(mode="after")

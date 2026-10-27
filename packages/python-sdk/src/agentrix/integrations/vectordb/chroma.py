@@ -11,9 +11,12 @@ from .base import (
     ManagedVectorRetriever,
     OptionalVectorDependencyError,
     VectorHit,
+    VectorIndexProfile,
     VectorStoreConfigurationError,
     _scalar_filter_items,
     embed_seed_documents,
+    embedding_profile,
+    parse_index_profile,
     validate_seed_documents,
 )
 
@@ -43,6 +46,7 @@ class ChromaRetriever(ManagedVectorRetriever):
         distance_metric: str = "cosine",
         client: object | None = None,
         _owns_client: bool = False,
+        index_profile: VectorIndexProfile | None = None,
     ) -> None:
         if distance_metric not in _CHROMA_DISTANCE_METRICS:
             raise VectorStoreConfigurationError(
@@ -57,7 +61,16 @@ class ChromaRetriever(ManagedVectorRetriever):
         super().__init__(
             embedding_provider=embedding_provider,
             metric_identity=f"chroma:{distance_metric}",
+            index_profile=index_profile,
+            index_id=getattr(collection, "name", None),
         )
+
+    def _load_index_profile(self) -> VectorIndexProfile | None:
+        if not hasattr(self._collection, "metadata"):
+            return self.index_profile
+        metadata = getattr(self._collection, "metadata", None) or {}
+        profile = parse_index_profile(metadata.get("agentrix_index_profile"))
+        return profile
 
     @classmethod
     def from_documents(
@@ -72,13 +85,27 @@ class ChromaRetriever(ManagedVectorRetriever):
         if not collection_name or len(collection_name) > 63:
             raise VectorStoreConfigurationError("Chroma collection name is invalid")
         validate_seed_documents(documents)
+        if distance_metric not in _CHROMA_DISTANCE_METRICS:
+            raise VectorStoreConfigurationError("unsupported Chroma distance metric")
         chromadb = _chromadb()
         active_client: Any = client or chromadb.EphemeralClient()
+        profile = VectorIndexProfile(
+            index_id=collection_name, embedding=embedding_profile(embedding_provider)
+        )
         collection = active_client.get_or_create_collection(
             name=collection_name,
-            metadata={"hnsw:space": distance_metric},
+            metadata={
+                "hnsw:space": distance_metric,
+                "agentrix_index_profile": profile.model_dump_json(),
+            },
             embedding_function=None,
         )
+        metadata = collection.metadata or {}
+        stored = parse_index_profile(metadata.get("agentrix_index_profile"))
+        if stored != profile:
+            raise VectorStoreConfigurationError(
+                "Chroma index profile is missing or conflicts; rebuild the index"
+            )
         if documents:
             embeddings = embed_seed_documents(embedding_provider, documents)
             collection.upsert(
@@ -95,6 +122,7 @@ class ChromaRetriever(ManagedVectorRetriever):
             distance_metric=distance_metric,
             client=active_client,
             _owns_client=client is None,
+            index_profile=profile,
         )
 
     def _query(

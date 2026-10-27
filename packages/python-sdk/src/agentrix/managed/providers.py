@@ -6,10 +6,12 @@ import json
 import math
 import os
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 from agentrix.managed.errors import (
     MalformedModelResponseError,
+    ManagedCallError,
     ModelProviderError,
     OptionalProviderDependencyError,
     ProviderConfigurationError,
@@ -23,9 +25,30 @@ from agentrix.managed.models import (
     TokenUsage,
 )
 
+_OPENAI_API_BASE_URL = "https://api.openai.com/v1"
+
 
 class ModelProvider(Protocol):
     async def generate(self, request: ModelRequest, /) -> ModelResponse: ...
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Capabilities of the managed adapter, not the upstream service."""
+
+    streaming: bool = False
+    tool_calls: bool = False
+    model_listing: bool = False
+
+
+def provider_capabilities(provider: object) -> ProviderCapabilities:
+    """Legacy providers need only generate; unknown capabilities fail closed."""
+    capabilities = getattr(provider, "capabilities", None)
+    return (
+        capabilities
+        if isinstance(capabilities, ProviderCapabilities)
+        else ProviderCapabilities()
+    )
 
 
 class DuplicateModelProviderError(ValueError):
@@ -59,6 +82,8 @@ class ModelProviderRegistry:
 class DeterministicFakeProvider:
     """Return a configured response by model ID without network calls."""
 
+    capabilities = ProviderCapabilities(tool_calls=True)
+
     def __init__(self, responses: Mapping[str, ModelResponse]) -> None:
         if not responses or any(not key.strip() for key in responses):
             raise ValueError(
@@ -86,6 +111,8 @@ def _import_openai_async_client() -> object:
 
 class OpenAIProvider:
     """OpenAI Chat Completions adapter; construction opts into live calls."""
+
+    capabilities = ProviderCapabilities(tool_calls=True)
 
     def __init__(
         self,
@@ -125,20 +152,42 @@ class OpenAIProvider:
                 raise OptionalProviderDependencyError() from None
             client = factory(
                 api_key=api_key,
+                base_url=_OPENAI_API_BASE_URL,
                 timeout=self._timeout_seconds,
                 max_retries=self._max_retries,
             )
             self._client = client
 
         try:
+            configured_client = _client_with_retry_policy(
+                client, max_retries=self._max_retries
+            )
             raw = await _create_chat_completion(
-                client, request, timeout=self._timeout_seconds
+                configured_client, request, timeout=self._timeout_seconds
             )
         except asyncio.CancelledError:
+            raise
+        except ManagedCallError:
             raise
         except Exception as error:
             _raise_provider_error(error)
         return _parse_openai_response(raw)
+
+
+def _client_with_retry_policy(client: object, *, max_retries: int) -> object:
+    with_options = getattr(client, "with_options", None)
+    if callable(with_options):
+        try:
+            return with_options(max_retries=max_retries)
+        except Exception:
+            raise ProviderConfigurationError(
+                "The OpenAI client could not apply Agentrix's bounded retry policy."
+            ) from None
+    if max_retries:
+        raise ProviderConfigurationError(
+            "Injected OpenAI clients must support with_options for the retry bound."
+        )
+    return client
 
 
 async def _create_chat_completion(
@@ -180,13 +229,18 @@ async def _create_chat_completion(
 
 
 def _parse_openai_response(raw: object) -> ModelResponse:
+    request_id: str | None = None
     try:
+        request_id = _provider_identifier(getattr(raw, "_request_id", None))
         typed_response = cast(Any, raw)
-        choices = typed_response.choices
-        if not choices:
-            return ModelResponse(content="", provider_request_id=_request_id(raw))
+        choices = getattr(typed_response, "choices", None)
+        if not isinstance(choices, (list, tuple)) or len(choices) != 1:
+            raise ValueError("Expected one completion choice.")
         message = choices[0].message
-        text = getattr(message, "content", None) or ""
+        content = getattr(message, "content", None)
+        if content is not None and not isinstance(content, str):
+            raise ValueError("Completion content must be a string.")
+        text = content or ""
         tool_calls: list[ModelToolCall] = []
         for call in getattr(message, "tool_calls", None) or ():
             arguments = json.loads(call.function.arguments)
@@ -199,7 +253,9 @@ def _parse_openai_response(raw: object) -> ModelResponse:
                     arguments=arguments,
                 )
             )
-        usage_value = typed_response.usage
+        if not text.strip() and not tool_calls:
+            raise ValueError("Completion contained no content or tool calls.")
+        usage_value = getattr(typed_response, "usage", None)
         usage = (
             None
             if usage_value is None
@@ -213,25 +269,40 @@ def _parse_openai_response(raw: object) -> ModelResponse:
             content=text,
             tool_calls=tuple(tool_calls),
             usage=usage,
-            provider_request_id=_request_id(raw),
+            provider_model_id=_provider_identifier(
+                getattr(typed_response, "model", None)
+            ),
+            provider_request_id=request_id,
         )
     except Exception:
-        raise MalformedModelResponseError() from None
+        raise MalformedModelResponseError(provider_request_id=request_id) from None
 
 
-def _request_id(raw: object) -> str | None:
-    value = getattr(raw, "_request_id", None)
-    return value if isinstance(value, str) else None
+def _provider_identifier(value: object) -> str | None:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 256
+        or any(ord(character) < 32 for character in value)
+    ):
+        return None
+    return value
 
 
 def _raise_provider_error(error: Exception) -> None:
     try:
+        request_id = _provider_identifier(getattr(error, "request_id", None))
+    except Exception:
+        request_id = None
+    try:
         module = importlib.import_module("openai")
         typed_module = cast(Any, module)
         if isinstance(error, typed_module.APITimeoutError):
-            raise ProviderTimeoutError() from None
+            raise ProviderTimeoutError(provider_request_id=request_id) from None
         if isinstance(error, typed_module.RateLimitError):
-            raise ProviderRateLimitError() from None
+            raise ProviderRateLimitError(provider_request_id=request_id) from None
     except ImportError:
         pass
-    raise ModelProviderError(exception_type=type(error).__name__) from None
+    raise ModelProviderError(
+        exception_type=type(error).__name__, provider_request_id=request_id
+    ) from None

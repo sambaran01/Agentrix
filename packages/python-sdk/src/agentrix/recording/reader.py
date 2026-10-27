@@ -27,6 +27,33 @@ def _reject_constant(value: str) -> NoReturn:
     raise ValueError(f"non-finite JSON number {value} is not permitted")
 
 
+def _has_provider_metadata(document: dict[str, object]) -> bool:
+    interactions = document.get("interactions")
+    if not isinstance(interactions, list):
+        return False
+    for interaction in interactions:
+        if not isinstance(interaction, dict):
+            continue
+        if interaction.get("boundary_type") != "model":
+            continue
+        error = interaction.get("error")
+        if isinstance(error, dict) and error.get("provider_request_id") is not None:
+            return True
+        response = interaction.get("response")
+        if not isinstance(response, dict):
+            continue
+        canonical_json = response.get("canonical_json")
+        if not isinstance(canonical_json, str):
+            continue
+        try:
+            value = parse_canonical_json(canonical_json)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict) and value.get("provider_model_id") is not None:
+            return True
+    return False
+
+
 def read_recording(
     recording_id: str,
     recording_dir: str | Path = Path(".agentrix/recordings"),
@@ -63,10 +90,16 @@ def read_recording(
     if not isinstance(document, dict):
         raise RecordingReadError("Recording must contain a JSON object.")
     version = document.get("recording_schema_version")
-    if type(version) is not int or version not in (1, 2, 3):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
         raise RecordingReadError(
             "Unsupported recording schema version; this reader supports versions "
-            "1, 2, and 3."
+            "1, 2, 3, 4, and 5."
+        )
+    provider_metadata_present = _has_provider_metadata(document)
+    if provider_metadata_present and version not in (4, 5):
+        raise RecordingReadError(
+            "Provider model and failure request metadata require recording schema "
+            "v4 or v5."
         )
     try:
         recording = Recording.model_validate_json(payload, strict=True)

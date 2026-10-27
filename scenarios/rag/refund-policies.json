@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "corpus_version": "support-policies-2026-01",
+  "documents": [
+    {
+      "source_id": "support/refunds",
+      "version": "policy-v1",
+      "content": "Eligible items may be refunded within 30 days of delivery.",
+      "metadata": {
+        "topic": "refunds",
+        "owner": "support"
+      }
+    }
+  ]
+}

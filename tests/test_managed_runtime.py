@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,10 @@ from agentrix import (
     ReplayUnavailableError,
     RetrievalDocument,
     RetrievalRequest,
+    TokenUsage,
     read_recording,
 )
-from agentrix.managed.errors import RetrievalTimeoutError
+from agentrix.managed.errors import ProviderRateLimitError, RetrievalTimeoutError
 from agentrix.regression.models import ComparisonStatus
 from agentrix.replay.models import ReplayOutcome
 from agentrix.runner.models import RunStatus
@@ -496,6 +498,128 @@ def test_recorded_model_timeout_replays_as_provider_timeout(tmp_path: Path) -> N
     assert result.recording_id is not None
     replay = asyncio.run(app.replay(result.recording_id))
     assert replay.outcome is ReplayOutcome.REPLAYED
+
+
+def test_provider_metadata_is_versioned_recorded_and_replayed(tmp_path: Path) -> None:
+    class Provider:
+        calls = 0
+
+        async def generate(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content="answer",
+                usage=TokenUsage(input_tokens=2, output_tokens=1, total_tokens=3),
+                provider_model_id="provider-selected-model",
+                provider_request_id="req-live-1",
+            )
+
+    async def agent(
+        input_data: dict[str, object], context: object
+    ) -> dict[str, object]:
+        response = await context.models.generate(
+            "openai-alias",
+            ModelRequest(
+                model="requested-model",
+                messages=(ModelMessage(role="user", content="question"),),
+            ),
+        )
+        return {
+            "provider_model_id": response.provider_model_id,
+            "provider_request_id": response.provider_request_id,
+        }
+
+    app = Agentrix(report_dir=tmp_path / "runs", recording_dir=tmp_path / "recordings")
+    provider = Provider()
+    app.register_model_provider("openai-alias", provider)
+    app.register_agent("rag-agent", agent)
+    scenario = _scenario(
+        assertions=[
+            {
+                "type": "final_output",
+                "path": ["provider_model_id"],
+                "equals": "provider-selected-model",
+            }
+        ]
+    )
+
+    result = asyncio.run(app.run(scenario, record=True))
+
+    assert result.status is RunStatus.PASSED
+    assert result.recording_id is not None
+    recording = read_recording(result.recording_id, tmp_path / "recordings")
+    assert recording.recording_schema_version == 4
+    interaction = recording.interactions[0]
+    assert interaction.tool_identifier == "openai-alias"
+    assert interaction.duration_seconds >= 0
+    assert interaction.request_arguments.canonical_json is not None
+    request_payload = json.loads(interaction.request_arguments.canonical_json)
+    assert request_payload["model"] == "requested-model"
+    assert recording.interactions[0].response is not None
+    response_payload = json.loads(interaction.response.canonical_json)
+    assert response_payload["provider_model_id"] == "provider-selected-model"
+    assert response_payload["provider_request_id"] == "req-live-1"
+    assert response_payload["usage"] == {
+        "input_tokens": 2,
+        "output_tokens": 1,
+        "total_tokens": 3,
+    }
+
+    replay_result = asyncio.run(app.replay(result.recording_id))
+
+    assert replay_result.outcome is ReplayOutcome.REPLAYED
+    assert provider.calls == 1
+
+
+def test_provider_failure_request_id_is_versioned_and_replayed(tmp_path: Path) -> None:
+    class Provider:
+        calls = 0
+
+        async def generate(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            raise ProviderRateLimitError(provider_request_id="req-rate-limit-1")
+
+    async def agent(
+        input_data: dict[str, object], context: object
+    ) -> dict[str, object]:
+        try:
+            await context.models.generate(
+                "openai-alias",
+                ModelRequest(
+                    model="requested-model",
+                    messages=(ModelMessage(role="user", content="question"),),
+                ),
+            )
+        except ProviderRateLimitError as error:
+            return {"provider_request_id": error.provider_request_id}
+        raise AssertionError("The provider rate limit should be preserved.")
+
+    app = Agentrix(report_dir=tmp_path / "runs", recording_dir=tmp_path / "recordings")
+    provider = Provider()
+    app.register_model_provider("openai-alias", provider)
+    app.register_agent("rag-agent", agent)
+    scenario = _scenario(
+        assertions=[
+            {
+                "type": "final_output",
+                "path": ["provider_request_id"],
+                "equals": "req-rate-limit-1",
+            }
+        ]
+    )
+
+    result = asyncio.run(app.run(scenario, record=True))
+
+    assert result.status is RunStatus.PASSED
+    assert result.recording_id is not None
+    recording = read_recording(result.recording_id, tmp_path / "recordings")
+    assert recording.recording_schema_version == 4
+    assert recording.interactions[0].error is not None
+    assert recording.interactions[0].error.provider_request_id == "req-rate-limit-1"
+
+    replay_result = asyncio.run(app.replay(result.recording_id))
+
+    assert replay_result.outcome is ReplayOutcome.REPLAYED
+    assert provider.calls == 1
 
 
 @pytest.mark.parametrize(

@@ -64,6 +64,19 @@ for the complete local setup and acceptance commands. The console is not a
 hosted or multi-user service. RAG ranking metrics and host resource metrics
 remain unavailable unless the backend persists them.
 
+An optional local Python Studio API adds a separate Simulation Lab, provider
+registry, deterministic RAG evaluation, model comparison, and explicitly
+confirmed groundedness judging. Start it from the repository root with
+`uv run agentrix studio serve`; the Vite app proxies `/studio-api` only to a
+loopback target. Live provider calls remain disabled by default. The Models &
+Providers page shows metadata without probing; local model checks and the
+one-token test run only after an operator asks, and the test requires a second
+confirmation. See [Studio API](docs/STUDIO_API.md),
+[Studio security](docs/STUDIO_SECURITY.md), [RAG pipeline](docs/RAG_PIPELINE.md),
+[RAG evaluation](docs/RAG_EVALUATION.md), [model comparison](docs/MODEL_COMPARISON.md),
+[AI expansion acceptance report](docs/AI_CAPABILITIES_ACCEPTANCE.md),
+[OpenAI live testing](docs/OPENAI_LIVE_TESTING.md), and [Ollama setup](docs/OLLAMA_PROVIDER.md).
+
 M5.2 extends the same console with **New workflow** authoring for an explicit
 dependency DAG and a **Replay comparison** page for local M2 regression
 artifacts. In graph mode, every step has an ID and a `depends_on` list; an
@@ -125,13 +138,17 @@ LangGraph is optional. To run its examples and integration tests, install the
 extra from the source checkout. For an installed SDK, use
 `pip install 'agentrix[langgraph]'`.
 
+The `rag` aggregate extra includes Chroma. To keep this default setup free of the
+currently unresolved Chroma advisories, choose individual extras such as
+`qdrant`, `pgvector`, `openai`, `ollama`, and `studio` instead.
+
 ```powershell
-uv sync --locked --all-packages --all-extras
+uv sync --locked --all-packages --extra langgraph
 uv run agentrix test scenarios/examples/refund-langgraph-safe.yaml
 ```
 
 ```sh
-uv sync --locked --all-packages --all-extras
+uv sync --locked --all-packages --extra langgraph
 uv run agentrix test scenarios/examples/refund-langgraph-safe.yaml
 ```
 
@@ -249,6 +266,50 @@ assertions. Use `--json` for machine-readable, value-free evidence and repeat
 `--require assertions` or `--require final_state` to make their unavailability
 fail the command.
 
+### Integrated AI capabilities quickstart
+
+Install the loopback Studio API dependencies and run a deterministic simulation:
+
+```powershell
+uv sync --locked --all-packages --extra studio
+uv run agentrix test scenarios/examples/refund-safe.yaml
+```
+
+To use the browser console, start the Studio API in one terminal and the Vite
+frontend in another:
+
+```powershell
+uv run agentrix studio serve
+```
+
+```powershell
+cd web
+npm ci
+npm run dev
+```
+
+Open the loopback URL printed by Vite. The Simulation Lab calls the local Studio
+API; live provider calls remain disabled unless explicitly enabled. For durable
+workflows, start a local PostgreSQL-backed coordinator as described in
+[Durable coordinator client](#durable-coordinator-client-m35), then inspect
+workflows and traces in the same dashboard.
+
+Run the reproducible semantic-RAG wiring and metric fixture with the optional
+Qdrant client:
+
+```powershell
+uv sync --locked --all-packages --extra qdrant
+uv run python examples/rag/semantic_qdrant.py
+```
+
+The checked-in example uses in-memory Qdrant, deterministic fixture embeddings,
+and an offline answer provider by default; this is not a live semantic quality
+measurement. To opt into real embeddings or inference, follow
+[Local semantic RAG pipeline](docs/RAG_PIPELINE.md),
+[Ollama provider](docs/OLLAMA_PROVIDER.md), and
+[OpenAI live testing](docs/OPENAI_LIVE_TESTING.md). Use an already-installed
+Ollama model. Agentrix never downloads one, and OpenAI live calls may incur cost.
+
 ### Agent plugins
 
 The CLI resolves `scenario.agent` against installed Python entry points in the `agentrix.agents` group. Each selected entry point must load a synchronous registration function that calls `app.register_agent(...)` and explicitly registers any simulated tools it needs. Installed Python code is trusted code: this mechanism is not a sandbox. Do not run scenarios that select agent packages you do not trust.
@@ -315,7 +376,7 @@ cargo run -p agentrix-coordinator
 Then use the Python CLI from another terminal:
 
 ```powershell
-uv sync --locked --all-packages --all-extras
+uv sync --locked --all-packages --extra durable
 uv run agentrix durable submit examples/durable/identity-workflow.json
 uv run agentrix durable status <workflow-id>
 uv run agentrix durable steps <workflow-id>
@@ -775,13 +836,15 @@ has no relevance judgments. Citation membership and literal fixture checks
 are deterministic checks, not proof of semantic grounding.
 
 Security note: the current locked Chroma package is flagged by four published
-advisories (two critical code-injection issues and two high-severity scope
-issues), with no fixed version listed by the advisory feeds at audit time.
-Chroma remains optional; avoid exposing its Python server and do not enable
-untrusted remote-code model loading. The local adapter uses an ephemeral client
-by default, but that does not establish that every Chroma deployment mode is
-safe. CI temporarily ignores only those four advisory IDs until upstream fixes
-are available; see `docs/SECURITY.md` before enabling this extra.
+advisory IDs (eight audit findings including duplicates), with no fixed version
+listed by the advisory feeds at audit time. Chroma remains optional; avoid
+exposing its Python server and do not enable untrusted remote-code model
+loading. The local adapter uses an ephemeral client by default, but that does
+not establish that every Chroma deployment mode is safe. CI excludes Chroma
+from the optional-integration install profile but audits the full lockfile
+without suppressions; the audit therefore remains a release blocker until the
+dependency is remediated or explicitly risk-accepted. See `docs/SECURITY.md`
+before enabling this extra.
 Local M4.4.1 acceptance evidence and the current release/security status are
 tracked in [`docs/M4_RAG_ACCEPTANCE.md`](docs/M4_RAG_ACCEPTANCE.md).
 Local technical acceptance passes, but release remains security-blocked until
@@ -845,3 +908,15 @@ Deterministic simulation, fault injection, and strict offline replay remain
 supported, but do not masquerade as operational observations. Counts, latency,
 retries, queue depth, worker state, approvals, and chart windows follow the
 definitions and limitations in docs/REAL_METRICS_ACCEPTANCE.md.
+
+## M8 live integration and release-hardening status
+
+M8 verification used disposable loopback PostgreSQL/pgvector and Redis
+services, real Rust coordinator and worker processes, Python worker acceptance,
+and browser testing. The full local frontend and language-specific checks pass.
+Live OpenAI and Ollama inference remain unavailable in this environment;
+semantic RAG was therefore verified with fixtures and fixed-vector pgvector
+plumbing, not live model embeddings. Release remains blocked by the unresolved
+Chroma advisories, and hosted CI has not been run. See
+[`docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md`](docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md)
+for exact results and reproduction commands.

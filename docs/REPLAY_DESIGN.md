@@ -239,6 +239,21 @@ missing/unavailable capture into a fabricated response. Strict replay validates
 the canonical request and returns that captured response without opening
 Chroma, Qdrant, pgvector, or any retriever.
 
+Recording schema v4 adds the provider-selected model ID to successful managed
+model responses and a provider request ID to typed failed model interactions
+when the provider supplies those values. The reader continues to accept v1–v4;
+v4 metadata in a v1–v3 envelope is rejected as a schema mismatch. Replay returns
+the captured model metadata or reconstructs the safe typed error with its
+request ID, and it still does not contact the provider.
+
+Recording schema v5 adds explicit provenance tags for injected provider
+unavailability, partial responses, retry exhaustion, context overflow, and
+invalid tool calls or arguments. New fault tags are rejected in v1–v4
+envelopes, so existing v1–v4 artifacts retain their prior validation rules;
+v5 readers continue to accept those earlier versions. Provider metadata added
+in v4 remains valid in v5. Replay reconstructs these recorded failures without
+calling a provider, retriever, or tool handler.
+
 Redacted prompt, query, document, metadata or response fields continue to make
 the relevant interaction unavailable for exact replay. Local M2 records are
 not automatically attached to M4.3 distributed worker attempts. No distributed

@@ -282,6 +282,17 @@ console is not a multi-user or hosted deployment. M5.1 is technically accepted
 locally. The Chroma release-security blocker, hosted CI verification, and
 production-readiness decision remain separate.
 
+### Optional local AI Studio API
+
+An optional Python Studio API serves local scenario simulation, deterministic
+RAG evaluation, model comparison, and explicit model-judge operations to the
+console through a separate loopback proxy. Python owns these operations and
+their versioned local artifacts; PostgreSQL remains the sole durable workflow
+store. Live provider calls require server-side opt-in, and groundedness artifacts
+omit the submitted query, answer, evidence text, and raw judge response. This
+local development API is not an authenticated service or a sandbox for installed
+agent code.
+
 
 ### M7 local policy and approval boundary
 

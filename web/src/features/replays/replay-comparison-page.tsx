@@ -1,5 +1,5 @@
 import { useRef, useState, type ChangeEvent } from "react";
-import { EmptyState, ErrorState, LoadingState, UnavailableState } from "@/components/shared-states";
+import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
 import { StatusLabel } from "@/components/status-label";
 import { durationBetween, formatDuration, formatTimestamp } from "@/lib/format";
@@ -15,9 +15,9 @@ import {
 import "./replays.css";
 
 const CATEGORY_LABELS: Record<EvidenceCategory, string> = {
-  managed_interactions: "Managed interactions",
-  agent_output: "Agent output",
-  assertions: "Assertions",
+  managed_interactions: "Managed tool, model, and retrieval calls",
+  agent_output: "Structured agent output",
+  assertions: "Assertion outcomes",
   final_state: "Final state",
 };
 
@@ -25,29 +25,51 @@ function unavailableLabel(category: EvidenceCategory): string {
   return CATEGORY_LABELS[category];
 }
 
-function EvidenceTable({ evidence }: { evidence: readonly EvidenceComparison[] }) {
-  if (evidence.length === 0) {
-    return <UnavailableState title="No comparison evidence">This result contains no evidence categories.</UnavailableState>;
-  }
+const EVIDENCE_CATEGORIES: readonly EvidenceCategory[] = [
+  "managed_interactions",
+  "agent_output",
+  "assertions",
+  "final_state",
+];
+
+function EvidenceTable({
+  evidence,
+  unavailableEvidence,
+}: {
+  evidence: readonly EvidenceComparison[];
+  unavailableEvidence: readonly EvidenceCategory[];
+}) {
+  const byCategory = new Map(evidence.map((item) => [item.category, item]));
+  const unavailable = new Set(unavailableEvidence);
 
   return (
-    <div className="replay-table-wrap">
-      <table className="replay-table" aria-label="Compared evidence">
-        <thead>
-          <tr><th scope="col">Category</th><th scope="col">Outcome</th><th scope="col">Required</th><th scope="col">Provenance</th></tr>
-        </thead>
-        <tbody>
-          {evidence.map((item) => (
-            <tr key={item.category}>
-              <th scope="row">{CATEGORY_LABELS[item.category]}</th>
-              <td><StatusLabel status={item.status} /></td>
-              <td>{item.required ? "Yes" : "No"}</td>
-              <td>{item.provenance}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <>
+      {evidence.length === 0 ? <p className="replay-copy">No comparison evidence was recorded in this artifact.</p> : null}
+      <div className="replay-table-wrap">
+        <table className="replay-table" aria-label="Compared evidence">
+          <thead>
+            <tr><th scope="col">Boundary</th><th scope="col">Outcome</th><th scope="col">Required</th><th scope="col">Provenance</th></tr>
+          </thead>
+          <tbody>
+            {EVIDENCE_CATEGORIES.map((category) => {
+              const item = byCategory.get(category);
+              const status = item?.status ?? (unavailable.has(category) ? "UNAVAILABLE" : "NOT RECORDED");
+              const provenance = item?.provenance ?? (unavailable.has(category)
+                ? "The artifact marks this boundary unavailable but has no per-boundary provenance."
+                : "No evidence category for this boundary was included in the artifact.");
+              return (
+                <tr key={category}>
+                  <th scope="row">{CATEGORY_LABELS[category]}</th>
+                  <td><StatusLabel status={status} /></td>
+                  <td>{item ? (item.required ? "Yes" : "No") : "Unknown"}</td>
+                  <td>{provenance}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
@@ -57,18 +79,21 @@ function DifferenceList({ differences }: { differences: readonly RegressionDiffe
   }
 
   return (
-    <ul className="replay-evidence-list">
-      {differences.map((item, index) => (
-        <li key={`${item.category}:${item.code}:${index}`}>
-          <div className="replay-evidence-list__heading">
-            <strong>{CATEGORY_LABELS[item.category]}</strong>
-            <code>{item.code}</code>
-          </div>
-          {item.path ? <p className="replay-mono">Path: {item.path}</p> : null}
-          <p>{item.message}</p>
-        </li>
-      ))}
-    </ul>
+    <>
+      <p className="replay-copy">The artifact stores comparison codes and redacted JSON paths; raw before and after values are not stored.</p>
+      <ul className="replay-evidence-list">
+        {differences.map((item, index) => (
+          <li key={`${item.category}:${item.code}:${index}`}>
+            <div className="replay-evidence-list__heading">
+              <strong>{CATEGORY_LABELS[item.category]}</strong>
+              <code>{item.code}</code>
+            </div>
+            {item.path ? <p className="replay-mono">Path: {item.path}</p> : null}
+            <p>{item.message}</p>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -92,13 +117,13 @@ function DiagnosticList({ diagnostics }: { diagnostics: readonly RegressionDiagn
 function RegressionResultView({ artifact }: { artifact: RegressionArtifact }) {
   const result = artifact.result;
   const duration = durationBetween(result.started_at, result.ended_at);
+  const evidenceByCategory = new Map(result.evidence.map((item) => [item.category, item]));
   const unavailable = new Set(result.unavailable_evidence);
-  const unavailableAssertion = unavailable.has("assertions") || result.evidence.some(
-    (item) => item.category === "assertions" && item.status === "UNAVAILABLE",
-  );
-  const unavailableFinalState = unavailable.has("final_state") || result.evidence.some(
-    (item) => item.category === "final_state" && item.status === "UNAVAILABLE",
-  );
+  for (const item of result.evidence) {
+    if (item.status === "UNAVAILABLE") unavailable.add(item.category);
+  }
+  const unavailableCategories = EVIDENCE_CATEGORIES.filter((category) => unavailable.has(category));
+  const hasUnavailableEvidence = unavailableCategories.length > 0;
 
   return (
     <section className="replay-result" aria-label="Regression result">
@@ -119,14 +144,14 @@ function RegressionResultView({ artifact }: { artifact: RegressionArtifact }) {
           <div><dt>Trusted agent identifier</dt><dd>{result.agent_identifier ?? "Unavailable"}</dd></div>
           <div><dt>Started</dt><dd>{formatTimestamp(result.started_at)}</dd></div>
           <div><dt>Ended</dt><dd>{formatTimestamp(result.ended_at)}</dd></div>
-          <div><dt>Recorded replay duration</dt><dd>{formatDuration(duration)}</dd></div>
+          <div><dt>Recorded comparison elapsed</dt><dd>{formatDuration(duration)}</dd></div>
           <div><dt>Regression result ID</dt><dd className="replay-mono">{result.regression_id}</dd></div>
         </dl>
       </div>
 
       <div className="replay-panel">
         <div className="replay-panel__heading"><h3>Evidence comparison</h3><span>{result.evidence.length} categories</span></div>
-        <EvidenceTable evidence={result.evidence} />
+        <EvidenceTable evidence={result.evidence} unavailableEvidence={result.unavailable_evidence} />
       </div>
 
       <div className="replay-panel">
@@ -139,16 +164,31 @@ function RegressionResultView({ artifact }: { artifact: RegressionArtifact }) {
         <DiagnosticList diagnostics={result.diagnostics} />
       </div>
 
-      {unavailable.size > 0 || unavailableAssertion || unavailableFinalState ? (
-        <section className="replay-panel" aria-label="Unavailable evidence">
-          <div className="replay-panel__heading"><h3>Unavailable evidence</h3></div>
-          {unavailableAssertion ? <p>Assertions were not reevaluated during strict replay.</p> : null}
-          {unavailableFinalState ? <p>Final workflow state was not reconstructed by strict replay.</p> : null}
-          {[...unavailable]
-            .filter((category) => category !== "assertions" && category !== "final_state")
-            .map((category) => <p key={category}>{unavailableLabel(category)} evidence is unavailable.</p>)}
+      {hasUnavailableEvidence ? (
+        <section className="replay-panel" aria-label="Unavailable or missing evidence">
+          <div className="replay-panel__heading"><h3>Unavailable or missing evidence</h3></div>
+          <ul className="replay-evidence-list">
+            {unavailableCategories.map((category) => (
+              <li key={`unavailable:${category}`}>
+                <div className="replay-evidence-list__heading">
+                  <strong>{unavailableLabel(category)}</strong>
+                  <StatusLabel status="UNAVAILABLE" />
+                </div>
+                <p>{category === "assertions"
+                  ? "Strict replay does not reevaluate assertion outcomes."
+                  : category === "final_state"
+                    ? "Strict replay does not reconstruct final workflow state."
+                    : evidenceByCategory.get(category)?.provenance ?? "The artifact marks this boundary unavailable."}</p>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
+
+      <section className="replay-panel" aria-label="Regression trend">
+        <div className="replay-panel__heading"><h3>Regression trend</h3><span>Unavailable</span></div>
+        <p className="replay-copy">Historical regression trend is unavailable: one imported artifact does not provide a historical series. This comparison has no baseline/replay duration pair.</p>
+      </section>
 
       <aside className="replay-caveat" aria-label="Replay limitations">
         <strong>Replay boundary</strong>

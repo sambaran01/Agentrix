@@ -32,10 +32,12 @@ class ToolExecutionError(RuntimeError):
         *,
         code: ToolErrorCode,
         exception_type: str | None = None,
+        fault_injected: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code.value
         self.exception_type = exception_type
+        self.fault_injected = fault_injected
 
 
 class ToolTimeoutError(ToolExecutionError):

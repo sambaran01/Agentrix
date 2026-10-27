@@ -118,6 +118,13 @@ describe("parseRegressionArtifact", () => {
     expect(parsed.result.evidence).toEqual([]);
   });
 
+  it("rejects a category marked MATCH and unavailable at the same time", () => {
+    const value = artifact();
+    value.result.unavailable_evidence = ["managed_interactions"];
+    expect(() => parseRegressionArtifact(JSON.stringify(value)))
+      .toThrow(/must have an UNAVAILABLE status/i);
+  });
+
 
   it("counts Unicode code points like the Python producer when enforcing string limits", () => {
     const value = artifact("REGRESSION");
@@ -169,5 +176,11 @@ describe("parseRegressionArtifact", () => {
   it("rejects non-finite numbers produced by JSON numeric overflow", () => {
     const input = JSON.stringify(artifact()).replace('"regression_schema_version":1', '"regression_schema_version":1e999');
     expect(() => parseRegressionArtifact(input)).toThrow(/finite/i);
+  });
+
+  it("rejects a regression duration with an end timestamp before the start", () => {
+    const value = artifact();
+    value.result.ended_at = "2026-10-25T07:59:59Z";
+    expect(() => parseRegressionArtifact(JSON.stringify(value))).toThrow(/end.*before.*start/i);
   });
 });

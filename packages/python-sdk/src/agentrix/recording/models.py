@@ -1,5 +1,6 @@
 """Strict, versioned contracts for persisted managed-tool recordings."""
 
+import json
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
@@ -101,6 +102,7 @@ class RecordingFailure(RecordingModel):
 class RecordingErrorDetails(RecordingModel):
     code: str = Field(min_length=1, max_length=64)
     exception_type: str | None = Field(default=None, max_length=128)
+    provider_request_id: str | None = Field(default=None, min_length=1, max_length=256)
     limit: int | None = Field(default=None, gt=0)
     invocation_number: int | None = Field(default=None, gt=0)
 
@@ -131,7 +133,24 @@ type RecordingFaultBehavior = Literal[
     "missing_citation_identifiers",
     "truncated_document_content",
     "embedding_dimension_mismatch",
+    "provider_unavailable",
+    "partial_provider_response",
+    "retry_exhaustion",
+    "context_overflow",
+    "invalid_tool_call",
+    "invalid_tool_arguments",
 ]
+
+_SCHEMA_V5_FAULT_BEHAVIORS = frozenset(
+    {
+        "provider_unavailable",
+        "partial_provider_response",
+        "retry_exhaustion",
+        "context_overflow",
+        "invalid_tool_call",
+        "invalid_tool_arguments",
+    }
+)
 
 type RecordingFaultMetadata = Literal[
     "empty_results",
@@ -225,7 +244,7 @@ class RecordingExecutionMetadata(RecordingModel):
 
 
 class Recording(RecordingModel):
-    recording_schema_version: Literal[1, 2, 3] = 1
+    recording_schema_version: Literal[1, 2, 3, 4, 5] = 1
     canonicalization_version: str = Field(
         default="agentrix-json-v1", min_length=1, max_length=64
     )
@@ -261,7 +280,7 @@ class Recording(RecordingModel):
             for interaction in self.interactions
         ):
             raise ValueError("schema-v2 recordings require typed managed boundaries")
-        if self.recording_schema_version in (2, 3):
+        if self.recording_schema_version in (2, 3, 4, 5):
             expected_operations = {
                 "tool": "call",
                 "model": "generate",
@@ -300,6 +319,18 @@ class Recording(RecordingModel):
             for interaction in self.interactions
         ):
             raise ValueError("retrieval fault metadata requires schema version 3")
+        if self.recording_schema_version < 5 and any(
+            interaction.fault_behavior in _SCHEMA_V5_FAULT_BEHAVIORS
+            for interaction in self.interactions
+        ):
+            raise ValueError("new provider and tool faults require schema version 5")
+        if _has_provider_metadata(
+            self.interactions
+        ) and self.recording_schema_version not in (4, 5):
+            raise ValueError(
+                "provider model and failure request metadata require schema "
+                "version 4 or 5"
+            )
         if any(
             interaction.boundary_type != "retriever"
             and (
@@ -340,3 +371,24 @@ class Recording(RecordingModel):
                 "complete recordings cannot contain unfinished or omitted interactions"
             )
         return self
+
+
+def _has_provider_metadata(interactions: tuple[RecordingInteraction, ...]) -> bool:
+    for interaction in interactions:
+        if interaction.boundary_type != "model":
+            continue
+        if (
+            interaction.error is not None
+            and interaction.error.provider_request_id is not None
+        ):
+            return True
+        response = interaction.response
+        if response is None or response.canonical_json is None:
+            continue
+        try:
+            payload = json.loads(response.canonical_json)
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("provider_model_id") is not None:
+            return True
+    return False

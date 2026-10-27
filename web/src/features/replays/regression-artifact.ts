@@ -135,6 +135,9 @@ function resultAt(value: unknown): RegressionResult {
   const status = requiredOneOf(result.status, comparisonStatuses, "artifact.result.status");
   const evidence = arrayAt(result.evidence, "artifact.result.evidence", MAX_EVIDENCE_ITEMS)
     .map(evidenceAt);
+  if (new Set(evidence.map((item) => item.category)).size !== evidence.length) {
+    throw new RegressionArtifactParseError("Evidence categories must be unique.");
+  }
   const differences = arrayAt(result.differences, "artifact.result.differences", MAX_DIFFERENCES)
     .map(differenceAt);
   const unavailable = arrayAt(
@@ -142,8 +145,25 @@ function resultAt(value: unknown): RegressionResult {
     "artifact.result.unavailable_evidence",
     MAX_UNAVAILABLE_ITEMS,
   ).map((item, index) => oneOfAt(item, evidenceCategories, `unavailable_evidence[${index}]`));
+  if (new Set(unavailable).size !== unavailable.length) {
+    throw new RegressionArtifactParseError("Unavailable evidence categories must be unique.");
+  }
+  const statusByCategory = new Map(evidence.map((item) => [item.category, item.status]));
+  if (unavailable.some((category) => {
+    const status = statusByCategory.get(category);
+    return status !== undefined && status !== "UNAVAILABLE";
+  })) {
+    throw new RegressionArtifactParseError(
+      "Unavailable evidence must have an UNAVAILABLE status in the evidence table.",
+    );
+  }
   const diagnostics = arrayAt(result.diagnostics, "artifact.result.diagnostics", MAX_DIAGNOSTICS)
     .map(diagnosticAt);
+  const startedAt = timestampAt(result.started_at, "started_at");
+  const endedAt = timestampAt(result.ended_at, "ended_at");
+  if (Date.parse(endedAt) < Date.parse(startedAt)) {
+    throw new RegressionArtifactParseError("ended_at cannot be before started_at.");
+  }
 
   return {
     regression_id: regressionId,
@@ -155,8 +175,8 @@ function resultAt(value: unknown): RegressionResult {
     evidence,
     differences,
     unavailable_evidence: unavailable,
-    started_at: timestampAt(result.started_at, "started_at"),
-    ended_at: timestampAt(result.ended_at, "ended_at"),
+    started_at: startedAt,
+    ended_at: endedAt,
     diagnostics,
   };
 }

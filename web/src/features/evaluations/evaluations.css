@@ -182,6 +182,320 @@
   gap: 0.4rem;
 }
 
+.evaluation-page-tabs,
+.evaluation-mode-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.evaluation-page-tabs [aria-pressed="true"],
+.evaluation-mode-switch [aria-pressed="true"] {
+  border-color: var(--accent, #3e7c70);
+  color: var(--accent-ink, #245f58);
+  box-shadow: inset 0 -2px currentColor;
+}
+
+.evaluation-workbench {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.evaluation-workbench__intro {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+  padding: 1rem;
+}
+
+.evaluation-workbench__intro h2 {
+  margin: 0.15rem 0 0.3rem;
+  font-size: 1rem;
+}
+
+.evaluation-workbench__intro p:last-child {
+  max-width: 52rem;
+  margin: 0;
+  color: var(--muted, #667477);
+  font-size: 0.72rem;
+  line-height: 1.5;
+}
+
+.evaluation-mode-switch { flex: 0 0 auto; }
+
+.evaluation-form-body {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.evaluation-form-body > h3,
+.evaluation-section-title {
+  margin: 0;
+  font-size: 0.83rem;
+}
+
+.evaluation-form-body > p {
+  max-width: 76rem;
+  margin: 0;
+  color: var(--muted, #667477);
+  font-size: 0.7rem;
+  line-height: 1.5;
+}
+
+.evaluation-form {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.4rem;
+}
+
+.evaluation-form > label,
+.evaluation-config-grid label {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--ink, #20292b);
+  font-size: 0.69rem;
+  font-weight: 600;
+}
+
+.evaluation-form textarea {
+  width: 100%;
+  min-height: 13rem;
+  resize: vertical;
+  border: 1px solid var(--border-strong, #b8c2be);
+  border-radius: var(--radius-md, 0.4rem);
+  background: var(--surface, #fff);
+  color: var(--ink, #20292b);
+  padding: 0.7rem;
+  font: 0.68rem/1.5 var(--mono, ui-monospace, monospace);
+  tab-size: 2;
+}
+
+.evaluation-form textarea:focus-visible,
+.evaluation-form input:focus-visible,
+.evaluation-provider-choice input:focus-visible {
+  outline: 2px solid var(--accent, #3e7c70);
+  outline-offset: 2px;
+}
+
+.evaluation-help,
+.evaluation-unavailable-note {
+  margin: 0;
+  color: var(--muted, #667477);
+  font-size: 0.66rem;
+  line-height: 1.5;
+}
+
+.evaluation-form-error {
+  margin: 0;
+  color: var(--danger, #ad3c31);
+  font-size: 0.7rem;
+}
+
+.evaluation-provider-list {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: var(--radius-md, 0.4rem);
+  padding: 0.75rem;
+}
+
+.evaluation-provider-list legend {
+  padding: 0 0.3rem;
+  font-size: 0.7rem;
+  font-weight: 650;
+}
+
+.evaluation-provider-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.4rem;
+  border-radius: var(--radius-sm, 0.25rem);
+  background: var(--surface-raised, #eef2ef);
+}
+
+.evaluation-provider-choice input { margin-top: 0.15rem; }
+.evaluation-provider-choice span { display: grid; gap: 0.15rem; }
+.evaluation-provider-choice strong { font-size: 0.7rem; }
+.evaluation-provider-choice small { color: var(--muted, #667477); font-size: 0.63rem; }
+
+.evaluation-config-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(7rem, 1fr));
+  gap: 0.55rem;
+  margin-top: 0.2rem;
+}
+
+.evaluation-config-grid input {
+  width: 100%;
+  min-height: 2rem;
+  border: 1px solid var(--border-strong, #b8c2be);
+  border-radius: var(--radius-sm, 0.25rem);
+  background: var(--surface, #fff);
+  color: var(--ink, #20292b);
+  padding: 0.35rem;
+  font: 0.69rem var(--mono, ui-monospace, monospace);
+}
+
+.groundedness-warning {
+  border-left: 3px solid var(--warning, #9a7428);
+  border-radius: var(--radius-sm, 0.25rem);
+  background: var(--surface-raised, #eef2ef);
+  padding: 0.65rem 0.75rem;
+  color: var(--ink, #20292b);
+  font-size: 0.7rem;
+  line-height: 1.55;
+}
+
+.groundedness-warning strong { display: block; margin-bottom: 0.15rem; }
+
+.groundedness-control-label,
+.groundedness-load-form label {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--ink, #20292b);
+  font-size: 0.69rem;
+  font-weight: 600;
+}
+
+.groundedness-provider-select,
+.groundedness-load-form input {
+  min-height: 2rem;
+  border: 1px solid var(--border-strong, #b8c2be);
+  border-radius: var(--radius-sm, 0.25rem);
+  background: var(--surface, #fff);
+  color: var(--ink, #20292b);
+  padding: 0.35rem;
+  font: inherit;
+  font-size: 0.69rem;
+}
+
+.groundedness-acknowledgment {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: var(--radius-sm, 0.25rem);
+  padding: 0.55rem;
+  color: var(--ink, #20292b);
+  font-size: 0.68rem;
+  line-height: 1.45;
+}
+
+.groundedness-acknowledgment input { margin-top: 0.12rem; }
+
+.groundedness-load-form {
+  display: grid;
+  grid-template-columns: minmax(14rem, 1fr) auto;
+  align-items: end;
+  gap: 0.45rem;
+}
+
+.groundedness-load-form label { grid-column: 1 / -1; }
+
+.groundedness-score {
+  display: grid;
+  grid-template-columns: auto minmax(7rem, 18rem) auto;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.68rem;
+}
+
+.groundedness-score meter { width: 100%; height: 0.8rem; }
+.groundedness-score strong { font: 0.72rem var(--mono, ui-monospace, monospace); }
+
+.evaluation-result-wrap {
+  display: grid;
+  justify-items: start;
+  gap: 0.45rem;
+}
+
+.evaluation-result {
+  width: 100%;
+}
+
+.evaluation-result > .panel-header > div {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.evaluation-result .panel-body {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.evaluation-provenance {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin: 0;
+}
+
+.evaluation-provenance > div {
+  min-width: 0;
+  display: grid;
+  gap: 0.18rem;
+  border-left: 1px solid var(--border, #d7deda);
+  padding-left: 0.5rem;
+}
+
+.evaluation-provenance dt {
+  color: var(--muted, #667477);
+  font-size: 0.61rem;
+}
+
+.evaluation-provenance dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: 0.65rem var(--mono, ui-monospace, monospace);
+}
+
+.evaluation-chart {
+  display: grid;
+  gap: 0.35rem;
+  max-width: 52rem;
+  border: 1px solid var(--border, #d7deda);
+  border-radius: var(--radius-md, 0.4rem);
+  padding: 0.65rem;
+}
+
+.evaluation-chart__row {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(8rem, 2fr) 4.4rem;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.64rem;
+}
+
+.evaluation-chart__track {
+  height: 0.55rem;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--surface-raised, #eef2ef);
+}
+
+.evaluation-chart__bar {
+  display: block;
+  height: 100%;
+  min-width: 0.15rem;
+  border-radius: inherit;
+  background: var(--accent, #3e7c70);
+}
+
+.evaluation-chart__bar--empty { width: 0 !important; }
+.evaluation-chart__row > span:last-child { text-align: right; font-family: var(--mono, ui-monospace, monospace); }
+
+.evaluation-metric-table { min-width: 43rem; }
+.evaluation-metric-table th[scope="row"] { background: transparent; color: var(--ink, #20292b); }
+.evaluation-metric-table td small { overflow-wrap: anywhere; }
+
+.evaluation-section-title { padding-top: 0.3rem; }
+.evaluation-interpretation { margin: 0; color: var(--muted, #667477); font-size: 0.69rem; line-height: 1.5; }
+.evaluation-target { display: grid; gap: 0.4rem; padding-top: 0.45rem; border-top: 1px solid var(--border, #d7deda); }
+.evaluation-target > p { margin: 0; }
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -196,9 +510,17 @@
 @media (max-width: 1000px) {
   .rag-score-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .evaluation-feed__header { align-items: flex-start; flex-direction: column; }
+  .evaluation-provenance { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .evaluation-config-grid { grid-template-columns: repeat(2, minmax(7rem, 1fr)); }
 }
 
 @media (max-width: 620px) {
   .rag-score-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .evaluation-pagination { align-items: flex-start; flex-direction: column; }
+  .evaluation-workbench__intro { align-items: flex-start; flex-direction: column; }
+  .evaluation-provenance { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .evaluation-config-grid { grid-template-columns: 1fr 1fr; }
+  .evaluation-chart__row { grid-template-columns: minmax(5.5rem, 1fr) minmax(4rem, 1fr) 3.5rem; gap: 0.3rem; }
+  .groundedness-load-form { grid-template-columns: 1fr; }
+  .groundedness-score { grid-template-columns: 1fr; align-items: start; }
 }

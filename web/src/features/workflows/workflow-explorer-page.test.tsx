@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,6 +31,7 @@ function renderExplorer(initialEntry: string) {
 describe("workflow explorer overview deep links", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
   });
 
   it("uses the exact terminal-time window from the failed-runs KPI", async () => {
@@ -78,5 +79,27 @@ describe("workflow explorer overview deep links", () => {
 
     const action = screen.getByRole("link", { name: "Create workflow" });
     expect(getComputedStyle(action).color).toBe("rgb(5, 36, 30)");
+  });
+
+  it("saves bounded status filters locally and reapplies them", async () => {
+    vi.mocked(api.listWorkflows).mockResolvedValue({ items: [], limit: 50, next_cursor: null });
+    const initial = renderExplorer("/workflows");
+
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "FAILED" } });
+    fireEvent.change(screen.getByLabelText("Save current filters as"), { target: { value: "Failed cases" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save filter" }));
+    expect(await screen.findByText("Saved Failed cases.")).toBeInTheDocument();
+    expect(window.localStorage.length).toBe(1);
+    expect(window.localStorage.getItem(window.localStorage.key(0) ?? "")).toContain('"status":"FAILED"');
+    initial.unmount();
+
+    renderExplorer("/workflows");
+    fireEvent.change(screen.getByLabelText("Saved view"), { target: { value: "Failed cases" } });
+
+    await waitFor(() => expect(api.listWorkflows).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: "FAILED", limit: 50 }),
+      expect.any(AbortSignal),
+    ));
+    expect(screen.getByLabelText("Status")).toHaveValue("FAILED");
   });
 });

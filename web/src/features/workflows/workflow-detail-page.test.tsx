@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiRequestError, api } from "@/lib/api";
@@ -17,6 +17,11 @@ import type {
   WorkflowSummary,
 } from "@/lib/types";
 import { WorkflowDetailPage } from "./workflow-detail-page";
+
+function LocationLabel() {
+  const location = useLocation();
+  return <output aria-label="Current route">{location.pathname}{location.search}</output>;
+}
 
 const workflowId = "workflow-42";
 const workflow: WorkflowSummary = {
@@ -127,6 +132,7 @@ function renderPage(path = `/workflows/${workflowId}`) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
+        <LocationLabel />
         <Routes>
           <Route path="/workflows/:workflowId" element={<WorkflowDetailPage />} />
         </Routes>
@@ -225,25 +231,129 @@ describe("workflow detail inspection", () => {
     expect(screen.getByText("No evidence IDs were returned by the explanation API.")).toBeInTheDocument();
   });
 
-  it("opens the trace tab from a shareable query parameter", async () => {
+  it("opens the three-panel debugger from the trace alias and deep-links selected attempts", async () => {
+    const graph: WorkflowGraph = {
+      workflow_id: workflowId,
+      nodes: [{ step_id: step.id, name: step.name, ordinal: 1, depends_on: [] }],
+    };
+    vi.spyOn(api, "getWorkflowGraph").mockResolvedValue(graph);
+    vi.spyOn(api, "listSteps").mockResolvedValue([step]);
+    vi.spyOn(api, "listAttempts").mockResolvedValue([attempt]);
+    vi.spyOn(api, "getTimeline").mockResolvedValue(timelinePage([
+      {
+        event_id: "attempt-event-1",
+        sort_id: "attempt-event-1",
+        occurred_at: attempt.started_at,
+        recorded_at: attempt.started_at,
+        event_type: "attempt.started",
+        step_id: step.id,
+        attempt_id: attempt.id,
+        operation_ref: null,
+        worker_id: attempt.worker_id,
+        sequence: 1,
+        status: "RUNNING",
+        source: "attempt_record",
+        trace_id: "trace-42",
+        span_id: null,
+        parent_span_id: null,
+        duration_ms: null,
+        error_category: null,
+        fault_injected: null,
+        result_count: null,
+        top_k: null,
+        span_sequence: null,
+      },
+    ]));
     vi.spyOn(api, "getTrace").mockResolvedValue(tracePage());
 
-    renderPage(`/workflows/${workflowId}?tab=trace`);
+    const user = userEvent.setup();
+    renderPage(`/workflows/${workflowId}?tab=traces&step=${step.id}&attempt=${attempt.id}`);
 
-    expect(await screen.findByRole("region", { name: "Distributed trace" })).toBeInTheDocument();
-    expect(await screen.findByText("Span hierarchy")).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Three-panel workflow trace debugger" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Workflow DAG panel" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Attempt timeline panel" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Selected-step inspector panel" })).toBeInTheDocument();
+    expect(screen.getByRole("slider", { name: "Graph panel width" })).toHaveValue("26");
+    expect(await screen.findByRole("button", { name: /attempt · started/i })).toBeInTheDocument();
+    expect(within(await screen.findByRole("region", { name: "Attempt 1 details" })).getByText("python-worker-7")).toBeInTheDocument();
+
+    const graphNode = await screen.findByRole("button", { name: "reserve inventory, COMPLETED, 0 prerequisites" });
+    await user.click(graphNode);
+    expect(screen.getByLabelText("Current route")).toHaveTextContent(`?tab=trace&step=${step.id}`);
+    await user.click(await screen.findByRole("button", { name: "#1 · COMPLETED" }));
+    expect(screen.getByLabelText("Current route")).toHaveTextContent(`?tab=trace&step=${step.id}&attempt=${attempt.id}`);
+
+    const attemptPanel = await screen.findByRole("region", { name: "Attempt 1 details" });
+    expect(within(attemptPanel).getByText("python-worker-7")).toBeInTheDocument();
+    expect(api.getWorkflowGraph).toHaveBeenCalledWith(workflowId, expect.any(AbortSignal));
+    expect(api.listSteps).toHaveBeenCalledWith(workflowId, { limit: 100, offset: 0 }, expect.any(AbortSignal));
+    expect(api.getTimeline).toHaveBeenCalledWith(workflowId, { limit: 100, offset: 0 }, expect.any(AbortSignal));
     expect(api.getTrace).toHaveBeenCalledWith(workflowId, { limit: 100, offset: 0 }, expect.any(AbortSignal));
+    expect(api.listAttempts).toHaveBeenCalledWith(workflowId, step.id, { limit: 100 }, expect.any(AbortSignal));
   });
 
-  it("opens a directly linked persisted attempt in the trace inspector", async () => {
+  it("qualifies missing attempt spans when the fetched trace page may be truncated", async () => {
+    const graph: WorkflowGraph = {
+      workflow_id: workflowId,
+      nodes: [{ step_id: step.id, name: step.name, ordinal: 1, depends_on: [] }],
+    };
+    vi.spyOn(api, "getWorkflowGraph").mockResolvedValue(graph);
+    vi.spyOn(api, "listSteps").mockResolvedValue([step]);
     vi.spyOn(api, "listAttempts").mockResolvedValue([attempt]);
-    vi.spyOn(api, "getTrace").mockResolvedValue(tracePage());
+    vi.spyOn(api, "getTrace").mockResolvedValue(tracePage(
+      Array.from({ length: 100 }, (_, index) => ({
+        ...span,
+        event_id: `other-span-event-${index}`,
+        span_id: `other-span-${index}`,
+        attempt_id: "another-attempt",
+      })),
+    ));
 
     renderPage(`/workflows/${workflowId}?tab=trace&step=${step.id}&attempt=${attempt.id}`);
 
-    expect(await screen.findByRole("region", { name: "Attempt 1 details" })).toBeInTheDocument();
-    expect(within(screen.getByRole("region", { name: "Attempt 1 details" })).getByText("python-worker-7")).toBeInTheDocument();
-    expect(api.listAttempts).toHaveBeenCalledWith(workflowId, step.id, { limit: 100 }, expect.any(AbortSignal));
+    const attemptPanel = await screen.findByRole("region", { name: "Attempt 1 details" });
+    expect(within(attemptPanel).getByText(/No correlated spans on the first fetched page; additional pages may contain them/)).toBeInTheDocument();
+    expect(within(attemptPanel).queryByText(/No correlated spans persisted/)).not.toBeInTheDocument();
+  });
+
+  it("reports missing attempt spans when the trace query returned its final short page", async () => {
+    const graph: WorkflowGraph = {
+      workflow_id: workflowId,
+      nodes: [{ step_id: step.id, name: step.name, ordinal: 1, depends_on: [] }],
+    };
+    vi.spyOn(api, "getWorkflowGraph").mockResolvedValue(graph);
+    vi.spyOn(api, "listSteps").mockResolvedValue([step]);
+    vi.spyOn(api, "listAttempts").mockResolvedValue([attempt]);
+    vi.spyOn(api, "getTrace").mockResolvedValue(tracePage([]));
+
+    renderPage(`/workflows/${workflowId}?tab=trace&step=${step.id}&attempt=${attempt.id}`);
+
+    const attemptPanel = await screen.findByRole("region", { name: "Attempt 1 details" });
+    expect(within(attemptPanel).getByText(/No correlated spans persisted/)).toBeInTheDocument();
+    expect(within(attemptPanel).queryByText(/additional pages may contain/)).not.toBeInTheDocument();
+  });
+
+  it("keeps panel resize keyboard-accessible and reports missing timeline and attempt evidence", async () => {
+    const graph: WorkflowGraph = {
+      workflow_id: workflowId,
+      nodes: [{ step_id: step.id, name: step.name, ordinal: 1, depends_on: [] }],
+    };
+    vi.spyOn(api, "getWorkflowGraph").mockResolvedValue(graph);
+    vi.spyOn(api, "listSteps").mockResolvedValue([step]);
+    vi.spyOn(api, "listAttempts").mockRejectedValue(new Error("attempts unavailable"));
+    vi.spyOn(api, "getTimeline").mockRejectedValue(new Error("timeline unavailable"));
+    vi.spyOn(api, "getTrace").mockRejectedValue(new Error("trace unavailable"));
+    const user = userEvent.setup();
+
+    renderPage(`/workflows/${workflowId}?tab=trace&step=${step.id}`);
+
+    const resize = await screen.findByRole("slider", { name: "Graph panel width" });
+    await user.click(resize);
+    await user.keyboard("{ArrowRight}");
+    expect(resize).toHaveValue("27");
+    expect(await screen.findByText("Timeline data could not be loaded.")).toBeInTheDocument();
+    expect(await screen.findByText("Step attempts are unavailable")).toBeInTheDocument();
+    expect(screen.getByText("Diagnostic spans are unavailable. Persisted step and attempt evidence remains above.")).toBeInTheDocument();
   });
 
   it("derives workflow duration from the persisted workflow.started projection, never creation time", async () => {

@@ -645,6 +645,10 @@
 .global-search__results button:hover { background: var(--surface-raised); }
 .global-search__results small { margin-left: auto; color: var(--muted); font-family: var(--mono); font-size: 9px; }
 .topbar-actions { position: relative; display: flex; justify-content: flex-end; align-items: center; gap: 7px; }
+.command-palette-trigger { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #2d3946; border-radius: 6px; background: #111a24; color: #c1ccd3; padding: 6px 8px; font: inherit; font-size: 10px; cursor: pointer; }
+.command-palette-trigger:hover { border-color: #52746f; color: var(--ink); }
+.command-palette-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.command-palette-trigger kbd { border: 1px solid #394957; border-radius: 3px; color: #9aabb7; padding: 1px 3px; font: 9px var(--mono); }
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -778,6 +782,7 @@
   .brand-mark { width: 29px; height: 29px; }
   .global-search { grid-column: 1 / -1; grid-row: 2; display: none; }
   .operator-identity > span:not(.operator-avatar) { display: none; }
+  .command-palette-trigger span { display: none; }
   .console-content { padding: 14px 10px 26px; }
   .page-header h1 { font-size: 24px; }
 }

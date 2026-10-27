@@ -1134,7 +1134,7 @@ async fn worker_pool_executes_steps_and_process_restart_resumes_expired_work() {
                 break;
             }
             assert!(
-                coordinator.0.try_wait().unwrap().is_none(),
+                coordinator.try_wait().unwrap().is_none(),
                 "coordinator exited before resuming persisted work"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1235,7 +1235,7 @@ async fn process_kill_during_handler_recovers_expired_step_after_restart() {
                 break;
             }
             assert!(
-                coordinator.0.try_wait().unwrap().is_none(),
+                coordinator.try_wait().unwrap().is_none(),
                 "coordinator exited before invoking the test handler"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1272,7 +1272,7 @@ async fn process_kill_during_handler_recovers_expired_step_after_restart() {
                 break;
             }
             assert!(
-                restarted.0.try_wait().unwrap().is_none(),
+                restarted.try_wait().unwrap().is_none(),
                 "restarted coordinator exited before completing recovered work"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1346,7 +1346,7 @@ async fn process_kill_after_confirmed_effect_uses_evidence_without_reexecution()
                 break;
             }
             assert!(
-                coordinator.0.try_wait().unwrap().is_none(),
+                coordinator.try_wait().unwrap().is_none(),
                 "coordinator exited before confirming the test effect"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1383,7 +1383,7 @@ async fn process_kill_after_confirmed_effect_uses_evidence_without_reexecution()
                 break;
             }
             assert!(
-                restarted.0.try_wait().unwrap().is_none(),
+                restarted.try_wait().unwrap().is_none(),
                 "restarted coordinator exited before evidence recovery"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1457,7 +1457,7 @@ async fn process_kill_after_workflow_commit_leaves_submission_ambiguous_and_dura
                 break id;
             }
             assert!(
-                coordinator.0.try_wait().unwrap().is_none(),
+                coordinator.try_wait().unwrap().is_none(),
                 "coordinator exited before committing workflow creation"
             );
             sleep(Duration::from_millis(20)).await;
@@ -1925,50 +1925,100 @@ fn start_coordinator(
     execution_enabled: bool,
     hold_after_create_commit: bool,
 ) -> CoordinatorProcess {
-    CoordinatorProcess(
-        Command::new(env!("CARGO_BIN_EXE_agentrix-coordinator"))
-            .env("AGENTRIX_HTTP_ADDR", address.to_string())
-            .env("AGENTRIX_PERSISTENCE_MODE", "postgres")
-            .env("AGENTRIX_DATABASE_URL", database_url)
-            .env("AGENTRIX_DATABASE_MIGRATION_MODE", "verify")
-            .env(
-                "AGENTRIX_EXECUTION_MODE",
-                if execution_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-            )
-            .env(
-                "AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT",
-                if hold_after_create_commit { "1" } else { "" },
-            )
-            .env("AGENTRIX_WORKER_CONCURRENCY", "2")
-            .env("AGENTRIX_WORKFLOW_LEASE_SECS", "6")
-            .env("AGENTRIX_WORKFLOW_HEARTBEAT_SECS", "1")
-            .env("AGENTRIX_STEP_HANDLER_TIMEOUT_SECS", "30")
-            .env("AGENTRIX_LOG_FORMAT", "json")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start execution-enabled coordinator against isolated schema"),
-    )
+    let capture_diagnostics = std::env::var_os("AGENTRIX_TEST_CAPTURE_COORDINATOR_STDIO").is_some();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentrix-coordinator"));
+    command
+        .env("AGENTRIX_HTTP_ADDR", address.to_string())
+        .env("AGENTRIX_PERSISTENCE_MODE", "postgres")
+        .env("AGENTRIX_DATABASE_URL", database_url)
+        // Test coordinator children must be independent of a developer's Redis configuration.
+        .env_remove("AGENTRIX_REDIS_URL")
+        .env("AGENTRIX_DATABASE_MIGRATION_MODE", "verify")
+        .env(
+            "AGENTRIX_EXECUTION_MODE",
+            if execution_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+        )
+        .env(
+            "AGENTRIX_TEST_HOLD_AFTER_CREATE_COMMIT",
+            if hold_after_create_commit { "1" } else { "" },
+        )
+        .env("AGENTRIX_WORKER_CONCURRENCY", "2")
+        .env("AGENTRIX_WORKFLOW_LEASE_SECS", "6")
+        .env("AGENTRIX_WORKFLOW_HEARTBEAT_SECS", "1")
+        .env("AGENTRIX_STEP_HANDLER_TIMEOUT_SECS", "30")
+        .env("AGENTRIX_LOG_FORMAT", "json")
+        .stdout(Stdio::null());
+
+    if capture_diagnostics {
+        command.stderr(Stdio::piped());
+    } else {
+        command.stderr(Stdio::null());
+    }
+
+    let mut child = command
+        .spawn()
+        .expect("start execution-enabled coordinator against isolated schema");
+    let diagnostics = Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let diagnostics = Arc::clone(&diagnostics);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buffer = [0_u8; 4096];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut captured = diagnostics.lock().expect("diagnostic lock");
+                        let remaining = 16 * 1024_usize.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured
+                                .push_str(&String::from_utf8_lossy(&buffer[..read.min(remaining)]));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    CoordinatorProcess {
+        child,
+        diagnostics,
+        database_url: database_url.to_owned(),
+    }
 }
 
-struct CoordinatorProcess(Child);
+struct CoordinatorProcess {
+    child: Child,
+    diagnostics: Arc<std::sync::Mutex<String>>,
+    database_url: String,
+}
+
+impl CoordinatorProcess {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn failure_diagnostics(&self) -> String {
+        let captured = self.diagnostics.lock().expect("diagnostic lock").clone();
+        captured.replace(&self.database_url, "[REDACTED_DATABASE_URL]")
+    }
+}
 
 impl Drop for CoordinatorProcess {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
 
 fn stop_coordinator(coordinator: &mut CoordinatorProcess) {
-    let _ = coordinator.0.kill();
-    let _ = coordinator.0.wait();
+    let _ = coordinator.child.kill();
+    let _ = coordinator.child.wait();
 }
 
 async fn http_request(
@@ -1998,8 +2048,9 @@ async fn wait_until_ready(address: SocketAddr, coordinator: &mut CoordinatorProc
                 break;
             }
             assert!(
-                coordinator.0.try_wait().unwrap().is_none(),
-                "execution-enabled coordinator exited before becoming ready"
+                coordinator.try_wait().unwrap().is_none(),
+                "execution-enabled coordinator exited before becoming ready. stderr: {}",
+                coordinator.failure_diagnostics()
             );
             sleep(Duration::from_millis(50)).await;
         }

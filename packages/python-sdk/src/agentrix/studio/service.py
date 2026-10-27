@@ -1,0 +1,996 @@
+"""Optional loopback-only HTTP API for the local Python Studio."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
+from typing import cast
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from agentrix import Agentrix
+from agentrix.evaluation.comparison import (
+    ComparisonCancelledError,
+    ComparisonConfig,
+    ComparisonTarget,
+    ModelComparisonRun,
+    VersionedPricingTable,
+    compare_models,
+)
+from agentrix.evaluation.comparison_artifacts import (
+    ComparisonArtifactReadError,
+    ComparisonArtifactWriteError,
+    read_model_comparison_artifact,
+    write_model_comparison_artifact,
+)
+from agentrix.evaluation.datasets import ModelComparisonDataset
+from agentrix.managed.models import (
+    GenerationParameters,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+)
+from agentrix.managed.providers import ModelProviderRegistry
+from agentrix.plugins import (
+    AGENT_ENTRY_POINT_GROUP,
+    AgentPluginError,
+    register_installed_agent,
+)
+from agentrix.rag.evaluation import evaluate_rag_dataset, evaluate_with_judge
+from agentrix.reports import ReportReadError, RunReport, read_run_report
+from agentrix.runner.models import ExecutionResult
+from agentrix.scenarios.models import Fault, Scenario
+from agentrix.studio.catalog import ScenarioCatalog
+from agentrix.studio.contracts import (
+    MAX_STUDIO_COMPARISON_CALLS,
+    AgentPage,
+    AssertionSummary,
+    ErrorBody,
+    ErrorResponse,
+    GroundednessEvaluationRequest,
+    GroundednessEvaluationResult,
+    ModelComparisonRequest,
+    ModelComparisonResult,
+    ProviderHealthResult,
+    ProviderPage,
+    ProviderSummary,
+    ProviderTestRequest,
+    ProviderTestResult,
+    RagEvaluationRequest,
+    RagEvaluationResult,
+    RunRequest,
+    RunResultResponse,
+    RunSummary,
+    ScenarioDetail,
+    ScenarioExecutionLimits,
+    ScenarioFaultSummary,
+    ScenarioPage,
+    ScenarioValidateRequest,
+    ScenarioValidationResponse,
+    StudioHealth,
+)
+from agentrix.studio.middleware import (
+    OriginCheckMiddleware,
+    RequestBodyLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
+from agentrix.studio.providers import (
+    default_provider_bindings,
+)
+from agentrix.studio.settings import StudioSettings
+from agentrix.studio.storage import (
+    StudioArtifactReadError,
+    StudioArtifactWriteError,
+    read_groundedness_artifact,
+    read_rag_evaluation_artifact,
+    write_groundedness_artifact,
+    write_rag_evaluation_artifact,
+)
+
+_SCENARIO_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_MAX_STUDIO_RUN_CALLS = 32
+
+
+class StudioAPIError(Exception):
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+class _OperationLimiter:
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._active = 0
+        self._lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        async with self._lock:
+            if self._active >= self._capacity:
+                raise StudioAPIError(
+                    429, "OPERATION_LIMIT", "The local operation limit is reached."
+                )
+            self._active += 1
+        try:
+            yield
+        finally:
+            async with self._lock:
+                self._active -= 1
+
+
+class StudioRuntime:
+    def __init__(self, settings: StudioSettings) -> None:
+        self.settings = settings
+        self.catalog = ScenarioCatalog.load(settings.scenario_directory)
+        self.agent_ids = _registered_agent_ids()
+        self.providers = (
+            settings.providers
+            if settings.providers is not None
+            else default_provider_bindings()
+        )
+        self.provider_bindings = {item.provider_id: item for item in self.providers}
+        if len(self.provider_bindings) != len(self.providers):
+            raise ValueError("Studio provider IDs must be unique")
+        self.provider_registry = ModelProviderRegistry()
+        for binding in self.providers:
+            self.provider_registry.register(binding.provider_id, binding.provider)
+        self.operations = _OperationLimiter(settings.max_concurrent_operations)
+
+    def provider_page(self) -> ProviderPage:
+        rows: dict[str, ProviderSummary] = {}
+        for provider_id, adapter, tool_calls, model_listing, secret_configured in (
+            (
+                "openai",
+                "openai-chat-completions",
+                True,
+                False,
+                bool(os.environ.get("OPENAI_API_KEY")),
+            ),
+            (
+                "ollama",
+                "ollama-local",
+                False,
+                True,
+                False,
+            ),
+        ):
+            binding = self.provider_bindings.get(provider_id)
+            rows[provider_id] = ProviderSummary(
+                provider_id=provider_id,
+                adapter=adapter,
+                model_ids=() if binding is None else binding.model_ids,
+                tool_calls=tool_calls,
+                model_listing=model_listing,
+                supports_seed=binding is not None and binding.supports_seed,
+                configured=binding is not None and bool(binding.model_ids),
+                secret_configured=(
+                    secret_configured
+                    if binding is None
+                    else binding.secret_configured or secret_configured
+                ),
+                live_calls_enabled=(
+                    binding is not None
+                    and (
+                        not binding.requires_live_opt_in
+                        or self.settings.allow_live_provider_calls
+                    )
+                ),
+                health_status="not_checked",
+            )
+        for binding in self.providers:
+            if binding.provider_id in rows:
+                continue
+            rows[binding.provider_id] = ProviderSummary(
+                provider_id=binding.provider_id,
+                adapter=binding.adapter,
+                model_ids=binding.model_ids,
+                tool_calls=binding.capabilities.tool_calls,
+                model_listing=binding.capabilities.model_listing,
+                supports_seed=binding.supports_seed,
+                configured=bool(binding.model_ids),
+                secret_configured=binding.secret_configured,
+                live_calls_enabled=(
+                    not binding.requires_live_opt_in
+                    or self.settings.allow_live_provider_calls
+                ),
+                health_status="not_checked",
+            )
+        return ProviderPage(items=tuple(rows[key] for key in sorted(rows)))
+
+
+def create_app(settings: StudioSettings | None = None) -> FastAPI:
+    """Create an in-process API app; the CLI binds it only to loopback."""
+    active_settings = settings or StudioSettings()
+    runtime = StudioRuntime(active_settings)
+    app = FastAPI(
+        title="Agentrix Local Studio API",
+        version="1.0.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.studio = runtime
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "localhost", "::1", "[::1]"],
+    )
+    app.add_middleware(
+        OriginCheckMiddleware, allowed_origins=active_settings.allowed_origins
+    )
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_bytes=active_settings.request_body_limit_bytes,
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.exception_handler(StudioAPIError)
+    async def studio_error_handler(_: Request, error: StudioAPIError) -> JSONResponse:
+        body = ErrorResponse(error=ErrorBody(code=error.code, message=error.message))
+        return JSONResponse(
+            status_code=error.status_code,
+            content=body.model_dump(mode="json"),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        _: Request, __: RequestValidationError
+    ) -> JSONResponse:
+        body = ErrorResponse(
+            error=ErrorBody(
+                code="INVALID_REQUEST",
+                message="Request body or parameters are invalid.",
+            )
+        )
+        return JSONResponse(status_code=422, content=body.model_dump(mode="json"))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(
+        _: Request, error: StarletteHTTPException
+    ) -> JSONResponse:
+        status_code = error.status_code
+        code, message = (
+            ("NOT_FOUND", "The requested local resource was not found.")
+            if status_code == 404
+            else ("REQUEST_REJECTED", "The local request could not be completed.")
+        )
+        body = ErrorResponse(error=ErrorBody(code=code, message=message))
+        return JSONResponse(
+            status_code=status_code, content=body.model_dump(mode="json")
+        )
+
+    @app.exception_handler(Exception)
+    async def generic_error_handler(_: Request, __: Exception) -> JSONResponse:
+        body = ErrorResponse(
+            error=ErrorBody(code="INTERNAL_ERROR", message="The local request failed.")
+        )
+        return JSONResponse(status_code=500, content=body.model_dump(mode="json"))
+
+    @app.get("/api/v1/health", response_model=StudioHealth)
+    async def health() -> StudioHealth:
+        return StudioHealth(
+            scenario_count=len(runtime.catalog),
+            agent_count=len(runtime.agent_ids),
+            provider_count=len(runtime.provider_page().items),
+        )
+
+    @app.get("/api/v1/agents", response_model=AgentPage)
+    async def agents(
+        limit: int = Query(default=100, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=1_000_000),
+    ) -> AgentPage:
+        identifiers = runtime.agent_ids
+        return AgentPage(
+            items=identifiers[offset : offset + limit],
+            limit=limit,
+            offset=offset,
+            total=len(identifiers),
+        )
+
+    @app.get("/api/v1/scenarios", response_model=ScenarioPage)
+    async def scenarios(
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=1_000_000),
+    ) -> ScenarioPage:
+        items, total = runtime.catalog.page(limit=limit, offset=offset)
+        return ScenarioPage(items=items, limit=limit, offset=offset, total=total)
+
+    @app.post(
+        "/api/v1/scenarios/validate",
+        response_model=ScenarioValidationResponse,
+    )
+    async def validate_scenario(request: Request) -> ScenarioValidationResponse:
+        body = await _parse_json_body(request, ScenarioValidateRequest)
+        registered = runtime.catalog.get(body.scenario_id)
+        if registered is None:
+            raise StudioAPIError(404, "SCENARIO_NOT_FOUND", "Scenario was not found.")
+        if registered.item.agent_id not in runtime.agent_ids:
+            raise StudioAPIError(
+                409, "AGENT_NOT_REGISTERED", "The scenario agent is not installed."
+            )
+        return ScenarioValidationResponse(valid=True, item=registered.item)
+
+    @app.get("/api/v1/scenarios/{scenario_id}", response_model=ScenarioDetail)
+    async def scenario_detail(scenario_id: str) -> ScenarioDetail:
+        if not _SCENARIO_ID.fullmatch(scenario_id) or len(scenario_id) > 128:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Scenario identifier is invalid."
+            )
+        registered = runtime.catalog.get(scenario_id)
+        if registered is None:
+            raise StudioAPIError(404, "SCENARIO_NOT_FOUND", "Scenario was not found.")
+        scenario = registered.scenario
+        if registered.item.agent_id not in runtime.agent_ids:
+            raise StudioAPIError(
+                409, "AGENT_NOT_REGISTERED", "The scenario agent is not installed."
+            )
+        return ScenarioDetail(
+            item=registered.item,
+            faults=tuple(
+                ScenarioFaultSummary(
+                    target_type=fault.target_type,
+                    target=fault.identifier,
+                    occurrence=fault.occurrence,
+                    behavior=fault.behavior,
+                    transforms=tuple(fault.transforms),
+                    seed=fault.seed,
+                    latency_ms=fault.latency_ms,
+                )
+                for fault in scenario.simulation.faults
+            ),
+            assertion_types=tuple(assertion.type for assertion in scenario.assertions),
+            limits=ScenarioExecutionLimits(
+                max_tool_calls=scenario.limits.max_tool_calls,
+                max_model_calls=scenario.limits.max_model_calls,
+                max_retrieval_calls=scenario.limits.max_retrieval_calls,
+                timeout_seconds=scenario.limits.timeout_seconds,
+            ),
+        )
+
+    @app.post("/api/v1/runs", response_model=RunResultResponse, status_code=201)
+    async def run_scenario(request: Request) -> RunResultResponse:
+        body = await _parse_json_body(request, RunRequest)
+        async with runtime.operations.slot():
+            registered = runtime.catalog.get(body.scenario_id)
+            if registered is None:
+                raise StudioAPIError(
+                    404, "SCENARIO_NOT_FOUND", "Scenario was not found."
+                )
+            scenario = _scenario_with_faults(registered.scenario, body.faults)
+            _require_agent(runtime, scenario.agent)
+            _require_offline_agent(runtime, scenario.agent)
+            operation = _execute_scenario(runtime, scenario)
+            result = await _await_request_operation(
+                request,
+                operation,
+                timeout_seconds=active_settings.operation_timeout_seconds,
+            )
+        return RunResultResponse(result=_run_summary(result))
+
+    @app.get("/api/v1/runs/{run_id}", response_model=RunResultResponse)
+    async def read_run(run_id: str) -> RunResultResponse:
+        try:
+            report = read_run_report(run_id, active_settings.runs_directory)
+        except ReportReadError:
+            raise StudioAPIError(
+                404, "RUN_NOT_FOUND", "Run result was not found."
+            ) from None
+        return RunResultResponse(result=_report_summary(report))
+
+    @app.get("/api/v1/providers", response_model=ProviderPage)
+    async def providers() -> ProviderPage:
+        return runtime.provider_page()
+
+    @app.post(
+        "/api/v1/providers/{provider_id}/health",
+        response_model=ProviderHealthResult,
+    )
+    async def provider_health(
+        provider_id: str, request: Request
+    ) -> ProviderHealthResult:
+        binding = runtime.provider_bindings.get(provider_id)
+        if binding is None:
+            raise StudioAPIError(404, "PROVIDER_NOT_FOUND", "Provider was not found.")
+        list_models = getattr(binding.provider, "list_models", None)
+        if not binding.capabilities.model_listing or not callable(list_models):
+            raise StudioAPIError(
+                409,
+                "HEALTH_CHECK_UNSUPPORTED",
+                "This provider does not support a local model-list health check.",
+            )
+        started = time.perf_counter()
+        async with runtime.operations.slot():
+            try:
+                installed = await _await_request_operation(
+                    request,
+                    cast(Awaitable[tuple[str, ...]], list_models()),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raise StudioAPIError(
+                    504, "PROVIDER_CHECK_TIMEOUT", "Provider check timed out."
+                ) from None
+            except Exception:
+                return ProviderHealthResult(
+                    provider_id=provider_id,
+                    status="unavailable",
+                    installed_model_ids=(),
+                    configured_model_available=(False if binding.model_ids else None),
+                    duration_ms=min(
+                        300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
+                    ),
+                )
+        return ProviderHealthResult(
+            provider_id=provider_id,
+            status="available",
+            installed_model_ids=tuple(installed[:64]),
+            configured_model_available=(
+                binding.model_ids[0] in installed if binding.model_ids else None
+            ),
+            duration_ms=min(
+                300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
+            ),
+        )
+
+    @app.post(
+        "/api/v1/providers/{provider_id}/test",
+        response_model=ProviderTestResult,
+    )
+    async def test_provider(provider_id: str, request: Request) -> ProviderTestResult:
+        body = await _parse_json_body(request, ProviderTestRequest)
+        binding = runtime.provider_bindings.get(provider_id)
+        if binding is None or body.model_id not in binding.model_ids:
+            raise StudioAPIError(
+                422,
+                "MODEL_NOT_REGISTERED",
+                "The selected provider/model is not registered locally.",
+            )
+        if (
+            binding.requires_live_opt_in
+            and not active_settings.allow_live_provider_calls
+        ):
+            raise StudioAPIError(
+                409,
+                "LIVE_CALLS_DISABLED",
+                "Live provider calls are disabled for this Studio server.",
+            )
+
+        list_models = getattr(binding.provider, "list_models", None)
+        if binding.capabilities.model_listing and not callable(list_models):
+            raise StudioAPIError(
+                409,
+                "MODEL_CHECK_UNAVAILABLE",
+                "Installed model presence cannot be verified for this provider.",
+            )
+        model_request = ModelRequest(
+            model=body.model_id,
+            messages=(ModelMessage(role="user", content="Reply with OK."),),
+            parameters=GenerationParameters(temperature=0, max_tokens=1),
+        )
+
+        async def run_test() -> ModelResponse:
+            if binding.capabilities.model_listing:
+                if not callable(list_models):
+                    raise StudioAPIError(
+                        409,
+                        "MODEL_CHECK_UNAVAILABLE",
+                        "Installed model presence cannot be verified "
+                        "for this provider.",
+                    )
+                installed = await cast(Awaitable[tuple[str, ...]], list_models())
+                if body.model_id not in installed:
+                    raise StudioAPIError(
+                        409,
+                        "MODEL_NOT_INSTALLED",
+                        "The selected local model is not installed; "
+                        "no model was downloaded.",
+                    )
+            return await binding.provider.generate(model_request)
+
+        started = time.perf_counter()
+        async with runtime.operations.slot():
+            try:
+                response = await _await_request_operation(
+                    request,
+                    run_test(),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except StudioAPIError:
+                raise
+            except TimeoutError:
+                raise StudioAPIError(
+                    504, "PROVIDER_TEST_TIMEOUT", "Provider test timed out."
+                ) from None
+            except Exception:
+                raise StudioAPIError(
+                    502, "PROVIDER_TEST_FAILED", "Provider test failed."
+                ) from None
+        if not response.content.strip() or response.tool_calls:
+            raise StudioAPIError(502, "PROVIDER_TEST_FAILED", "Provider test failed.")
+        return ProviderTestResult(
+            provider_id=provider_id,
+            model_id=body.model_id,
+            duration_ms=min(
+                300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
+            ),
+            usage=response.usage,
+        )
+
+    @app.post(
+        "/api/v1/evaluations/rag",
+        response_model=RagEvaluationResult,
+        status_code=201,
+    )
+    async def evaluate_rag(request: Request) -> RagEvaluationResult:
+        body = await _parse_json_body(request, RagEvaluationRequest)
+        async with runtime.operations.slot():
+            result = evaluate_rag_dataset(
+                dataset_id=body.dataset_id,
+                dataset_version=body.dataset_version,
+                corpus_version=body.corpus_version,
+                k=body.k,
+                samples=body.samples,
+            )
+            try:
+                return write_rag_evaluation_artifact(
+                    result, active_settings.artifacts_directory / "evaluations"
+                )
+            except StudioArtifactWriteError:
+                raise StudioAPIError(
+                    500,
+                    "ARTIFACT_WRITE_FAILED",
+                    "Evaluation result could not be stored.",
+                ) from None
+
+    @app.get(
+        "/api/v1/evaluations/rag/{artifact_id}", response_model=RagEvaluationResult
+    )
+    async def read_rag_evaluation(artifact_id: str) -> RagEvaluationResult:
+        try:
+            return read_rag_evaluation_artifact(
+                artifact_id, active_settings.artifacts_directory / "evaluations"
+            )
+        except StudioArtifactReadError:
+            raise StudioAPIError(
+                404, "ARTIFACT_NOT_FOUND", "Evaluation result was not found."
+            ) from None
+
+    @app.post(
+        "/api/v1/evaluations/groundedness",
+        response_model=GroundednessEvaluationResult,
+        status_code=201,
+    )
+    async def evaluate_groundedness(request: Request) -> GroundednessEvaluationResult:
+        body = await _parse_json_body(request, GroundednessEvaluationRequest)
+        if not active_settings.allow_live_provider_calls:
+            raise StudioAPIError(
+                409,
+                "LIVE_CALLS_DISABLED",
+                "Groundedness judge calls are disabled for this Studio server.",
+            )
+        binding = runtime.provider_bindings.get(body.provider_id)
+        if binding is None or body.model_id not in binding.model_ids:
+            raise StudioAPIError(
+                422,
+                "MODEL_NOT_REGISTERED",
+                "The selected judge provider/model is not registered locally.",
+            )
+        async with runtime.operations.slot():
+            try:
+                result = await _await_request_operation(
+                    request,
+                    evaluate_with_judge(
+                        provider=binding.provider,
+                        provider_id=binding.provider_id,
+                        model_id=body.model_id,
+                        kind="groundedness",
+                        query=body.query,
+                        answer=body.candidate_answer,
+                        evidence=body.evidence,
+                        dataset_id=body.dataset_id,
+                        dataset_version=body.dataset_version,
+                        corpus_version=body.corpus_version,
+                        retain_raw_response=False,
+                    ),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raise StudioAPIError(
+                    504, "JUDGE_TIMEOUT", "Groundedness evaluation timed out."
+                ) from None
+            except Exception:
+                raise StudioAPIError(
+                    502, "JUDGE_FAILED", "Groundedness evaluation failed."
+                ) from None
+        try:
+            return write_groundedness_artifact(
+                result,
+                active_settings.artifacts_directory / "evaluations" / "groundedness",
+            )
+        except StudioArtifactWriteError:
+            raise StudioAPIError(
+                500,
+                "ARTIFACT_WRITE_FAILED",
+                "Groundedness result could not be stored.",
+            ) from None
+
+    @app.get(
+        "/api/v1/evaluations/groundedness/{artifact_id}",
+        response_model=GroundednessEvaluationResult,
+    )
+    async def read_groundedness(artifact_id: str) -> GroundednessEvaluationResult:
+        try:
+            return read_groundedness_artifact(
+                artifact_id,
+                active_settings.artifacts_directory / "evaluations" / "groundedness",
+            )
+        except StudioArtifactReadError:
+            raise StudioAPIError(
+                404, "ARTIFACT_NOT_FOUND", "Groundedness result was not found."
+            ) from None
+
+    @app.post(
+        "/api/v1/comparisons",
+        response_model=ModelComparisonResult,
+        status_code=201,
+    )
+    async def compare(request: Request) -> ModelComparisonResult:
+        body = await _parse_json_body(request, ModelComparisonRequest)
+        async with runtime.operations.slot():
+            expected_calls = body.expected_call_count()
+            if expected_calls > MAX_STUDIO_COMPARISON_CALLS:
+                raise StudioAPIError(
+                    422,
+                    "COMPARISON_LIMIT",
+                    "Comparison exceeds the local call limit.",
+                )
+            targets: list[ComparisonTarget] = []
+            for target in body.targets:
+                binding = runtime.provider_bindings.get(target.provider_id)
+                if binding is None or target.model_id not in binding.model_ids:
+                    raise StudioAPIError(
+                        422,
+                        "MODEL_NOT_REGISTERED",
+                        "The selected provider/model is not registered locally.",
+                    )
+                if (
+                    binding.requires_live_opt_in
+                    and not active_settings.allow_live_provider_calls
+                ):
+                    raise StudioAPIError(
+                        409,
+                        "LIVE_CALLS_DISABLED",
+                        "Live provider calls are disabled for this Studio server.",
+                    )
+                targets.append(
+                    ComparisonTarget(
+                        provider_id=binding.provider_id,
+                        model_id=target.model_id,
+                        supports_seed=binding.supports_seed,
+                    )
+                )
+            try:
+                comparison = await _await_request_operation(
+                    request,
+                    _run_comparison_with_partial_evidence(
+                        dataset=body.dataset,
+                        targets=tuple(targets),
+                        providers=runtime.provider_registry,
+                        config=body.config,
+                        pricing=body.pricing,
+                    ),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+                if isinstance(comparison, ComparisonCancelledError):
+                    raise comparison
+            except ComparisonCancelledError as error:
+                comparison = error.partial_result
+                artifact_id = _persist_comparison(runtime, comparison)
+                raise StudioAPIError(
+                    408,
+                    "COMPARISON_CANCELLED",
+                    f"Comparison stopped; partial result {artifact_id} was saved.",
+                ) from None
+            except TimeoutError:
+                raise StudioAPIError(
+                    408, "OPERATION_TIMEOUT", "The local operation timed out."
+                ) from None
+            try:
+                _persist_comparison(runtime, comparison)
+            except ComparisonArtifactWriteError:
+                raise StudioAPIError(
+                    500,
+                    "ARTIFACT_WRITE_FAILED",
+                    "Comparison result could not be stored.",
+                ) from None
+        return ModelComparisonResult(
+            artifact_id=comparison.comparison_id,
+            comparison=comparison,
+        )
+
+    @app.get("/api/v1/comparisons/{artifact_id}", response_model=ModelComparisonResult)
+    async def read_comparison(artifact_id: str) -> ModelComparisonResult:
+        if not _is_canonical_uuid(artifact_id):
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Artifact identifier is invalid."
+            )
+        path = (
+            active_settings.artifacts_directory
+            / "comparisons"
+            / artifact_id
+            / "comparison.json"
+        )
+        try:
+            artifact = read_model_comparison_artifact(path)
+        except ComparisonArtifactReadError:
+            raise StudioAPIError(
+                404, "ARTIFACT_NOT_FOUND", "Comparison result was not found."
+            ) from None
+        return ModelComparisonResult(
+            artifact_id=artifact.artifact_id,
+            comparison=artifact.comparison,
+        )
+
+    return app
+
+
+async def _execute_scenario(
+    runtime: StudioRuntime, scenario: Scenario
+) -> ExecutionResult:
+    agentrix = Agentrix(
+        report_dir=runtime.settings.runs_directory,
+        recording_dir=runtime.settings.recordings_directory,
+    )
+    try:
+        register_installed_agent(agentrix, scenario.agent)
+    except AgentPluginError:
+        raise StudioAPIError(
+            409, "AGENT_UNAVAILABLE", "The scenario agent could not be registered."
+        ) from None
+    try:
+        return await agentrix.run(scenario, record=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        raise StudioAPIError(
+            500, "RUN_FAILED", "The local simulation could not be completed."
+        ) from None
+
+
+async def _run_comparison_with_partial_evidence(
+    *,
+    dataset: ModelComparisonDataset,
+    targets: tuple[ComparisonTarget, ...],
+    providers: ModelProviderRegistry,
+    config: ComparisonConfig,
+    pricing: VersionedPricingTable | None,
+) -> ModelComparisonRun | ComparisonCancelledError:
+    try:
+        return await compare_models(
+            dataset=dataset,
+            targets=targets,
+            providers=providers,
+            config=config,
+            pricing=pricing,
+        )
+    except ComparisonCancelledError as error:
+        # Preserve the SDK's partial value as a normal task result. asyncio marks a
+        # task that raises CancelledError as cancelled and discards its subclass
+        # when gathered, which would lose the evidence needed for local persistence.
+        return error
+
+
+async def _parse_json_body[ContractT: BaseModel](
+    request: Request, contract: type[ContractT]
+) -> ContractT:
+    try:
+        return contract.model_validate_json(await request.body(), strict=True)
+    except (ValidationError, ValueError, RecursionError):
+        raise StudioAPIError(
+            422, "INVALID_REQUEST", "Request body or parameters are invalid."
+        ) from None
+
+
+def _scenario_with_faults(
+    scenario: Scenario, faults: tuple[Fault, ...] | None
+) -> Scenario:
+    if faults is None:
+        return scenario
+    if len(faults) > _MAX_STUDIO_RUN_CALLS:
+        raise StudioAPIError(422, "FAULT_LIMIT", "Run fault count exceeds its limit.")
+    value = scenario.model_dump(mode="python", exclude_unset=True)
+    simulation = cast(dict[str, object], value["simulation"])
+    simulation["faults"] = [fault.model_dump(mode="python") for fault in faults]
+    try:
+        configured = Scenario.model_validate(value, strict=True)
+    except Exception:
+        raise StudioAPIError(
+            422, "INVALID_FAULTS", "Fault configuration is invalid."
+        ) from None
+    if len(configured.assertions) > 100:
+        raise StudioAPIError(
+            422, "ASSERTION_LIMIT", "Scenario exceeds its assertion limit."
+        )
+    return configured
+
+
+def _run_summary(result: ExecutionResult) -> RunSummary:
+    return RunSummary(
+        run_id=result.run_id,
+        scenario_id=result.scenario_id,
+        status=result.status,
+        invocation_outcome=result.invocation_outcome,
+        duration_seconds=result.elapsed_seconds,
+        assertions=tuple(
+            AssertionSummary(
+                assertion_type=item.assertion_type,
+                passed=item.passed,
+                evidence_count=(
+                    len(item.evidence_effect_ids)
+                    + len(item.evidence_event_ids)
+                    + len(item.evidence_document_ids or ())
+                ),
+            )
+            for item in result.assertions
+        ),
+        effect_count=len(result.effects),
+        recording_id=result.recording_id,
+        error_code=(
+            result.error.code.value
+            if result.error is not None
+            else result.report_error.code.value
+            if result.report_error is not None
+            else None
+        ),
+    )
+
+
+def _report_summary(report: RunReport) -> RunSummary:
+    return RunSummary(
+        run_id=report.run_id,
+        scenario_id=report.scenario_id,
+        status=report.status,
+        invocation_outcome=report.invocation_outcome,
+        duration_seconds=report.duration_seconds,
+        assertions=tuple(
+            AssertionSummary(
+                assertion_type=item.assertion_type,
+                passed=item.passed,
+                evidence_count=(
+                    len(item.evidence_effect_ids)
+                    + len(item.evidence_event_ids)
+                    + len(item.evidence_document_ids or ())
+                ),
+            )
+            for item in report.assertions
+        ),
+        effect_count=len(report.effects),
+        error_code=None if report.error is None else report.error.code.value,
+    )
+
+
+def _registered_agent_ids() -> tuple[str, ...]:
+    try:
+        from importlib.metadata import entry_points
+
+        names = [
+            entry.name
+            for entry in entry_points(group=AGENT_ENTRY_POINT_GROUP)
+            if isinstance(entry.name, str)
+            and _SCENARIO_ID.fullmatch(entry.name)
+            and len(entry.name) <= 128
+        ]
+    except Exception:
+        return ()
+    return tuple(sorted(set(names)))
+
+
+def _require_agent(runtime: StudioRuntime, agent_id: str) -> None:
+    if agent_id not in runtime.agent_ids:
+        raise StudioAPIError(
+            409, "AGENT_NOT_REGISTERED", "The scenario agent is not installed."
+        )
+
+
+def _require_offline_agent(runtime: StudioRuntime, agent_id: str) -> None:
+    if (
+        not runtime.settings.allow_live_provider_calls
+        and agent_id == "support-policy-rag"
+        and os.environ.get("AGENTRIX_MODEL_PROVIDER", "offline") != "offline"
+    ):
+        raise StudioAPIError(
+            409,
+            "LIVE_CALLS_DISABLED",
+            "Live provider calls are disabled for this Studio server.",
+        )
+
+
+def _persist_comparison(runtime: StudioRuntime, comparison: ModelComparisonRun) -> str:
+    try:
+        write_model_comparison_artifact(
+            comparison, runtime.settings.artifacts_directory / "comparisons"
+        )
+    except ComparisonArtifactWriteError:
+        raise
+    return comparison.comparison_id
+
+
+async def _await_request_operation[OperationResultT](
+    request: Request,
+    operation: Awaitable[OperationResultT],
+    *,
+    timeout_seconds: float,
+) -> OperationResultT:
+    """Bound one operation, propagate cancellation, and watch client disconnects."""
+    task = asyncio.ensure_future(operation)
+    disconnected = asyncio.create_task(_wait_for_disconnect(request))
+    try:
+        done, _ = await asyncio.wait(
+            (task, disconnected),
+            timeout=timeout_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if task in done:
+            return task.result()
+        cancellation_result = await _cancel_operation(task)
+        if isinstance(cancellation_result, ComparisonCancelledError):
+            raise cancellation_result
+        if disconnected in done:
+            raise asyncio.CancelledError
+        raise TimeoutError
+    except asyncio.CancelledError as cancellation:
+        cancellation_result = await _cancel_operation(task)
+        if isinstance(cancellation_result, ComparisonCancelledError):
+            raise cancellation_result from cancellation
+        raise cancellation
+    finally:
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
+
+
+async def _wait_for_disconnect(request: Request) -> None:
+    state = request.scope.get("state", {})
+    disconnect_event = (
+        state.get("studio_disconnect_event") if isinstance(state, dict) else None
+    )
+    if not isinstance(disconnect_event, asyncio.Event):
+        raise StudioAPIError(
+            500,
+            "DISCONNECT_MONITOR_UNAVAILABLE",
+            "The local request could not be monitored.",
+        )
+    await disconnect_event.wait()
+
+
+async def _cancel_operation[OperationResultT](
+    task: asyncio.Future[OperationResultT],
+) -> BaseException | None:
+    if not task.done():
+        task.cancel()
+    outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    return outcome if isinstance(outcome, BaseException) else None
+
+
+def _is_canonical_uuid(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value
+    except (TypeError, ValueError, AttributeError):
+        return False

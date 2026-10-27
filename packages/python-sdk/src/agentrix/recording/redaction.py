@@ -13,7 +13,7 @@ def _sensitive_paths(value: JsonValue, path: str = "$") -> tuple[str, ...]:
     if isinstance(value, dict):
         for key, child in value.items():
             child_path = f"{path}.{key}"
-            if is_sensitive_name(key):
+            if is_sensitive_name(key, child):
                 paths.append(child_path)
             else:
                 paths.extend(_sensitive_paths(child, child_path))

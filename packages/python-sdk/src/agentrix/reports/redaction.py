@@ -8,7 +8,7 @@ REDACTED = "[REDACTED]"
 
 def redact_object(value: JsonObject) -> JsonObject:
     return {
-        key: redact_value(item, sensitive=is_sensitive_name(key))
+        key: redact_value(item, sensitive=is_sensitive_name(key, item))
         for key, item in value.items()
     }
 

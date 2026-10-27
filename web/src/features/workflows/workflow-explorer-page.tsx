@@ -5,6 +5,13 @@ import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
 import type { ConsoleWorkflowTimeBasis } from "@/lib/types";
+import {
+  readSavedWorkflowFilters,
+  removeWorkflowFilter,
+  saveWorkflowFilter,
+  writeSavedWorkflowFilters,
+  type SavedWorkflowFilter,
+} from "@/features/workflows/saved-workflow-filters";
 import "./workflows.css";
 
 const PAGE_SIZE = 50;
@@ -61,6 +68,10 @@ export function WorkflowExplorerPage() {
     ? rawCreatedAfter
     : undefined;
   const [lookupId, setLookupId] = useState("");
+  const [savedFilters, setSavedFilters] = useState(readSavedWorkflowFilters);
+  const [presetName, setPresetName] = useState("");
+  const [savedFilterMessage, setSavedFilterMessage] = useState("");
+  const [selectedPreset, setSelectedPreset] = useState("");
   const [cursorHistory, setCursorHistory] = useState<Array<string | undefined>>([
     undefined,
   ]);
@@ -130,6 +141,55 @@ export function WorkflowExplorerPage() {
     setSearchParams(next, { replace: true });
     setCursorHistory([undefined]);
     setPageIndex(0);
+    setSelectedPreset("");
+  }
+
+  function applySavedFilter(preset: SavedWorkflowFilter) {
+    const next = new URLSearchParams(searchParams);
+    if (preset.status === "ALL") next.delete("status");
+    else next.set("status", preset.status);
+    next.delete("window_seconds");
+    next.delete("as_of");
+    next.delete("time_basis");
+    if (preset.range === "all") {
+      next.delete("range");
+      next.delete("created_after");
+    } else {
+      const duration = TIME_WINDOWS.find((window) => window.value === preset.range)?.durationMs;
+      next.set("range", preset.range);
+      if (duration !== null && duration !== undefined) {
+        next.set("created_after", new Date(Date.now() - duration).toISOString());
+      }
+    }
+    setSearchParams(next, { replace: true });
+    setCursorHistory([undefined]);
+    setPageIndex(0);
+    setSelectedPreset(preset.name);
+  }
+
+  function persistFilters(next: SavedWorkflowFilter[], successMessage: string) {
+    setSavedFilters(next);
+    setSavedFilterMessage(writeSavedWorkflowFilters(next)
+      ? successMessage
+      : "This browser cannot save filters locally.");
+  }
+
+  function saveCurrentFilter() {
+    const next = saveWorkflowFilter(savedFilters, presetName, status as SavedWorkflowFilter["status"], range as SavedWorkflowFilter["range"]);
+    if (!next) {
+      setSavedFilterMessage("Use a name up to 40 characters and keep at most 10 saved filters.");
+      return;
+    }
+    persistFilters(next, `Saved ${presetName.trim()}.`);
+    setSelectedPreset(presetName.trim());
+    setPresetName("");
+  }
+
+  function deleteSelectedFilter() {
+    if (!selectedPreset) return;
+    const next = removeWorkflowFilter(savedFilters, selectedPreset);
+    persistFilters(next, `Removed ${selectedPreset}.`);
+    setSelectedPreset("");
   }
 
   function openWorkflow(event: FormEvent<HTMLFormElement>) {
@@ -236,6 +296,41 @@ export function WorkflowExplorerPage() {
             <> · Updated {formatTimestamp(new Date(query.dataUpdatedAt).toISOString())}</>
           )}
         </span>
+      </section>
+
+      <section className="wf-saved-filters" aria-label="Saved workflow filters">
+        <label className="wf-filter" htmlFor="saved-workflow-filter">
+          <span>Saved view</span>
+          <select
+            id="saved-workflow-filter"
+            value={selectedPreset}
+            onChange={(event) => {
+              const preset = savedFilters.find((item) => item.name === event.target.value);
+              if (preset) applySavedFilter(preset);
+              else setSelectedPreset("");
+            }}
+          >
+            <option value="">Choose a saved filter</option>
+            {savedFilters.map((preset) => <option key={preset.name} value={preset.name}>{preset.name}</option>)}
+          </select>
+        </label>
+        <label className="wf-filter" htmlFor="saved-workflow-filter-name">
+          <span>Save current filters as</span>
+          <input
+            id="saved-workflow-filter-name"
+            value={presetName}
+            maxLength={40}
+            onChange={(event) => setPresetName(event.target.value)}
+            placeholder="e.g. Failed this week"
+          />
+        </label>
+        <button className="wf-button wf-button--quiet" type="button" onClick={saveCurrentFilter}>
+          Save filter
+        </button>
+        <button className="wf-button wf-button--quiet" type="button" onClick={deleteSelectedFilter} disabled={!selectedPreset}>
+          Remove selected
+        </button>
+        <span className="wf-saved-filters__status" role="status" aria-live="polite">{savedFilterMessage}</span>
       </section>
 
       {query.isPending ? (

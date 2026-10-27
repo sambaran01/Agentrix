@@ -3,6 +3,7 @@ import {
   Activity,
   CalendarClock,
   ChevronDown,
+  Cpu,
   Database,
   FlaskConical,
   History,
@@ -20,6 +21,7 @@ import { BrowserRouter, Link, useLocation, useNavigate, useRoutes } from "react-
 import type { RouteObject } from "react-router-dom";
 
 import { api } from "@/lib/api";
+import { CommandPalette } from "@/app/command-palette";
 import "@/styles/app.css";
 
 export interface ConsoleNavigationItem {
@@ -61,11 +63,12 @@ interface ConsoleAppProps {
 
 export function ConsoleApp({ modules }: ConsoleAppProps) {
   const routes = [...buildRouteRegistry(modules), { path: "*", element: <NotFoundPage /> }];
+  const commands = modules.flatMap((module) => module.navigation);
 
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <ConsoleRouter routes={routes} />
+        <ConsoleRouter routes={routes} commands={commands} />
       </BrowserRouter>
     </QueryClientProvider>
   );
@@ -73,15 +76,17 @@ export function ConsoleApp({ modules }: ConsoleAppProps) {
 
 interface ConsoleRouterProps {
   routes: RouteObject[];
+  commands: ConsoleNavigationItem[];
 }
 
-function ConsoleRouter({ routes }: ConsoleRouterProps) {
+function ConsoleRouter({ routes, commands }: ConsoleRouterProps) {
   const content = useRoutes(routes);
-  return <ConsoleShell>{content}</ConsoleShell>;
+  return <ConsoleShell commands={commands}>{content}</ConsoleShell>;
 }
 
 interface ConsoleShellProps {
   children: ReactNode;
+  commands?: readonly ConsoleNavigationItem[];
 }
 
 interface NavigationEntry {
@@ -97,24 +102,31 @@ const CONSOLE_NAVIGATION: NavigationEntry[] = [
     label: "Workflows",
     to: "/workflows",
     icon: Workflow,
-    active: (path, search) => path === "/workflows" && new URLSearchParams(search).get("tab") !== "traces",
+    active: (path, search) => {
+      const tab = new URLSearchParams(search).get("tab");
+      const workflowPage = path === "/workflows" || path === "/workflows/new" || /^\/workflows\/[^/]+$/.test(path);
+      return workflowPage && tab !== "trace" && tab !== "traces";
+    },
   },
-  // Simulation is currently launched from the existing workflow authoring surface.
-  { label: "Simulation Lab", to: "/workflows/new", icon: FlaskConical, active: (path) => path === "/workflows/new" },
-  // Persisted traces are inspected from each workflow's detail route.
-  { label: "Traces", to: "/workflows?tab=traces", icon: Activity, active: (path, search) => (path !== "/workflows/new" && /^\/workflows\/[^/]+$/.test(path)) || (path === "/workflows" && new URLSearchParams(search).get("tab") === "traces") },
+  { label: "Simulation Lab", to: "/simulation", icon: FlaskConical, active: (path) => path === "/simulation" },
+  { label: "Traces", to: "/traces", icon: Activity, active: (path, search) => {
+    const tab = new URLSearchParams(search).get("tab");
+    return path === "/traces" || (/^\/workflows\/[^/]+$/.test(path) && (tab === "trace" || tab === "traces"));
+  } },
   { label: "Replay", to: "/replays/compare", icon: History, active: (path) => path.startsWith("/replays") },
   { label: "Evaluations", to: "/evaluations", icon: ShieldCheck, active: (path) => path.startsWith("/evaluations") },
+  { label: "Models & Providers", to: "/providers", icon: Cpu, active: (path) => path.startsWith("/providers") },
   { label: "Workers & Infra", to: "/workers", icon: Server, active: (path) => path.startsWith("/workers") },
   { label: "Approvals", to: "/approvals", icon: Shield, active: (path) => path.startsWith("/approvals") },
   { label: "Settings", to: "/system", icon: Settings, active: (path) => path.startsWith("/system") },
 ];
 
-export function ConsoleShell({ children }: ConsoleShellProps) {
+export function ConsoleShell({ children, commands = [] }: ConsoleShellProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const [search, setSearch] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -122,7 +134,10 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
       const target = event.target;
       const editing = target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
       const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === "k";
-      if (shortcut || (event.key === "/" && !editing && !event.metaKey && !event.ctrlKey && !event.altKey)) {
+      if (shortcut) {
+        event.preventDefault();
+        setPaletteOpen(true);
+      } else if (event.key === "/" && !editing && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         searchInput.current?.focus();
       }
@@ -267,6 +282,17 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
         </form>
 
         <div className="topbar-actions">
+          <button
+            className="command-palette-trigger"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={paletteOpen}
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Search size={14} aria-hidden="true" />
+            <span>Commands</span>
+            <kbd>Ctrl K</kbd>
+          </button>
           <div className="operator-identity" aria-label="Local Operator">
             <span className="operator-avatar">S</span>
             <span>Local Operator</span>
@@ -313,6 +339,13 @@ export function ConsoleShell({ children }: ConsoleShellProps) {
       <main className="console-main" id="main-content" tabIndex={-1}>
         <div className="console-content">{children}</div>
       </main>
+      {paletteOpen && (
+        <CommandPalette
+          commands={commands}
+          onClose={() => setPaletteOpen(false)}
+          onNavigate={(path) => navigate(path)}
+        />
+      )}
     </div>
   );
 }

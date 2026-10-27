@@ -7,9 +7,15 @@ from agentrix.managed.errors import (
     ManagedCallLimitError,
     ModelProviderError,
     OptionalProviderDependencyError,
+    PartialProviderResponseError,
     ProviderConfigurationError,
+    ProviderConnectionError,
+    ProviderContextOverflowError,
+    ProviderModelNotFoundError,
     ProviderRateLimitError,
+    ProviderRetryExhaustedError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
     RetrievalError,
     RetrievalTimeoutError,
     RetrieverConfigurationError,
@@ -26,12 +32,15 @@ from agentrix.managed.models import (
     RetrievalResponse,
     TokenUsage,
 )
+from agentrix.managed.ollama import OllamaProvider
 from agentrix.managed.providers import (
     DeterministicFakeProvider,
     DuplicateModelProviderError,
     ModelProvider,
     ModelProviderRegistry,
     OpenAIProvider,
+    ProviderCapabilities,
+    provider_capabilities,
 )
 from agentrix.managed.retrieval import (
     DuplicateRetrieverError,
@@ -41,6 +50,11 @@ from agentrix.managed.retrieval import (
 )
 
 __all__ = [
+    "provider_capabilities",
+    "OllamaProvider",
+    "ProviderModelNotFoundError",
+    "ProviderConnectionError",
+    "ProviderCapabilities",
     "DeterministicFakeProvider",
     "DuplicateModelProviderError",
     "DuplicateRetrieverError",
@@ -60,9 +74,13 @@ __all__ = [
     "ModelToolDefinition",
     "OpenAIProvider",
     "OptionalProviderDependencyError",
+    "PartialProviderResponseError",
     "ProviderConfigurationError",
     "ProviderRateLimitError",
+    "ProviderContextOverflowError",
     "ProviderTimeoutError",
+    "ProviderRetryExhaustedError",
+    "ProviderUnavailableError",
     "RetrievalDocument",
     "RetrievalError",
     "RetrievalRequest",

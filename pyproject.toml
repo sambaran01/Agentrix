@@ -16,16 +16,21 @@ agentrix = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
     "mypy>=1.14,<2",
     "psutil>=7.2,<8",
     "pytest>=8,<10",
     "ruff>=0.11,<1",
     "types-PyYAML>=6,<7",
+    "uvicorn>=0.30,<1",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["packages/python-sdk/src"]
+addopts = "-m 'not live'"
+markers = ["live: explicit opt-in external provider evidence"]
 
 [tool.ruff]
 line-length = 88

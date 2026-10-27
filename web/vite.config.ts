@@ -30,6 +30,35 @@ function coordinatorTarget(): string {
   return parsed.origin;
 }
 
+function studioTarget(): string {
+  const configured = process.env.AGENTRIX_CONSOLE_STUDIO_URL;
+  const target = configured ?? "http://127.0.0.1:8765";
+  let parsed: URL;
+
+  try {
+    parsed = new URL(target);
+  } catch {
+    throw new Error("AGENTRIX_CONSOLE_STUDIO_URL must be a valid loopback URL");
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    !["127.0.0.1", "::1", "localhost"].includes(hostname) ||
+    !["http:", "https:"].includes(parsed.protocol) ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (parsed.pathname !== "" && parsed.pathname !== "/") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new Error(
+      "The local Studio proxy accepts only credential-free loopback URLs without a path",
+    );
+  }
+
+  return parsed.origin;
+}
+
 const proxy: Record<string, ProxyOptions> = {
   "/api": {
     target: coordinatorTarget(),
@@ -40,6 +69,16 @@ const proxy: Record<string, ProxyOptions> = {
         if (!shouldForwardOperatorAuthorization(request.method ?? "GET", request.url ?? "/")) {
           proxyRequest.removeHeader("authorization");
         }
+      });
+    },
+  },
+  "/studio-api": {
+    target: studioTarget(),
+    changeOrigin: false,
+    rewrite: (path: string) => path.replace(/^\/studio-api/, ""),
+    configure: (proxyServer) => {
+      proxyServer.on("proxyReq", (proxyRequest) => {
+        proxyRequest.removeHeader("authorization");
       });
     },
   },

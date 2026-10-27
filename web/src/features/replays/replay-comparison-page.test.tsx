@@ -6,7 +6,7 @@ import {
   MAX_REGRESSION_ARTIFACT_BYTES,
   type ComparisonStatus,
 } from "./regression-artifact";
-import { replayComparisonRoutes } from "./routes";
+import { ReplayComparisonPage } from "./replay-comparison-page";
 
 const regressionId = "018f2f5e-7b1a-7abc-8def-0123456789ab";
 
@@ -57,9 +57,7 @@ function renderPage() {
   return render(
     <MemoryRouter initialEntries={["/replays/compare"]}>
       <Routes>
-        {replayComparisonRoutes.routes.map((route) => (
-          <Route key={route.path} path={route.path} element={route.element} />
-        ))}
+        <Route path="/replays/compare" element={<ReplayComparisonPage />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -97,11 +95,75 @@ describe("local replay comparison import", () => {
     renderPage();
     await importArtifact(artifact("MATCH"));
     expect(await screen.findByText(/unverified local file/i)).toBeInTheDocument();
-    const unavailable = await screen.findByRole("region", { name: "Unavailable evidence" });
-    expect(within(unavailable).getByText(/assertions/i)).toBeInTheDocument();
+    const unavailable = await screen.findByRole("region", { name: "Unavailable or missing evidence" });
+    expect(within(unavailable).getAllByText(/assertion outcomes/i).length).toBeGreaterThanOrEqual(1);
     expect(within(unavailable).getByText(/final workflow state/i)).toBeInTheDocument();
-    expect(screen.getByText(/not reevaluated/i)).toBeInTheDocument();
+    expect(screen.getByText(/does not reevaluate assertion outcomes/i)).toBeInTheDocument();
     expect(screen.getByText(/direct network calls.*not sandboxed/i)).toBeInTheDocument();
+  });
+
+  it("compares recorded managed calls and output paths without exposing raw values", async () => {
+    const value = artifact("DIVERGED");
+    value.result.evidence = [
+      {
+        category: "managed_interactions",
+        status: "DIFFERENT",
+        required: true,
+        provenance: "Strict replay checked the ordered managed interactions.",
+      },
+      {
+        category: "agent_output",
+        status: "DIFFERENT",
+        required: true,
+        provenance: "Value-free output path comparison.",
+      },
+      {
+        category: "assertions",
+        status: "UNAVAILABLE",
+        required: false,
+        provenance: "Assertions are not reevaluated during strict replay.",
+      },
+    ];
+    value.result.differences = [
+      {
+        category: "managed_interactions",
+        code: "tool_call_mismatch",
+        path: "/tool_calls",
+        message: "A recorded managed call differs.",
+      },
+      {
+        category: "agent_output",
+        code: "value_changed",
+        path: "/decision",
+        message: "JSON values differ.",
+      },
+    ];
+
+    renderPage();
+    await importArtifact(value);
+
+    expect(await screen.findByRole("table", { name: "Compared evidence" })).toBeInTheDocument();
+    const evidenceTable = screen.getByRole("table", { name: "Compared evidence" });
+    expect(within(evidenceTable).getByText("Managed tool, model, and retrieval calls")).toBeInTheDocument();
+    expect(within(evidenceTable).getByText("Structured agent output")).toBeInTheDocument();
+    expect(screen.getByText("tool_call_mismatch")).toBeInTheDocument();
+    expect(screen.getByText(/\/decision/)).toBeInTheDocument();
+    expect(screen.getByText(/raw before and after values are not stored/i)).toBeInTheDocument();
+    expect(screen.getByText("1.00 s")).toBeInTheDocument();
+    expect(screen.getByText(/Historical regression trend is unavailable/i)).toBeInTheDocument();
+  });
+
+  it("shows omitted evidence categories as not recorded instead of implying a match", async () => {
+    const value = artifact("MATCH");
+    value.result.evidence = [];
+    value.result.unavailable_evidence = [];
+
+    renderPage();
+    await importArtifact(value);
+
+    expect(await screen.findByText(/No comparison evidence was recorded/i)).toBeInTheDocument();
+    expect(within(screen.getByRole("table", { name: "Compared evidence" })).getAllByText("NOT RECORDED")).toHaveLength(4);
+    expect(screen.getByText(/one imported artifact does not provide a historical series/i)).toBeInTheDocument();
   });
 
   it("renders comparison messages as text and never interprets imported HTML", async () => {

@@ -16,8 +16,12 @@ from agentrix.managed.errors import (
     ManagedCallError,
     ManagedCallLimitError,
     ModelProviderError,
+    PartialProviderResponseError,
+    ProviderContextOverflowError,
     ProviderRateLimitError,
+    ProviderRetryExhaustedError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
     RetrievalError,
     RetrievalTimeoutError,
 )
@@ -152,6 +156,14 @@ class ManagedServicesSession:
             if behavior is not None:
                 if behavior is FaultBehavior.PROVIDER_TIMEOUT:
                     raise ProviderTimeoutError()
+                if behavior is FaultBehavior.PROVIDER_UNAVAILABLE:
+                    raise ProviderUnavailableError()
+                if behavior is FaultBehavior.PARTIAL_PROVIDER_RESPONSE:
+                    raise PartialProviderResponseError()
+                if behavior is FaultBehavior.RETRY_EXHAUSTION:
+                    raise ProviderRetryExhaustedError()
+                if behavior is FaultBehavior.CONTEXT_OVERFLOW:
+                    raise ProviderContextOverflowError()
                 if behavior is FaultBehavior.RATE_LIMIT:
                     raise ProviderRateLimitError()
                 if behavior is FaultBehavior.MALFORMED_OUTPUT:

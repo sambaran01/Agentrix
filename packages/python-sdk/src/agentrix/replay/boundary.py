@@ -10,8 +10,14 @@ from agentrix.managed.errors import (
     MalformedRetrievalResponseError,
     ManagedCallLimitError,
     ModelProviderError,
+    PartialProviderResponseError,
+    ProviderConnectionError,
+    ProviderContextOverflowError,
+    ProviderModelNotFoundError,
     ProviderRateLimitError,
+    ProviderRetryExhaustedError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
     RetrievalError,
     RetrievalTimeoutError,
 )
@@ -291,21 +297,40 @@ class ReplayToolBoundary:
             RecordingOutcome.PROVIDER_TIMEOUT,
             RecordingOutcome.RETRIEVAL_TIMEOUT,
         ):
-            raise (
-                ProviderTimeoutError()
-                if outcome is RecordingOutcome.PROVIDER_TIMEOUT
-                else RetrievalTimeoutError()
-            )
+            if outcome is RecordingOutcome.PROVIDER_TIMEOUT:
+                raise ProviderTimeoutError(
+                    provider_request_id=interaction.error.provider_request_id
+                )
+            raise RetrievalTimeoutError()
         if outcome is RecordingOutcome.RATE_LIMIT:
-            raise ProviderRateLimitError()
+            raise ProviderRateLimitError(
+                provider_request_id=interaction.error.provider_request_id
+            )
         if outcome is RecordingOutcome.MALFORMED_MODEL_RESPONSE:
-            raise MalformedModelResponseError()
+            raise MalformedModelResponseError(
+                provider_request_id=interaction.error.provider_request_id
+            )
         if outcome is RecordingOutcome.MALFORMED_RETRIEVAL_RESPONSE:
             raise MalformedRetrievalResponseError()
         if interaction.boundary_type == "model":
             if outcome is RecordingOutcome.MANAGED_CALL_LIMIT:
                 _raise_recorded_limit_error(interaction)
-            error = ModelProviderError(exception_type=interaction.error.exception_type)
+            if interaction.error.code == "provider_connection":
+                raise ProviderConnectionError()
+            if interaction.error.code == "provider_model_not_found":
+                raise ProviderModelNotFoundError()
+            if interaction.error.code == "provider_unavailable":
+                raise ProviderUnavailableError()
+            if interaction.error.code == "partial_provider_response":
+                raise PartialProviderResponseError()
+            if interaction.error.code == "provider_retry_exhausted":
+                raise ProviderRetryExhaustedError()
+            if interaction.error.code == "context_overflow":
+                raise ProviderContextOverflowError()
+            error = ModelProviderError(
+                exception_type=interaction.error.exception_type,
+                provider_request_id=interaction.error.provider_request_id,
+            )
             error.code = interaction.error.code
             raise error
         if interaction.boundary_type == "retriever":

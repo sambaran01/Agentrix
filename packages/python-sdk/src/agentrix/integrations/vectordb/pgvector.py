@@ -11,6 +11,7 @@ from .base import (
     ManagedVectorRetriever,
     ScoreSemantics,
     VectorHit,
+    VectorIndexProfile,
     VectorStoreConfigurationError,
 )
 
@@ -35,6 +36,7 @@ class PgVectorRetriever(ManagedVectorRetriever):
         metric: PgVectorMetric = "cosine",
         connect_timeout: float = 5.0,
         query_timeout_ms: int = 10_000,
+        index_profile: VectorIndexProfile | None = None,
     ) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise VectorStoreConfigurationError("pgvector DSN is required")
@@ -61,6 +63,8 @@ class PgVectorRetriever(ManagedVectorRetriever):
         super().__init__(
             embedding_provider=embedding_provider,
             metric_identity=f"pgvector:{metric}",
+            index_profile=index_profile,
+            index_id=table_name,
         )
 
     def _query(

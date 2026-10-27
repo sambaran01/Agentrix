@@ -38,21 +38,18 @@ jobs:
       - name: Verify core install without LangGraph
         run: uv run python -c "import agentrix, sys; assert 'langgraph' not in sys.modules; assert 'langchain_core' not in sys.modules; assert 'httpx' not in sys.modules"
       - run: uv run agentrix --help
-      - name: Install optional integration dependencies
-        run: uv sync --locked --all-packages --all-extras
-      - name: Run Chroma, Qdrant, and real pgvector adapter acceptance
+      - name: Install optional integrations without Chroma
+        run: >-
+          uv sync --locked --all-packages
+          --extra durable --extra worker --extra otel
+          --extra langchain --extra langgraph
+          --extra openai --extra ollama
+          --extra qdrant --extra pgvector --extra studio
+      - name: Run optional Qdrant and real pgvector adapter acceptance
         run: uv run pytest -q tests/test_vectordb_integrations.py -ra
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy packages/python-sdk/src
-      - name: Audit locked dependencies (known unpatched Chroma advisories only)
-        # This is a scoped exception, not a clean audit; see docs/M4_RAG_ACCEPTANCE.md.
-        run: >-
-          uv audit --locked
-          --ignore-until-fixed PYSEC-2026-311
-          --ignore-until-fixed PYSEC-2026-3813
-          --ignore-until-fixed PYSEC-2026-3814
-          --ignore-until-fixed PYSEC-2026-3815
       - run: uv run agentrix --help
       - run: uv run agentrix validate scenarios/examples/refund-safe.yaml
       - run: uv run agentrix validate scenarios/examples/refund-langgraph-safe.yaml
@@ -191,11 +188,40 @@ jobs:
           extras_python="$RUNNER_TEMP/agentrix-extras/bin/python"
           extras_cli="$RUNNER_TEMP/agentrix-extras/bin/agentrix"
           wheel_url=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$wheel")
-          uv pip install --python "$extras_python" "agentrix[durable,worker,langchain,langgraph,openai,chroma,qdrant,pgvector,rag] @ $wheel_url"
+          uv pip install --python "$extras_python" "agentrix[durable,worker,otel,langchain,langgraph,openai,ollama,qdrant,pgvector,studio] @ $wheel_url"
           uv pip check --python "$extras_python"
-          "$extras_python" -c "import httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient"
+          "$extras_python" -c "import importlib.util as u; import httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient; assert u.find_spec('chromadb') is None"
           "$extras_cli" --help
       - run: uv run pytest
+      - name: Audit all locked dependencies
+        # Keep this after all Python tests so known advisories remain visible without skipping acceptance.
+        run: uv audit --locked
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.10.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Typecheck frontend
+        working-directory: web
+        run: npm run typecheck
+      - name: Lint frontend
+        working-directory: web
+        run: npm run lint
+      - name: Test frontend
+        working-directory: web
+        run: npm run test -- --run
+      - name: Build frontend
+        working-directory: web
+        run: npm run build
 
   rust:
     name: Rust workspace
@@ -267,7 +293,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install the locked Python SDK and durable extra
-        run: uv sync --locked --all-packages --all-extras
+        run: uv sync --locked --all-packages --extra durable --extra worker --extra langgraph --extra otel
       - name: Build coordinator with deterministic acceptance handlers
         run: cargo build --locked -p agentrix-coordinator --features test-support
       - name: Exercise Python SDK against Rust and disposable PostgreSQL
@@ -323,7 +349,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install locked Python workspace and benchmark tooling
-        run: uv sync --locked --all-packages --all-extras
+        run: uv sync --locked --all-packages --extra durable --extra worker --extra otel
       - name: Build coordinator and worker with provider fixture support
         run: cargo build --locked -p agentrix-coordinator -p agentrix-worker --features agentrix-coordinator/test-support
       - name: Run bounded real-process Redis and PostgreSQL load smoke

@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useRoutes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiMocks = vi.hoisted(() => ({
@@ -13,6 +13,19 @@ const apiMocks = vi.hoisted(() => ({
 vi.mock("@/lib/api", () => ({ api: apiMocks }));
 
 import { ConsoleShell } from "@/app/console-app";
+import { traceModule } from "@/features/traces/routes";
+
+function LocationText() {
+  return <output data-testid="current-path">{useLocation().pathname}</output>;
+}
+
+function TraceNavigationHarness() {
+  const content = useRoutes([
+    { path: "/", element: <h1>Overview test page</h1> },
+    ...traceModule.routes,
+  ]);
+  return <ConsoleShell commands={traceModule.navigation}>{content}</ConsoleShell>;
+}
 
 describe("ConsoleShell search", () => {
   beforeEach(() => {
@@ -47,17 +60,70 @@ describe("ConsoleShell search", () => {
     expect(await screen.findByRole("option", { name: /research_agent/ })).toBeInTheDocument();
   });
 
-  it("marks only Traces active when the shared Workflows path selects the traces view", () => {
+  it("opens the command palette with Ctrl+K and navigates by keyboard", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/workflows?tab=traces"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/"]}>
+          <ConsoleShell commands={[{ label: "Traces", to: "/traces", section: "Observability" }]}>
+            <LocationText />
+          </ConsoleShell>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.getByRole("dialog", { name: "Navigate Agentrix" })).toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "Search pages and recent workflows" })).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole("searchbox", { name: "Search pages and recent workflows" }), { key: "Enter" });
+
+    await waitFor(() => expect(screen.getByTestId("current-path")).toHaveTextContent("/traces"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("closes the command palette with Escape", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(<QueryClientProvider client={client}><MemoryRouter><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+    fireEvent.click(screen.getByRole("button", { name: /Commands/ }));
+    fireEvent.keyDown(screen.getByRole("searchbox", { name: "Search pages and recent workflows" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("marks Traces active on the independent trace index", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/traces"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
 
     expect(screen.getByRole("link", { name: "Traces" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Workflows" })).not.toHaveAttribute("aria-current", "page");
   });
 
-  it("marks only Simulation Lab active on the workflow creation route", () => {
+  it("opens the actual Traces page content from primary navigation", async () => {
+    apiMocks.listConsoleWorkflows.mockResolvedValue({ items: [], total: 0, has_more: false });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/workflows/new"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/"]}><TraceNavigationHarness /></MemoryRouter></QueryClientProvider>);
+    expect(screen.getByRole("heading", { name: "Overview test page" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Traces" }));
+    expect(await screen.findByRole("heading", { name: "Traces" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Overview test page" })).not.toBeInTheDocument();
+  });
+
+  it("keeps workflow and trace navigation active for their respective detail views", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const { unmount } = render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/workflows/workflow-42?tab=graph"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+
+    expect(screen.getByRole("link", { name: "Workflows" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Traces" })).not.toHaveAttribute("aria-current", "page");
+    unmount();
+
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/workflows/workflow-42?tab=trace"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
+    expect(screen.getByRole("link", { name: "Traces" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Workflows" })).not.toHaveAttribute("aria-current", "page");
+  });
+
+  it("marks Simulation Lab active on its independent simulation route", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/simulation"]}><ConsoleShell><div>Console content</div></ConsoleShell></MemoryRouter></QueryClientProvider>);
 
     expect(screen.getByRole("link", { name: "Simulation Lab" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Traces" })).not.toHaveAttribute("aria-current", "page");

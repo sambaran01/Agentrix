@@ -1,0 +1,543 @@
+export type StudioFaultBehavior =
+  | "timeout_before_execution"
+  | "timeout_after_commit"
+  | "error_response"
+  | "provider_timeout"
+  | "provider_error"
+  | "provider_unavailable"
+  | "partial_provider_response"
+  | "retry_exhaustion"
+  | "context_overflow"
+  | "rate_limit"
+  | "malformed_output"
+  | "empty_response"
+  | "invalid_tool_call"
+  | "invalid_tool_arguments"
+  | "retrieval_timeout"
+  | "empty_results"
+  | "partial_results"
+  | "stale_document"
+  | "malformed_response"
+  | "backend_error"
+  | "connection_failure"
+  | "increased_latency"
+  | "duplicate_documents"
+  | "irrelevant_document_injection"
+  | "contradictory_document_injection"
+  | "score_perturbation"
+  | "result_reordering"
+  | "metadata_omission"
+  | "missing_citation_identifiers"
+  | "truncated_document_content"
+  | "embedding_dimension_mismatch";
+
+export type StudioRetrievalFaultTransform =
+  | "empty_results"
+  | "partial_results"
+  | "duplicate_documents"
+  | "irrelevant_document_injection"
+  | "contradictory_document_injection"
+  | "score_perturbation"
+  | "result_reordering"
+  | "metadata_omission"
+  | "missing_citation_identifiers"
+  | "truncated_document_content"
+  | "embedding_dimension_mismatch";
+
+export interface StudioScenarioListItem {
+  scenario_id: string;
+  agent_id: string;
+  schema_version: number;
+  fault_count: number;
+  assertion_count: number;
+}
+
+export interface StudioScenarioFault {
+  target_type: "tool" | "model" | "retriever";
+  target: string;
+  occurrence: number;
+  behavior: StudioFaultBehavior;
+  transforms: StudioRetrievalFaultTransform[];
+  seed: number;
+  latency_ms: number;
+}
+
+export interface StudioScenarioDetail {
+  item: StudioScenarioListItem;
+  faults: StudioScenarioFault[];
+  assertion_types: string[];
+  limits: {
+    max_tool_calls: number | null;
+    max_model_calls: number | null;
+    max_retrieval_calls: number | null;
+    timeout_seconds: number | null;
+  };
+}
+
+export interface StudioScenarioPage {
+  items: StudioScenarioListItem[];
+  limit: number;
+  offset: number;
+  total: number;
+}
+
+export type StudioRunFault = StudioScenarioFault;
+
+export interface StudioRunRequest {
+  scenario_id: string;
+  faults?: StudioRunFault[] | null;
+}
+
+export interface StudioRunSummary {
+  run_id: string;
+  scenario_id: string;
+  status: "CREATED" | "RUNNING" | "PASSED" | "FAILED" | "ERROR" | "TIMED_OUT";
+  invocation_outcome: "not_started" | "succeeded" | "error" | "timed_out";
+  duration_seconds: number;
+  assertions: Array<{
+    assertion_type: string;
+    passed: boolean;
+    evidence_count: number;
+  }>;
+  effect_count: number;
+  recording_id: string | null;
+  error_code: string | null;
+}
+
+export interface StudioRunResponse {
+  result: StudioRunSummary;
+}
+
+export interface StudioProviderSummary {
+  provider_id: string;
+  adapter: string;
+  model_ids: string[];
+  tool_calls: boolean;
+  model_listing: boolean;
+  supports_seed: boolean;
+  configured: boolean;
+  secret_configured: boolean;
+  live_calls_enabled: boolean;
+  health_status: "not_checked" | "available" | "unavailable";
+}
+
+export interface StudioProviderPage {
+  items: StudioProviderSummary[];
+}
+
+export interface StudioProviderHealth {
+  provider_id: string;
+  status: "available" | "unavailable";
+  installed_model_ids: string[];
+  configured_model_available: boolean | null;
+  duration_ms: number;
+}
+
+export interface StudioProviderTest {
+  provider_id: string;
+  model_id: string;
+  status: "available";
+  duration_ms: number;
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number } | null;
+}
+
+export interface StudioHealth {
+  status: "ready";
+  api_version: 1;
+  scenario_count: number;
+  agent_count: number;
+  provider_count: number;
+}
+
+export interface StudioRagEvaluationRequest {
+  dataset_id: string;
+  dataset_version: string;
+  corpus_version: string;
+  k: number;
+  samples: Array<{
+    query_id: string;
+    ranked_document_ids: string[];
+    relevance: Record<string, number>;
+    retrieval_latency_ms?: number | null;
+    answer_result?: {
+      passed: boolean;
+      evidence_scope: "deterministic_fixture_checks";
+      checks: Array<{
+        name: string;
+        status: "PASS" | "FAIL" | "UNAVAILABLE" | "NOT_REQUESTED";
+        message: string;
+        observed_count: number;
+      }>;
+      retrieved_document_ids: string[];
+    } | null;
+  }>;
+}
+
+export interface StudioMetricAggregate {
+  status: "AVAILABLE" | "UNAVAILABLE";
+  sample_count: number;
+  unavailable_count: number;
+  mean: number | null;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  evidence_scope?: string;
+}
+
+export interface StudioRagEvaluation {
+  schema_version: 1;
+  evaluator_version: string;
+  dataset_id: string;
+  dataset_version: string;
+  corpus_version: string;
+  k: number;
+  sample_count: number;
+  examples: Array<{
+    query_id: string;
+    retrieval: {
+      k: number;
+      status: "AVAILABLE" | "UNAVAILABLE";
+      recall_at_k: number | null;
+      precision_at_k: number | null;
+      hit_rate_at_k: number | null;
+      mean_reciprocal_rank: number | null;
+      ndcg_at_k: number | null;
+      ranked_unique_document_ids: string[];
+      duplicate_count: number;
+      unjudged_document_ids: string[];
+    };
+    retrieval_latency_ms: number | null;
+    answer_passed: boolean | null;
+    citation_valid: boolean | null;
+    failed_answer_checks: string[];
+    unavailable_answer_checks: string[];
+  }>;
+  recall_at_k: StudioMetricAggregate;
+  precision_at_k: StudioMetricAggregate;
+  hit_rate_at_k: StudioMetricAggregate;
+  mean_reciprocal_rank: StudioMetricAggregate;
+  ndcg_at_k: StudioMetricAggregate;
+  retrieval_latency_ms: StudioMetricAggregate;
+  citation_validity: StudioMetricAggregate;
+}
+
+export interface StudioRagEvaluationResponse {
+  artifact_id: string;
+  artifact_schema_version: 1;
+  result: StudioRagEvaluation;
+}
+
+export interface StudioGroundednessRequest {
+  provider_id: string;
+  model_id: string;
+  dataset_id: string;
+  dataset_version: string;
+  corpus_version: string;
+  query: string;
+  candidate_answer: string;
+  evidence: Array<{
+    document_id: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+    score?: number | null;
+    raw_score?: number | null;
+    score_semantics?: string;
+    score_higher_is_better?: boolean | null;
+    version?: string | null;
+  }>;
+}
+
+export interface StudioGroundednessResult {
+  schema_version: 1;
+  status: "AVAILABLE" | "ERROR";
+  kind: "groundedness" | "relevance";
+  provider_id: string;
+  model_id: string;
+  provider_model_id: string | null;
+  rubric_id: string;
+  rubric_version: string;
+  prompt_version: string;
+  dataset_id: string;
+  dataset_version: string;
+  corpus_version: string;
+  score: number | null;
+  label: string | null;
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number } | null;
+  cost_usd: number | null;
+  cost_evidence_source: string | null;
+  error_category: "invalid_judge_input" | "provider_error" | "malformed_judge_response" | null;
+  raw_response: null;
+}
+
+export interface StudioGroundednessResponse {
+  artifact_id: string;
+  artifact_schema_version: 1;
+  result: StudioGroundednessResult;
+}
+
+export interface StudioComparisonRequest {
+  dataset: {
+    schema_version: 1;
+    dataset_id: string;
+    dataset_version: string;
+    corpus_version?: string | null;
+    rag_k?: number;
+    samples: Array<{
+      sample_id: string;
+      messages: Array<{
+        role: "system" | "developer" | "user" | "assistant" | "tool";
+        content: string;
+        name?: string | null;
+        tool_call_id?: string | null;
+      }>;
+      tools?: Array<{
+        name: string;
+        description?: string;
+        parameters: Record<string, unknown>;
+      }>;
+      expect_json?: boolean;
+      expected_output?: Record<string, unknown> | null;
+      expected_tool_calls?: Array<{
+        name: string;
+        arguments?: Record<string, unknown>;
+      }> | null;
+      rag?: {
+        ranked_document_ids?: string[];
+        relevance?: Record<string, number>;
+        documents?: Array<{
+          document_id: string;
+          content: string;
+          metadata?: Record<string, unknown>;
+          score?: number | null;
+          raw_score?: number | null;
+          score_semantics?: string;
+          score_higher_is_better?: boolean | null;
+          version?: string | null;
+        }>;
+        answer_spec?: {
+          required_fields?: string[];
+          citation_field?: string;
+          required_citations?: boolean;
+          expected_citation_ids?: string[];
+          required_facts?: string[];
+          forbidden_claims?: string[];
+          contradictory_facts?: string[];
+          expected_abstention?: boolean | null;
+          decision_field?: string;
+          abstention_value?: string;
+        } | null;
+        retrieval_latency_ms?: number | null;
+      } | null;
+    }>;
+  };
+  targets: Array<{ provider_id: string; model_id: string; supports_seed?: boolean }>;
+  config: {
+    trials: number;
+    base_seed: number;
+    request_timeout_seconds: number;
+    generation_parameters: {
+      temperature?: number | null;
+      top_p?: number | null;
+      max_tokens: number;
+      stop?: string[] | null;
+      seed?: number | null;
+    };
+  };
+  pricing?: {
+    source_id: string;
+    version: string;
+    entries: Array<{
+      provider_id: string;
+      model_id: string;
+      input_usd_per_million_tokens: number;
+      output_usd_per_million_tokens: number;
+    }>;
+  } | null;
+}
+
+export interface StudioComparisonRun {
+  schema_version: 1;
+  evaluator_version: string;
+  comparison_id: string;
+  status: "COMPLETE" | "PARTIAL";
+  started_at: string;
+  ended_at: string;
+  dataset_id: string;
+  dataset_version: string;
+  corpus_version: string | null;
+  rag_k: number;
+  dataset_sha256: string;
+  config_sha256: string;
+  config_summary: Record<string, unknown>;
+  trials: number;
+  sample_count: number;
+  expected_call_count: number;
+  attempted_call_count: number;
+  uncertainty_label: "single_observation" | "small_sample" | "bounded_sample";
+  interpretation_note: string;
+  targets: Array<{
+    target: { provider_id: string; model_id: string; supports_seed: boolean };
+    status: "COMPLETE" | "PARTIAL";
+    expected_call_count: number;
+    attempted_call_count: number;
+    failure_count: number;
+    samples: Array<Record<string, unknown>>;
+    task_pass_rate: StudioMetricAggregate;
+    assertion_pass_rate: StudioMetricAggregate;
+    structured_output_validity: StudioMetricAggregate;
+    tool_call_correctness: StudioMetricAggregate;
+    latency_ms: StudioMetricAggregate;
+    usage: Record<string, unknown>;
+    cost: Record<string, unknown>;
+    rag_metrics: Record<string, unknown> | null;
+  }>;
+}
+
+export interface StudioComparisonResponse {
+  artifact_id: string;
+  artifact_schema_version: 1;
+  comparison: StudioComparisonRun;
+}
+
+export class StudioApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(status: number, code: string | null) {
+    super(`Studio API request failed (${status})`);
+    this.name = "StudioApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+interface ErrorEnvelope {
+  error?: { code?: unknown };
+}
+
+function queryString(values: Record<string, string | number | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
+async function request<T>(
+  route: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const response = await fetch(`/studio-api/api/v1${route}`, {
+    ...init,
+    headers: {
+      Accept: "application/json",
+      ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...init.headers,
+    },
+    credentials: "omit",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    let code: string | null = null;
+    try {
+      const body = (await response.json()) as ErrorEnvelope;
+      if (typeof body.error?.code === "string") code = body.error.code;
+    } catch {
+      // Keep transport and response details out of user-visible errors.
+    }
+    throw new StudioApiError(response.status, code);
+  }
+  return (await response.json()) as T;
+}
+
+function segment(value: string): string {
+  return encodeURIComponent(value);
+}
+
+export const studioApi = {
+  health(signal?: AbortSignal): Promise<StudioHealth> {
+    return request("/health", { signal });
+  },
+  listScenarios(
+    query: { limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<StudioScenarioPage> {
+    return request(
+      `/scenarios${queryString({ limit: query.limit, offset: query.offset })}`,
+      { signal },
+    );
+  },
+  getScenario(id: string, signal?: AbortSignal): Promise<StudioScenarioDetail> {
+    return request(`/scenarios/${segment(id)}`, { signal });
+  },
+  listProviders(signal?: AbortSignal): Promise<StudioProviderPage> {
+    return request("/providers", { signal });
+  },
+  checkProviderHealth(providerId: string, signal?: AbortSignal): Promise<StudioProviderHealth> {
+    return request(`/providers/${segment(providerId)}/health`, { method: "POST", signal });
+  },
+  testProvider(
+    providerId: string,
+    body: { model_id: string },
+    signal?: AbortSignal,
+  ): Promise<StudioProviderTest> {
+    return request(`/providers/${segment(providerId)}/test`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  runScenario(
+    body: StudioRunRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioRunResponse> {
+    return request("/runs", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getRun(id: string, signal?: AbortSignal): Promise<StudioRunResponse> {
+    return request(`/runs/${segment(id)}`, { signal });
+  },
+  evaluateRag(
+    body: StudioRagEvaluationRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioRagEvaluationResponse> {
+    return request("/evaluations/rag", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getRagEvaluation(id: string, signal?: AbortSignal): Promise<StudioRagEvaluationResponse> {
+    return request(`/evaluations/rag/${segment(id)}`, { signal });
+  },
+  evaluateGroundedness(
+    body: StudioGroundednessRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioGroundednessResponse> {
+    return request("/evaluations/groundedness", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getGroundedness(id: string, signal?: AbortSignal): Promise<StudioGroundednessResponse> {
+    return request(`/evaluations/groundedness/${segment(id)}`, { signal });
+  },
+  compare(
+    body: StudioComparisonRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioComparisonResponse> {
+    return request("/comparisons", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getComparison(id: string, signal?: AbortSignal): Promise<StudioComparisonResponse> {
+    return request(`/comparisons/${segment(id)}`, { signal });
+  },
+};

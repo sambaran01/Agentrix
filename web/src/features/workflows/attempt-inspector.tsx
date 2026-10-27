@@ -18,6 +18,9 @@ type AttemptInspectorProps = {
   spans: readonly DiagnosticSpan[];
   loading?: boolean;
   error?: boolean;
+  spansLoading?: boolean;
+  spansUnavailable?: boolean;
+  spansMayBeIncomplete?: boolean;
   onRetry?: () => void;
   onOpenTrace?: () => void;
 };
@@ -27,6 +30,9 @@ export function AttemptInspector({
   spans,
   loading = false,
   error = false,
+  spansLoading = false,
+  spansUnavailable = false,
+  spansMayBeIncomplete = false,
   onRetry,
   onOpenTrace,
 }: AttemptInspectorProps) {
@@ -52,11 +58,35 @@ export function AttemptInspector({
   const correlatedSpans = spans.filter((span) => span.attempt_id === attempt.id);
   const generations = [...new Set(correlatedSpans.map((span) => span.registration_generation))];
   const durationMs = durationBetween(attempt.started_at, attempt.completed_at);
-  const diagnosticStatus = correlatedSpans.length === 0
-    ? "No correlated spans persisted"
-    : correlatedSpans.some((span) => !span.capture_complete || span.dropped_count > 0)
-      ? "Partial diagnostic capture"
-      : "Spans persisted; workflow trace completeness is shown separately";
+  const hasIncompleteCapture = correlatedSpans.some(
+    (span) => !span.capture_complete || span.dropped_count > 0,
+  );
+  const diagnosticStatus = spansLoading
+    ? "Loading diagnostic spans"
+    : spansUnavailable
+      ? "Unavailable · diagnostic span query failed"
+      : correlatedSpans.length === 0
+        ? spansMayBeIncomplete
+          ? "No correlated spans on the first fetched page; additional pages may contain them"
+          : "No correlated spans persisted"
+        : hasIncompleteCapture
+          ? "Partial diagnostic capture"
+          : spansMayBeIncomplete
+            ? "Spans found on the first fetched page; additional pages may contain more"
+            : "Spans persisted; workflow trace completeness is shown separately";
+  const generationEvidence = spansLoading
+    ? "Loading diagnostic spans"
+    : spansUnavailable
+      ? "Unavailable · diagnostic span query failed"
+      : generations.length === 1
+        ? spansMayBeIncomplete
+          ? `${generations[0]} observed on the first fetched page; additional pages may contain more`
+          : generations[0]
+        : generations.length > 1
+          ? "Conflicting correlated evidence"
+          : spansMayBeIncomplete
+            ? "Unavailable · no correlated spans on the first fetched page; additional pages may contain them"
+            : "Unavailable · no correlated span records";
 
   return (
     <section className="wf-panel" aria-label={`Attempt ${attempt.attempt_number} details`}>
@@ -73,13 +103,7 @@ export function AttemptInspector({
               {attempt.worker_id}
             </Link>
           </Field>
-          <Field label="Worker generation">
-            {generations.length === 1
-              ? generations[0]
-              : generations.length > 1
-                ? "Conflicting correlated evidence"
-                : "Unavailable · no correlated span records"}
-          </Field>
+          <Field label="Worker generation">{generationEvidence}</Field>
           <Field label="Fencing token">{attempt.fencing_token}</Field>
           <Field label="Attempt started">{formatTimestamp(attempt.started_at)}</Field>
           <Field label="Handler started">{formatTimestamp(attempt.handler_started_at)}</Field>
@@ -97,7 +121,9 @@ export function AttemptInspector({
             {attempt.next_eligible_at && ` · eligible ${formatTimestamp(attempt.next_eligible_at)}`}
           </Field>
           <Field label="Diagnostic evidence">
-            {diagnosticStatus} · {correlatedSpans.length} span{correlatedSpans.length === 1 ? "" : "s"}
+            {diagnosticStatus}
+            {!spansLoading && !spansUnavailable &&
+              ` · ${correlatedSpans.length} span${correlatedSpans.length === 1 ? "" : "s"}`}
             {correlatedSpans.length > 0 && onOpenTrace && (
               <>
                 {" "}
