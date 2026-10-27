@@ -20,21 +20,36 @@ def test_real_provider_construction_does_not_import_optional_dependencies(
     original = importlib.import_module
 
     def forbidden(name: str, package: str | None = None):
-        if name in {"openai", "httpx", "chromadb", "qdrant_client"}:
+        if name in {"openai", "httpx", "google.genai", "chromadb", "qdrant_client"}:
             pytest.fail("constructor must not import optional transports")
         return original(name, package)
 
     monkeypatch.setattr(importlib, "import_module", forbidden)
-    for choice in ("openai", "ollama"):
+    for choice in ("openai", "ollama", "gemini"):
+        dimension = 768 if choice == "gemini" else 2
         provider = configured_embedding_provider(
             {
                 "AGENTRIX_EMBEDDING_PROVIDER": choice,
                 "AGENTRIX_EMBEDDING_MODEL": "explicit-model",
-                "AGENTRIX_EMBEDDING_DIMENSION": "2",
+                "AGENTRIX_EMBEDDING_DIMENSION": str(dimension),
             }
         )
-        assert provider.dimension == 2
+        assert provider.dimension == dimension
         assert provider.model_id == "explicit-model"
+
+
+def test_gemini_can_be_selected_explicitly_for_semantic_embeddings() -> None:
+    provider = configured_embedding_provider(
+        {
+            "AGENTRIX_EMBEDDING_PROVIDER": "gemini",
+            "AGENTRIX_EMBEDDING_MODEL": "gemini-embedding-001",
+            "AGENTRIX_EMBEDDING_DIMENSION": "768",
+        }
+    )
+
+    assert provider.profile.provider == "gemini"
+    assert provider.profile.model_id == "gemini-embedding-001"
+    assert provider.dimension == 768
 
 
 def test_total_batch_bytes_are_bounded() -> None:
@@ -68,14 +83,14 @@ def test_no_real_provider_is_selected_implicitly(choice: str | None) -> None:
         configured_embedding_provider(config)
 
 
-@pytest.mark.parametrize("choice", ["openai", "ollama"])
+@pytest.mark.parametrize("choice", ["openai", "ollama", "gemini"])
 def test_missing_optional_transport_is_actionable_and_lazy(
     choice: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     original = importlib.import_module
 
     def missing(name: str, package: str | None = None):
-        if name in {"openai", "httpx"}:
+        if name in {"openai", "httpx", "google.genai"}:
             raise ImportError("private environment detail")
         return original(name, package)
 
@@ -83,9 +98,10 @@ def test_missing_optional_transport_is_actionable_and_lazy(
         {
             "AGENTRIX_EMBEDDING_PROVIDER": choice,
             "AGENTRIX_EMBEDDING_MODEL": "explicit-model",
-            "AGENTRIX_EMBEDDING_DIMENSION": "2",
+            "AGENTRIX_EMBEDDING_DIMENSION": "768" if choice == "gemini" else "2",
         }
     )
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-credential")
     monkeypatch.setattr(importlib, "import_module", missing)
     with pytest.raises(ImportError, match=rf"agentrix\[{choice}\]") as caught:
         provider.embed_query("one")

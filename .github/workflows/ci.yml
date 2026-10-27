@@ -35,16 +35,24 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync --locked --all-packages
-      - name: Verify core install without LangGraph
-        run: uv run python -c "import agentrix, sys; assert 'langgraph' not in sys.modules; assert 'langchain_core' not in sys.modules; assert 'httpx' not in sys.modules"
+      - name: Verify core imports without optional provider or framework SDKs
+        run: uv run pytest -q tests/test_multi_provider_imports.py tests/test_langgraph_optional.py
       - run: uv run agentrix --help
       - name: Install optional integrations without Chroma
         run: >-
           uv sync --locked --all-packages
           --extra durable --extra worker --extra otel
           --extra langchain --extra langgraph
-          --extra openai --extra ollama
+          --extra openai --extra gemini --extra anthropic --extra openrouter --extra ollama
           --extra qdrant --extra pgvector --extra studio
+      - name: Verify provider SDK extras are installed
+        run: uv run python -c "import anthropic, google.genai, httpx, httpx2, openai"
+      - name: Run offline multi-provider contract acceptance
+        run: >-
+          uv run pytest -q tests/test_multi_provider_imports.py
+          tests/test_gemini_provider.py tests/test_gemini_embeddings.py
+          tests/test_anthropic_provider.py tests/test_openrouter_provider.py
+          tests/test_multi_provider_sdk_http.py
       - name: Run optional Qdrant and real pgvector adapter acceptance
         run: uv run pytest -q tests/test_vectordb_integrations.py -ra
       - run: uv run ruff check .
@@ -162,7 +170,7 @@ jobs:
           uv pip install --python "$core_python" "$wheel"
           uv pip check --python "$core_python"
           "$core_cli" --help
-          "$core_python" -c "import importlib.metadata as m, importlib.util as u; d=m.distribution('agentrix'); assert d.version == '0.1.0'; assert any(e.group == 'agentrix.agents' and e.name == 'support-policy-rag' for e in d.entry_points); assert u.find_spec('langgraph') is None; assert u.find_spec('openai') is None; assert u.find_spec('httpx') is None"
+          "$core_python" -c "import importlib.metadata as m, importlib.util as u; import agentrix; from agentrix.managed import AnthropicProvider, GeminiProvider, OpenRouterProvider; from agentrix.integrations.gemini_embeddings import GeminiEmbeddings; d=m.distribution('agentrix'); assert d.version == '0.1.0'; assert any(e.group == 'agentrix.agents' and e.name == 'support-policy-rag' for e in d.entry_points); assert all(u.find_spec(name) is None for name in ('langgraph', 'openai', 'anthropic', 'google', 'httpx')); AnthropicProvider(); GeminiProvider(); OpenRouterProvider(); GeminiEmbeddings(dimension=128)"
           safe_output=$("$core_cli" test scenarios/examples/refund-safe.yaml --runs-dir "$RUNNER_TEMP/core-runs")
           printf '%s\n' "$safe_output"
           printf '%s\n' "$safe_output" | grep -q 'Status: PASSED'
@@ -188,9 +196,9 @@ jobs:
           extras_python="$RUNNER_TEMP/agentrix-extras/bin/python"
           extras_cli="$RUNNER_TEMP/agentrix-extras/bin/agentrix"
           wheel_url=$(python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().as_uri())' "$wheel")
-          uv pip install --python "$extras_python" "agentrix[durable,worker,otel,langchain,langgraph,openai,ollama,qdrant,pgvector,studio] @ $wheel_url"
+          uv pip install --python "$extras_python" "agentrix[durable,worker,otel,langchain,langgraph,openai,gemini,anthropic,openrouter,ollama,qdrant,pgvector,studio] @ $wheel_url"
           uv pip check --python "$extras_python"
-          "$extras_python" -c "import importlib.util as u; import httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient; assert u.find_spec('chromadb') is None"
+          "$extras_python" -c "import importlib.util as u; import anthropic, google.genai, httpx, langgraph, openai; from agentrix.durable import AsyncDurableClient; assert u.find_spec('chromadb') is None"
           "$extras_cli" --help
       - run: uv run pytest
       - name: Audit all locked dependencies
@@ -222,6 +230,9 @@ jobs:
       - name: Build frontend
         working-directory: web
         run: npm run build
+      - name: Audit locked frontend dependencies
+        working-directory: web
+        run: npm audit --package-lock-only
 
   rust:
     name: Rust workspace
@@ -269,11 +280,6 @@ jobs:
         run: cargo test --locked -p agentrix-coordinator --test execution_integration -- --test-threads=1
       - name: Run process-kill recovery acceptance test
         run: cargo test --locked -p agentrix-coordinator --features test-support --test execution_integration process_kill_ -- --test-threads=1
-      - name: Audit locked Rust dependencies
-        run: |
-          cargo install cargo-audit --locked
-          # RUSTSEC-2023-0071 is only in SQLx's disabled optional MySQL driver.
-          cargo audit --ignore RUSTSEC-2023-0071
       - name: Run Rust tests
         run: cargo test --locked --workspace
       - name: Build Rust workspace
@@ -304,6 +310,11 @@ jobs:
         env:
           AGENTRIX_DURABLE_TEST_DATABASE_URL: postgres://postgres:agentrix_ci_password@127.0.0.1:5432/agentrix_test
         run: uv run pytest -q tests/test_durable_e2e.py::test_distributed_langgraph_rag_fault_matrix -ra
+      - name: Audit locked Rust dependencies
+        # Keep advisories visible without skipping technical acceptance above.
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
 
   m6-smoke:
     name: M6 Redis and distributed benchmark smoke

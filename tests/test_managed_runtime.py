@@ -15,15 +15,18 @@ from agentrix import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelToolCall,
     ModelToolDefinition,
     ProviderTimeoutError,
     ReplayUnavailableError,
     RetrievalDocument,
     RetrievalRequest,
+    StructuredOutputSpec,
     TokenUsage,
     read_recording,
 )
 from agentrix.managed.errors import ProviderRateLimitError, RetrievalTimeoutError
+from agentrix.managed.providers import ProviderCapabilities
 from agentrix.regression.models import ComparisonStatus
 from agentrix.replay.models import ReplayOutcome
 from agentrix.runner.models import RunStatus
@@ -568,6 +571,163 @@ def test_provider_metadata_is_versioned_recorded_and_replayed(tmp_path: Path) ->
 
     assert replay_result.outcome is ReplayOutcome.REPLAYED
     assert provider.calls == 1
+
+
+def test_extended_provider_contract_records_schema_v6_and_replays_strictly(
+    tmp_path: Path,
+) -> None:
+    class Provider:
+        calls = 0
+
+        async def generate(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            return ModelResponse(
+                content='{"answer":"grounded"}',
+                finish_reason="STOP",
+                provider_metadata={"region": "us-central1"},
+            )
+
+    async def agent(
+        input_data: dict[str, object], context: object
+    ) -> dict[str, object]:
+        response = await context.models.generate(
+            "gemini",
+            ModelRequest(
+                model="configured-model",
+                messages=(ModelMessage(role="user", content="question"),),
+                response_format=StructuredOutputSpec(type="json_object"),
+            ),
+        )
+        return {"answer": response.content}
+
+    app = Agentrix(report_dir=tmp_path / "runs", recording_dir=tmp_path / "recordings")
+    provider = Provider()
+    app.register_model_provider("gemini", provider)
+    app.register_agent("rag-agent", agent)
+    result = asyncio.run(
+        app.run(
+            _scenario(
+                assertions=[
+                    {
+                        "type": "final_output",
+                        "path": ["answer"],
+                        "equals": '{"answer":"grounded"}',
+                    }
+                ]
+            ),
+            record=True,
+        )
+    )
+
+    assert result.status is RunStatus.PASSED
+    assert result.recording_id is not None
+    recording = read_recording(result.recording_id, tmp_path / "recordings")
+    assert recording.recording_schema_version == 6
+    request_payload = json.loads(
+        recording.interactions[0].request_arguments.canonical_json or "{}"
+    )
+    assert request_payload["response_format"]["type"] == "json_object"
+    replay = asyncio.run(app.replay(result.recording_id))
+    assert replay.outcome is ReplayOutcome.REPLAYED
+    assert provider.calls == 1
+
+
+def test_gemini_tool_continuation_records_schema_v7_and_replays_strictly(
+    tmp_path: Path,
+) -> None:
+    class Provider:
+        capabilities = ProviderCapabilities(
+            tool_calls=True,
+            multi_turn=True,
+            continuation_metadata=("gemini_thought_signature",),
+        )
+        calls = 0
+        signature = "b3BhcXVlLWdlbWluaS1jb250aW51YXRpb24tc2lnbmF0dXJl"
+
+        async def generate(self, request: ModelRequest) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResponse(
+                    tool_calls=(
+                        ModelToolCall(
+                            call_id="call-gemini-1",
+                            name="lookup_policy",
+                            arguments={"region": "west"},
+                            provider_metadata={
+                                "gemini_thought_signature": self.signature
+                            },
+                        ),
+                    ),
+                    finish_reason="STOP",
+                )
+            assert request.messages[1].tool_calls[0].provider_metadata == {
+                "gemini_thought_signature": self.signature
+            }
+            return ModelResponse(content="The policy allows refunds.")
+
+    async def agent(
+        input_data: dict[str, object], context: object
+    ) -> dict[str, object]:
+        del input_data
+        first = await context.models.generate(
+            "gemini",
+            ModelRequest(
+                model="gemini-3.8-flash",
+                messages=(ModelMessage(role="user", content="Find the policy"),),
+            ),
+        )
+        answer = await context.models.generate(
+            "gemini",
+            ModelRequest(
+                model="gemini-3.8-flash",
+                messages=(
+                    ModelMessage(role="user", content="Find the policy"),
+                    ModelMessage(
+                        role="assistant", content="", tool_calls=first.tool_calls
+                    ),
+                    ModelMessage(
+                        role="tool",
+                        name="lookup_policy",
+                        tool_call_id="call-gemini-1",
+                        content='{"allowed":true}',
+                    ),
+                ),
+            ),
+        )
+        return {"answer": answer.content}
+
+    app = Agentrix(report_dir=tmp_path / "runs", recording_dir=tmp_path / "recordings")
+    provider = Provider()
+    app.register_model_provider("gemini", provider)
+    app.register_agent("rag-agent", agent)
+    result = asyncio.run(
+        app.run(
+            _scenario(
+                assertions=[
+                    {
+                        "type": "final_output",
+                        "path": ["answer"],
+                        "equals": "The policy allows refunds.",
+                    }
+                ]
+            ),
+            record=True,
+        )
+    )
+
+    assert result.status is RunStatus.PASSED
+    assert result.recording_id is not None
+    recording = read_recording(result.recording_id, tmp_path / "recordings")
+    assert recording.recording_schema_version == 7
+    response_payload = json.loads(
+        recording.interactions[0].response.canonical_json or "{}"
+    )
+    assert response_payload["tool_calls"][0]["provider_metadata"] == {
+        "gemini_thought_signature": provider.signature
+    }
+    replay = asyncio.run(app.replay(result.recording_id))
+    assert replay.outcome is ReplayOutcome.REPLAYED
+    assert provider.calls == 2
 
 
 def test_provider_failure_request_id_is_versioned_and_replayed(tmp_path: Path) -> None:

@@ -74,6 +74,8 @@ class _ObservedInteraction:
     fault_seed: int | None
     fault_latency_ms: int | None
     provider_metadata_present: bool
+    model_contract_schema_present: bool
+    provider_tool_metadata_schema_present: bool
     invocation_id: str
     invocation_event_id: str
     request_arguments: CapturedPayload
@@ -155,6 +157,12 @@ class RecordingCapture:
                 fault_seed=None,
                 fault_latency_ms=None,
                 provider_metadata_present=False,
+                model_contract_schema_present=(
+                    boundary_type == "model" and _has_extended_model_contract(arguments)
+                ),
+                provider_tool_metadata_schema_present=(
+                    boundary_type == "model" and _has_provider_tool_metadata(arguments)
+                ),
                 invocation_id=invocation_id,
                 invocation_event_id=invocation_event_id,
                 request_arguments=request,
@@ -239,6 +247,14 @@ class RecordingCapture:
                     or provider_request_id is not None
                 )
             )
+            if interaction.boundary_type == "model" and _has_extended_model_contract(
+                response
+            ):
+                interaction.model_contract_schema_present = True
+            if interaction.boundary_type == "model" and _has_provider_tool_metadata(
+                response
+            ):
+                interaction.provider_tool_metadata_schema_present = True
             if outcome is None:
                 if fault_behavior == "timeout_before_execution":
                     outcome = RecordingOutcome.TIMEOUT_BEFORE_EXECUTION
@@ -344,6 +360,14 @@ class RecordingCapture:
             }
             for interaction in self._interactions.values()
         )
+        uses_model_contract_schema_v6 = any(
+            interaction.model_contract_schema_present
+            for interaction in self._interactions.values()
+        )
+        uses_provider_tool_metadata_schema_v7 = any(
+            interaction.provider_tool_metadata_schema_present
+            for interaction in self._interactions.values()
+        )
         uses_extended_boundaries = uses_extended_boundaries or uses_fault_schema_v5
         records: list[RecordingInteraction] = []
         ordered_interactions = sorted(
@@ -422,7 +446,11 @@ class RecordingCapture:
         )
         return Recording(
             recording_schema_version=(
-                5
+                7
+                if uses_provider_tool_metadata_schema_v7
+                else 6
+                if uses_model_contract_schema_v6
+                else 5
                 if uses_fault_schema_v5
                 else 4
                 if uses_provider_metadata_schema
@@ -510,3 +538,46 @@ class RecordingCapture:
 def _event_type(event: EventLike) -> str:
     value = event.event_type
     return str(getattr(value, "value", value))
+
+
+def _has_extended_model_contract(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    if value.get("response_format") is not None:
+        return True
+    if value.get("finish_reason") is not None or value.get("safety_blocked") is True:
+        return True
+    if value.get("provider_metadata"):
+        return True
+    messages = value.get("messages")
+    if isinstance(messages, (list, tuple)) and any(
+        isinstance(message, Mapping) and message.get("tool_calls")
+        for message in messages
+    ):
+        return True
+    calls = value.get("tool_calls")
+    return isinstance(calls, (list, tuple)) and any(
+        isinstance(call, Mapping) and "call_id" not in call for call in calls
+    )
+
+
+def _has_provider_tool_metadata(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    candidates: list[object] = []
+    messages = value.get("messages")
+    if isinstance(messages, (list, tuple)):
+        for message in messages:
+            if isinstance(message, Mapping) and isinstance(
+                message.get("tool_calls"), (list, tuple)
+            ):
+                candidates.extend(message["tool_calls"])
+    calls = value.get("tool_calls")
+    if isinstance(calls, (list, tuple)):
+        candidates.extend(calls)
+    return any(
+        isinstance(call, Mapping)
+        and isinstance(call.get("provider_metadata"), Mapping)
+        and call["provider_metadata"].get("gemini_thought_signature")
+        for call in candidates
+    )

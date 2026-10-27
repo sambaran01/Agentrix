@@ -1,5 +1,6 @@
 """Managed model and retrieval boundary contracts."""
 
+from agentrix.managed.anthropic import AnthropicProvider
 from agentrix.managed.errors import (
     MalformedModelResponseError,
     MalformedRetrievalResponseError,
@@ -8,18 +9,22 @@ from agentrix.managed.errors import (
     ModelProviderError,
     OptionalProviderDependencyError,
     PartialProviderResponseError,
+    ProviderAuthenticationError,
+    ProviderCapabilityError,
     ProviderConfigurationError,
     ProviderConnectionError,
     ProviderContextOverflowError,
     ProviderModelNotFoundError,
     ProviderRateLimitError,
     ProviderRetryExhaustedError,
+    ProviderSafetyBlockedError,
     ProviderTimeoutError,
     ProviderUnavailableError,
     RetrievalError,
     RetrievalTimeoutError,
     RetrieverConfigurationError,
 )
+from agentrix.managed.gemini import GeminiProvider
 from agentrix.managed.models import (
     GenerationParameters,
     ModelMessage,
@@ -30,9 +35,11 @@ from agentrix.managed.models import (
     RetrievalDocument,
     RetrievalRequest,
     RetrievalResponse,
+    StructuredOutputSpec,
     TokenUsage,
 )
 from agentrix.managed.ollama import OllamaProvider
+from agentrix.managed.openrouter import OpenRouterProvider
 from agentrix.managed.providers import (
     DeterministicFakeProvider,
     DuplicateModelProviderError,
@@ -41,6 +48,7 @@ from agentrix.managed.providers import (
     OpenAIProvider,
     ProviderCapabilities,
     provider_capabilities,
+    require_provider_capabilities,
 )
 from agentrix.managed.retrieval import (
     DuplicateRetrieverError,
@@ -51,6 +59,10 @@ from agentrix.managed.retrieval import (
 
 __all__ = [
     "provider_capabilities",
+    "require_provider_capabilities",
+    "AnthropicProvider",
+    "GeminiProvider",
+    "OpenRouterProvider",
     "OllamaProvider",
     "ProviderModelNotFoundError",
     "ProviderConnectionError",
@@ -76,6 +88,9 @@ __all__ = [
     "OptionalProviderDependencyError",
     "PartialProviderResponseError",
     "ProviderConfigurationError",
+    "ProviderAuthenticationError",
+    "ProviderCapabilityError",
+    "ProviderSafetyBlockedError",
     "ProviderRateLimitError",
     "ProviderContextOverflowError",
     "ProviderTimeoutError",
@@ -90,4 +105,5 @@ __all__ = [
     "Retriever",
     "RetrieverRegistry",
     "TokenUsage",
+    "StructuredOutputSpec",
 ]

@@ -244,7 +244,7 @@ class RecordingExecutionMetadata(RecordingModel):
 
 
 class Recording(RecordingModel):
-    recording_schema_version: Literal[1, 2, 3, 4, 5] = 1
+    recording_schema_version: Literal[1, 2, 3, 4, 5, 6, 7] = 1
     canonicalization_version: str = Field(
         default="agentrix-json-v1", min_length=1, max_length=64
     )
@@ -280,7 +280,7 @@ class Recording(RecordingModel):
             for interaction in self.interactions
         ):
             raise ValueError("schema-v2 recordings require typed managed boundaries")
-        if self.recording_schema_version in (2, 3, 4, 5):
+        if self.recording_schema_version in (2, 3, 4, 5, 6, 7):
             expected_operations = {
                 "tool": "call",
                 "model": "generate",
@@ -326,10 +326,23 @@ class Recording(RecordingModel):
             raise ValueError("new provider and tool faults require schema version 5")
         if _has_provider_metadata(
             self.interactions
-        ) and self.recording_schema_version not in (4, 5):
+        ) and self.recording_schema_version not in (4, 5, 6, 7):
             raise ValueError(
                 "provider model and failure request metadata require schema "
-                "version 4 or 5"
+                "version 4, 5, 6, or 7"
+            )
+        if _has_extended_model_contract(
+            self.interactions
+        ) and self.recording_schema_version not in (6, 7):
+            raise ValueError(
+                "extended managed model contracts require schema version 6 or 7"
+            )
+        if (
+            _has_gemini_tool_continuation_metadata(self.interactions)
+            and self.recording_schema_version != 7
+        ):
+            raise ValueError(
+                "Gemini tool continuation metadata requires schema version 7"
             )
         if any(
             interaction.boundary_type != "retriever"
@@ -391,4 +404,76 @@ def _has_provider_metadata(interactions: tuple[RecordingInteraction, ...]) -> bo
             continue
         if isinstance(payload, dict) and payload.get("provider_model_id") is not None:
             return True
+    return False
+
+
+def _has_extended_model_contract(
+    interactions: tuple[RecordingInteraction, ...],
+) -> bool:
+    for interaction in interactions:
+        if interaction.boundary_type != "model":
+            continue
+        for captured in (interaction.request_arguments, interaction.response):
+            if captured is None or captured.canonical_json is None:
+                continue
+            try:
+                payload = json.loads(captured.canonical_json)
+            except (json.JSONDecodeError, RecursionError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if (
+                payload.get("response_format") is not None
+                or payload.get("finish_reason") is not None
+                or payload.get("safety_blocked") is True
+                or payload.get("provider_metadata")
+            ):
+                return True
+            messages = payload.get("messages")
+            if isinstance(messages, list) and any(
+                isinstance(message, dict) and message.get("tool_calls")
+                for message in messages
+            ):
+                return True
+            calls = payload.get("tool_calls")
+            if isinstance(calls, list) and any(
+                isinstance(call, dict) and "call_id" not in call for call in calls
+            ):
+                return True
+    return False
+
+
+def _has_gemini_tool_continuation_metadata(
+    interactions: tuple[RecordingInteraction, ...],
+) -> bool:
+    for interaction in interactions:
+        if interaction.boundary_type != "model":
+            continue
+        for captured in (interaction.request_arguments, interaction.response):
+            if captured is None or captured.canonical_json is None:
+                continue
+            try:
+                payload = json.loads(captured.canonical_json)
+            except (json.JSONDecodeError, RecursionError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            candidates: list[object] = []
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                for message in messages:
+                    if isinstance(message, dict) and isinstance(
+                        message.get("tool_calls"), list
+                    ):
+                        candidates.extend(message["tool_calls"])
+            calls = payload.get("tool_calls")
+            if isinstance(calls, list):
+                candidates.extend(calls)
+            if any(
+                isinstance(call, dict)
+                and isinstance(call.get("provider_metadata"), dict)
+                and call["provider_metadata"].get("gemini_thought_signature")
+                for call in candidates
+            ):
+                return True
     return False

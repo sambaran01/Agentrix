@@ -16,15 +16,20 @@ from agentrix.managed.models import (
     ModelToolCall,
     RetrievalDocument,
     RetrievalRequest,
+    StructuredOutputSpec,
+    managed_model_request_payload,
+    managed_model_response_payload,
 )
 from agentrix.managed.providers import (
     DeterministicFakeProvider,
     MalformedModelResponseError,
     OpenAIProvider,
     OptionalProviderDependencyError,
+    ProviderCapabilities,
     ProviderConfigurationError,
     ProviderRateLimitError,
     ProviderTimeoutError,
+    require_provider_capabilities,
 )
 from agentrix.managed.retrieval import FixtureRetriever
 
@@ -55,6 +60,149 @@ def test_model_tool_calls_require_json_object_arguments() -> None:
 
     with pytest.raises(ValidationError):
         ModelToolCall(call_id="call-2", name="lookup", arguments={"bad": object()})
+
+    with pytest.raises(ValidationError):
+        ModelToolCall(
+            call_id="call-3",
+            name="lookup",
+            arguments={},
+            provider_metadata={"unexpected": "opaque"},
+        )
+
+    with pytest.raises(ValidationError):
+        ModelToolCall(
+            call_id="call-4",
+            name="lookup",
+            arguments={},
+            provider_metadata={"gemini_thought_signature": ""},
+        )
+
+    for signature in ("not-base64!", "Zh=="):
+        with pytest.raises(ValidationError):
+            ModelToolCall(
+                call_id="call-5",
+                name="lookup",
+                arguments={},
+                provider_metadata={"gemini_thought_signature": signature},
+            )
+
+
+def test_assistant_tool_history_and_structured_output_are_explicit_contracts() -> None:
+    request = ModelRequest(
+        model="test-model",
+        messages=(
+            ModelMessage(role="user", content="Find order A-1."),
+            ModelMessage(
+                role="assistant",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        call_id=None, name="lookup", arguments={"order_id": "A-1"}
+                    ),
+                ),
+            ),
+            ModelMessage(
+                role="tool",
+                content='{"status":"shipped"}',
+                tool_call_id="call-observed",
+            ),
+        ),
+        response_format=StructuredOutputSpec(
+            type="json_schema",
+            name="answer",
+            schema={"type": "object", "properties": {"answer": {"type": "string"}}},
+        ),
+    )
+
+    assert request.messages[1].tool_calls[0].call_id is None
+    assert request.response_format is not None
+    assert request.response_format.type == "json_schema"
+
+
+def test_structured_output_contract_rejects_incomplete_schema() -> None:
+    with pytest.raises(ValidationError):
+        StructuredOutputSpec(type="json_schema")
+
+
+def test_provider_capability_check_fails_closed_for_unsupported_features() -> None:
+    request = ModelRequest(
+        model="test-model",
+        messages=(ModelMessage(role="system", content="Be concise"),),
+    )
+    with pytest.raises(ProviderConfigurationError, match="system instructions"):
+        require_provider_capabilities(
+            SimpleNamespace(capabilities=ProviderCapabilities()), request
+        )
+
+    continuation_request = ModelRequest(
+        model="test-model",
+        messages=(
+            ModelMessage(
+                role="assistant",
+                content="",
+                tool_calls=(
+                    ModelToolCall(
+                        name="lookup",
+                        arguments={},
+                        provider_metadata={
+                            "gemini_thought_signature": "b3BhcXVlLXNpZ25hdHVyZQ=="
+                        },
+                    ),
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(ProviderConfigurationError, match="continuation metadata"):
+        require_provider_capabilities(
+            SimpleNamespace(
+                capabilities=ProviderCapabilities(tool_calls=True, multi_turn=True)
+            ),
+            continuation_request,
+        )
+
+
+def test_managed_payload_helpers_preserve_legacy_serialization_defaults() -> None:
+    request = ModelRequest(
+        model="legacy-model",
+        messages=(ModelMessage(role="user", content="hello"),),
+    )
+    response = ModelResponse(content="hello")
+
+    assert "response_format" not in managed_model_request_payload(request)
+    assert "tool_calls" not in managed_model_request_payload(request)["messages"][0]
+    assert "finish_reason" not in managed_model_response_payload(response)
+    assert "provider_metadata" not in managed_model_response_payload(response)
+    assert "safety_blocked" not in managed_model_response_payload(response)
+
+    tool_response = ModelResponse(
+        tool_calls=(ModelToolCall(name="lookup", arguments={}),)
+    )
+    assert (
+        "provider_metadata"
+        not in managed_model_response_payload(tool_response)["tool_calls"][0]
+    )
+
+
+def test_gemini_tool_metadata_is_preserved_in_recordable_payloads() -> None:
+    signature = "b3BhcXVlLWdlbWluaS1jb250aW51YXRpb24tc2lnbmF0dXJl"
+    call = ModelToolCall(
+        call_id="call-7",
+        name="lookup",
+        arguments={"id": "A-7"},
+        provider_metadata={"gemini_thought_signature": signature},
+    )
+    request = ModelRequest(
+        model="gemini-3.8-flash",
+        messages=(ModelMessage(role="assistant", content="", tool_calls=(call,)),),
+    )
+    response = ModelResponse(tool_calls=(call,))
+
+    assert managed_model_request_payload(request)["messages"][0]["tool_calls"][0][
+        "provider_metadata"
+    ] == {"gemini_thought_signature": signature}
+    assert managed_model_response_payload(response)["tool_calls"][0][
+        "provider_metadata"
+    ] == {"gemini_thought_signature": signature}
 
 
 def test_fake_provider_returns_configured_response_and_never_falls_back() -> None:
@@ -229,6 +377,7 @@ def test_openai_adapter_maps_typed_chat_response_without_network() -> None:
                     prompt_tokens=2, completion_tokens=3, total_tokens=5
                 ),
                 _request_id="req-safe-id",
+                system_fingerprint="fp-test",
             )
 
     completions = FakeCompletions()
@@ -247,9 +396,80 @@ def test_openai_adapter_maps_typed_chat_response_without_network() -> None:
     assert result.provider_request_id == "req-safe-id"
     assert result.tool_calls[0].arguments == {"order_id": "A-1"}
     assert result.usage is not None and result.usage.total_tokens == 5
+    assert result.provider_metadata == {"system_fingerprint": "fp-test"}
     assert completions.kwargs["timeout"] == 2.0
     assert completions.kwargs["temperature"] == 0.0
     assert completions.kwargs["seed"] == 7
+
+
+def test_openai_request_maps_tool_history_and_json_schema() -> None:
+    from agentrix.managed.providers import _openai_message_payload
+
+    messages = (
+        ModelMessage(role="user", content="Find A-1"),
+        ModelMessage(
+            role="assistant",
+            content="",
+            tool_calls=(
+                ModelToolCall(
+                    call_id="call-provider-id",
+                    name="lookup",
+                    arguments={"order_id": "A-1"},
+                ),
+            ),
+        ),
+        ModelMessage(
+            role="tool", content='{"status":"ok"}', tool_call_id="call-provider-id"
+        ),
+    )
+    request = ModelRequest(
+        model="test-model",
+        messages=messages,
+        response_format=StructuredOutputSpec(
+            type="json_schema",
+            name="answer",
+            schema={"type": "object", "properties": {"answer": {"type": "string"}}},
+        ),
+    )
+
+    assert _openai_message_payload(messages[1])["tool_calls"] == [
+        {
+            "id": "call-provider-id",
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "arguments": '{"order_id":"A-1"}',
+            },
+        }
+    ]
+    assert request.response_format is not None
+    assert request.response_format.json_schema is not None
+    assert managed_model_request_payload(request)["response_format"]["schema"] == {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+    }
+
+
+def test_openai_response_without_observed_usage_does_not_invent_counts() -> None:
+    from agentrix.managed.providers import _parse_openai_response
+
+    response = _parse_openai_response(
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Answer", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            model="model-x",
+            usage=SimpleNamespace(
+                prompt_tokens=4, completion_tokens=None, total_tokens=None
+            ),
+        )
+    )
+
+    assert response.usage is None
+    assert response.finish_reason == "stop"
 
 
 def test_openai_adapter_uses_installed_sdk_with_mocked_http_transport() -> None:

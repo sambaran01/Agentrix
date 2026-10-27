@@ -522,6 +522,7 @@ def test_required_unavailable_rag_evidence_never_matches() -> None:
 def test_langgraph_rag_uses_managed_boundaries_and_abstains_on_empty_evidence(
     tmp_path: Path,
 ) -> None:
+    pytest.importorskip("langgraph", reason="requires agentrix[langgraph]")
     app = Agentrix(recording_dir=tmp_path / "recordings")
     register_langgraph_support_policy_rag(app)
     healthy_scenario = Scenario.model_validate(
@@ -636,6 +637,7 @@ def test_langchain_retriever_wrapper_uses_managed_capture(tmp_path: Path) -> Non
 
 
 def test_support_policy_graph_executes_inside_python_worker_handler() -> None:
+    pytest.importorskip("langgraph", reason="requires agentrix[langgraph]")
     registry = create_policy_rag_worker_registry()
     try:
         result = asyncio.run(

@@ -1,21 +1,98 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { EmptyState, ErrorState, LoadingState, UnavailableState } from "@/components/shared-states";
+import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
 import { StatusLabel } from "@/components/status-label";
 import { studioApi } from "@/lib/studio-api";
-import type { StudioProviderHealth, StudioProviderSummary } from "@/lib/studio-api";
+import type { StudioProviderCapability, StudioProviderHealth, StudioProviderSummary } from "@/lib/studio-api";
 import "@/features/providers/providers.css";
 
 const ONE_TOKEN_TEST_PROMPT = "Reply with OK.";
 
-function CapabilityValue({ supported }: { supported: boolean }) {
+const PROVIDER_NAMES: Record<string, string> = {
+  openai: "OpenAI",
+  ollama: "Ollama",
+  gemini: "Gemini",
+  anthropic: "Anthropic Claude",
+  openrouter: "OpenRouter",
+};
+
+function providerName(providerId: string): string {
+  return PROVIDER_NAMES[providerId] ?? providerId.replaceAll("_", " ").replaceAll("-", " ");
+}
+
+function CapabilityValue({ supported, conditional = false }: { supported: boolean | undefined; conditional?: boolean }) {
+  if (conditional) {
+    return <span className="provider-capability provider-capability--conditional">Varies by model</span>;
+  }
+  if (supported === undefined) {
+    return <span className="provider-capability provider-capability--unknown">Unknown</span>;
+  }
   return (
     <span className={supported ? "provider-capability provider-capability--supported" : "provider-capability provider-capability--unavailable"}>
       {supported ? "Supported" : "Not supported"}
     </span>
   );
+}
+
+function CapabilityFact({
+  provider,
+  name,
+  label,
+  supported,
+}: {
+  provider: StudioProviderSummary;
+  name: StudioProviderCapability;
+  label: string;
+  supported: boolean | undefined;
+}) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd><CapabilityValue supported={supported} conditional={provider.conditional_capabilities?.includes(name) ?? false} /></dd>
+    </div>
+  );
+}
+
+function formatTimestamp(value: string): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "Timestamp unavailable";
+  return `${parsed.toLocaleString(undefined, { timeZone: "UTC", dateStyle: "medium", timeStyle: "short" })} UTC`;
+}
+
+function safeErrorCode(value: string | null | undefined): string | null {
+  return value && /^[a-z][a-z0-9_-]{0,63}$/i.test(value) ? value : null;
+}
+
+function isLocalProvider(provider: StudioProviderSummary): boolean {
+  return provider.provider_id.toLowerCase() === "ollama" || provider.adapter.toLowerCase().includes("ollama");
+}
+
+function comparisonReadiness(provider: StudioProviderSummary): string {
+  if (!provider.configured) return "No — provider is not configured";
+  if (provider.model_ids.length === 0) return "No — no configured model is available";
+  if (!provider.live_calls_enabled) return "No — server live-call opt-in is disabled";
+  if (!isLocalProvider(provider) && !provider.secret_configured) {
+    return "No — credentials are not configured";
+  }
+  return "Yes — metadata requirements are met";
+}
+
+function endpointReachability(
+  provider: StudioProviderSummary,
+  healthResult?: StudioProviderHealth,
+): { label: string; className: string } {
+  const status = provider.endpoint_status;
+  if (status === "reachable") return { label: "Reachable", className: "provider-endpoint--reachable" };
+  if (status === "unreachable") return { label: "Unreachable", className: "provider-endpoint--unreachable" };
+  if (status === "unsupported") return { label: "Unsupported", className: "provider-endpoint--unsupported" };
+  if (status === "not_checked") return { label: "Not checked", className: "provider-endpoint--not-checked" };
+
+  const reachable = healthResult?.endpoint_reachable;
+  if (reachable === true) return { label: "Reachable", className: "provider-endpoint--reachable" };
+  if (reachable === false) return { label: "Unreachable", className: "provider-endpoint--unreachable" };
+  return { label: "Not checked", className: "provider-endpoint--not-checked" };
 }
 
 function ProviderHealthDetails({ result }: { result: StudioProviderHealth }) {
@@ -29,7 +106,7 @@ function ProviderHealthDetails({ result }: { result: StudioProviderHealth }) {
         ) : null}
       </dl>
       <div>
-        <p className="provider-result__label">Installed model IDs returned by the adapter</p>
+        <p className="provider-result__label">Model IDs returned by the adapter</p>
         {result.installed_model_ids.length > 0 ? (
           <ul className="provider-model-list">
             {result.installed_model_ids.map((model) => <li key={model}><code>{model}</code></li>)}
@@ -41,31 +118,50 @@ function ProviderHealthDetails({ result }: { result: StudioProviderHealth }) {
 }
 
 function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
+  const queryClient = useQueryClient();
   const [selectedModelId, setSelectedModelId] = useState(provider.model_ids[0] ?? "");
   const [confirmingTest, setConfirmingTest] = useState(false);
   const healthMutation = useMutation({
     mutationFn: () => studioApi.checkProviderHealth(provider.provider_id),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["studio-providers"] }),
   });
   const testMutation = useMutation({
     mutationFn: (modelId: string) => studioApi.testProvider(provider.provider_id, { model_id: modelId }),
     onSuccess: () => setConfirmingTest(false),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["studio-providers"] }),
   });
   const selectedModel = provider.model_ids.includes(selectedModelId)
     ? selectedModelId
     : provider.model_ids[0] ?? "";
   const healthStatus = healthMutation.data?.status ?? provider.health_status;
-  const healthLabel = healthStatus === "not_checked"
+  const healthLabel = !provider.model_listing
+    ? "Not checked (model listing unsupported)"
+    : healthStatus === "not_checked"
     ? "Not checked"
     : healthStatus === "available"
       ? "Available"
       : "Unavailable";
+  const localProvider = isLocalProvider(provider);
+  const embeddingMetadataFallback = provider.embeddings === undefined
+    ? "Unknown"
+    : provider.embeddings
+      ? "Not configured"
+      : "Not supported";
+  const embeddingDimensions = typeof provider.embedding_dimensions === "number"
+    && Number.isFinite(provider.embedding_dimensions)
+    && provider.embedding_dimensions > 0
+    ? `${provider.embedding_dimensions} dimensions`
+    : embeddingMetadataFallback;
+  const comparisonStatus = comparisonReadiness(provider);
+  const errorCode = safeErrorCode(provider.last_error_code);
+  const endpoint = endpointReachability(provider, healthMutation.data);
 
   return (
     <article className="panel provider-card" aria-labelledby={`provider-${provider.provider_id}`}>
       <header className="provider-card__header">
         <div>
           <p className="provider-card__eyebrow">{provider.adapter}</p>
-          <h2 id={`provider-${provider.provider_id}`}>{provider.provider_id}</h2>
+          <h2 id={`provider-${provider.provider_id}`}>{providerName(provider.provider_id)}</h2>
         </div>
         <StatusLabel status={provider.configured ? "CONFIGURED" : "NOT_CONFIGURED"} />
       </header>
@@ -81,20 +177,43 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
             ) : "No model is registered"}
           </dd>
         </div>
-        <div><dt>Server secret</dt><dd>{provider.secret_configured ? "Configured (value hidden)" : "Not configured"}</dd></div>
-        <div><dt>Tool calls</dt><dd><CapabilityValue supported={provider.tool_calls} /></dd></div>
-        <div><dt>Model listing</dt><dd><CapabilityValue supported={provider.model_listing} /></dd></div>
+        <div>
+          <dt>Credential configuration</dt>
+          <dd>{localProvider ? "Credential not required (local provider)" : provider.secret_configured ? "Credential configured (value hidden)" : "Credential not configured"}</dd>
+        </div>
+        <CapabilityFact provider={provider} name="system_instructions" label="System instructions" supported={provider.system_instructions} />
+        <CapabilityFact provider={provider} name="multi_turn" label="Multi-turn conversations" supported={provider.multi_turn} />
+        <CapabilityFact provider={provider} name="structured_outputs" label="Structured output" supported={provider.structured_outputs} />
+        <CapabilityFact provider={provider} name="tool_calls" label="Tool calls" supported={provider.tool_calls} />
+        <CapabilityFact provider={provider} name="model_listing" label="Model listing" supported={provider.model_listing} />
+        <CapabilityFact provider={provider} name="embeddings" label="Embeddings" supported={provider.embeddings} />
+        <div><dt>Embedding profile</dt><dd>{provider.embedding_profile ? <code>{provider.embedding_profile}</code> : embeddingMetadataFallback}</dd></div>
+        <div><dt>Embedding model</dt><dd>{provider.embedding_model_id ? <code>{provider.embedding_model_id}</code> : embeddingMetadataFallback}</dd></div>
+        <div><dt>Embedding dimensions</dt><dd>{embeddingDimensions}</dd></div>
         <div><dt>Seed support</dt><dd><CapabilityValue supported={provider.supports_seed} /></dd></div>
         <div><dt>Server live-call gate</dt><dd>{provider.live_calls_enabled ? "Enabled" : "Disabled"}</dd></div>
         <div><dt>Connection health</dt><dd><span className="provider-health">{healthLabel}</span></dd></div>
+        <div><dt>Endpoint reachability</dt><dd><span className={`provider-endpoint ${endpoint.className}`}>{endpoint.label}</span></dd></div>
+        <div><dt>Eligible for a comparison run</dt><dd>{comparisonStatus}</dd></div>
+        <div>
+          <dt>Last successful test</dt>
+          <dd>{provider.last_success_at ? <time dateTime={provider.last_success_at}>{formatTimestamp(provider.last_success_at)}</time> : "No successful test recorded"}</dd>
+        </div>
+        <div>
+          <dt>Last error</dt>
+          <dd>
+            {provider.last_error_at ? <time dateTime={provider.last_error_at}>{formatTimestamp(provider.last_error_at)}</time> : "No error recorded"}
+            {errorCode ? <span className="provider-error-code"> · {errorCode}</span> : null}
+          </dd>
+        </div>
       </dl>
 
       {provider.model_listing ? (
-        <section className="provider-actions" aria-label={`${provider.provider_id} local model health`}>
+        <section className="provider-actions" aria-label={`${providerName(provider.provider_id)} connection check`}>
           <div className="provider-actions__heading">
             <div>
-              <h3>Local model health</h3>
-              <p>Lists installed model IDs on request; it does not generate a response.</p>
+              <h3>Connection check</h3>
+              <p>Requests the adapter’s model listing and checks configured model availability. It does not generate a response.</p>
             </div>
             <button
               className="button button--quiet"
@@ -105,16 +224,16 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
                 healthMutation.mutate();
               }}
             >
-              {healthMutation.isPending ? "Checking…" : "Check local model health"}
+              {healthMutation.isPending ? "Checking…" : "Test connection"}
             </button>
           </div>
           {healthMutation.isError ? (
-            <p className="provider-action-error" role="alert">The local model health check failed. Review the provider configuration and try again.</p>
+            <p className="provider-action-error" role="alert">The connection check failed. Review the provider configuration and try again.</p>
           ) : null}
           {healthMutation.data ? <ProviderHealthDetails result={healthMutation.data} /> : null}
         </section>
       ) : (
-        <p className="provider-action-note">Local model health checks are unavailable because this adapter does not support model listing.</p>
+        <p className="provider-action-note">Connection checks are unavailable because this adapter does not support model listing. A live invocation test requires explicit confirmation.</p>
       )}
 
       {provider.live_calls_enabled ? (
@@ -209,7 +328,7 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
       )}
 
       <p className="provider-card__note">
-        Metadata loads without contacting providers. Health checks and live tests run only when you request them; no credential value is sent to the browser.
+        Comparison eligibility reflects model configuration, cloud credentials, and live-call opt-in only; it does not verify model behavior or quality. Metadata loads without contacting providers. Health checks and live tests run only when you request them; no credential value is sent to the browser.
       </p>
     </article>
   );
@@ -227,7 +346,7 @@ export function ProvidersPage() {
       <PageHeader
         eyebrow="Local provider registry"
         title="Models & Providers"
-        description="Inspect server-side provider registration, then opt in to local model checks or a confirmed one-token test."
+        description="Inspect provider configuration, model capabilities, embeddings, and safe test history before requesting a provider check."
         actions={
           <button className="button button--quiet" type="button" onClick={() => void query.refetch()} disabled={query.isFetching}>
             {query.isFetching ? "Refreshing…" : "Refresh metadata"}
@@ -236,7 +355,7 @@ export function ProvidersPage() {
       />
 
       <section className="provider-safety-note" role="note" aria-label="Provider test limitations">
-        <strong>No provider test is sent automatically.</strong> Health checks are local model-list requests. A one-token test uses the fixed prompt “{ONE_TOKEN_TEST_PROMPT}”; it may incur provider charges, and response content is not displayed or stored.
+        <strong>No provider test is sent automatically.</strong> Connection checks request model-list metadata when supported. A one-token invocation uses the fixed prompt “{ONE_TOKEN_TEST_PROMPT}”; it may incur provider charges, and response content is not displayed or stored.
       </section>
 
       {query.isPending ? (
@@ -259,11 +378,6 @@ export function ProvidersPage() {
           <section className="provider-card-grid" aria-label="Available provider adapters">
             {query.data.items.map((provider) => <ProviderCard key={provider.provider_id} provider={provider} />)}
           </section>
-          <UnavailableState
-            title="Additional provider metrics are not in the metadata response"
-            reason="The current endpoint does not return embedding dimensions or observed usage, so this page shows no values for them."
-            className="provider-unavailable"
-          />
         </>
       )}
     </main>

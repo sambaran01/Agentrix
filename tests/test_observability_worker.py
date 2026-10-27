@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+pytest.importorskip("psycopg", reason="observability benchmark tests require pgvector")
+
 from agentrix.durable import DurableWorkflowInput
 from agentrix.examples.observability_worker import (
     _rag_answer_passes,

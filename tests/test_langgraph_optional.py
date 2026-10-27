@@ -41,7 +41,15 @@ def test_core_package_import_does_not_import_langgraph() -> None:
         [
             sys.executable,
             "-c",
-            "import agentrix, sys; assert 'langgraph' not in sys.modules",
+            "\n".join(
+                (
+                    "import agentrix, sys",
+                    "assert 'langgraph' not in sys.modules",
+                    "assert 'google.genai' not in sys.modules",
+                    "assert 'anthropic' not in sys.modules",
+                    "assert 'openai' not in sys.modules",
+                )
+            ),
         ],
         check=False,
         capture_output=True,

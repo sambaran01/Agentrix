@@ -6,7 +6,12 @@ from typing import Any
 import pytest
 
 from agentrix.managed.errors import ModelProviderError
-from agentrix.managed.models import ModelResponse, RetrievalDocument, TokenUsage
+from agentrix.managed.models import (
+    ModelRequest,
+    ModelResponse,
+    RetrievalDocument,
+    TokenUsage,
+)
 from agentrix.managed.providers import DeterministicFakeProvider
 from agentrix.rag.evaluation import (
     AnswerEvaluationResult,
@@ -371,6 +376,39 @@ def test_judge_success_omits_raw_response_by_default() -> None:
 
     assert result.status == "AVAILABLE"
     assert result.raw_response is None
+
+
+def test_judge_omits_sampling_controls_for_cross_provider_compatibility() -> None:
+    requests: list[ModelRequest] = []
+
+    class CapturingProvider:
+        async def generate(self, request: ModelRequest, /) -> ModelResponse:
+            requests.append(request)
+            return ModelResponse(content='{"score":4,"label":"fully_supported"}')
+
+    result = _run_immediate(
+        evaluate_with_judge(
+            provider=CapturingProvider(),
+            provider_id="gemini",
+            model_id="gemini-3.8-flash",
+            kind="groundedness",
+            query="What is the refund period?",
+            answer="Refunds are allowed within 30 days.",
+            evidence=(
+                RetrievalDocument(
+                    document_id="policy-a", content="Refunds within 30 days."
+                ),
+            ),
+            dataset_id="refunds",
+            dataset_version="v1",
+            corpus_version="policy-v1",
+        )
+    )
+
+    assert result.status == "AVAILABLE"
+    assert len(requests) == 1
+    assert requests[0].parameters.temperature is None
+    assert requests[0].parameters.max_tokens == 64
 
 
 def test_judge_provider_failure_is_sanitized_and_no_raw_text_is_saved() -> None:

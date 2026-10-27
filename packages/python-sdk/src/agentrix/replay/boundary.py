@@ -11,6 +11,8 @@ from agentrix.managed.errors import (
     ManagedCallLimitError,
     ModelProviderError,
     PartialProviderResponseError,
+    ProviderAuthenticationError,
+    ProviderCapabilityError,
     ProviderConnectionError,
     ProviderContextOverflowError,
     ProviderModelNotFoundError,
@@ -26,6 +28,7 @@ from agentrix.managed.models import (
     ModelResponse,
     RetrievalRequest,
     RetrievalResponse,
+    managed_model_request_payload,
 )
 from agentrix.recording.canonical import canonicalize_json_value, parse_canonical_json
 from agentrix.recording.models import Recording, RecordingInteraction, RecordingOutcome
@@ -96,7 +99,11 @@ class ReplayToolBoundary:
         self, provider_name: str, request: ModelRequest, /
     ) -> ModelResponse:
         value = self._consume(
-            "model", "generate", provider_name, request.model_dump(mode="json"), None
+            "model",
+            "generate",
+            provider_name,
+            managed_model_request_payload(request),
+            None,
         )
         try:
             return ModelResponse.model_validate_json(
@@ -319,6 +326,12 @@ class ReplayToolBoundary:
                 raise ProviderConnectionError()
             if interaction.error.code == "provider_model_not_found":
                 raise ProviderModelNotFoundError()
+            if interaction.error.code == "provider_authentication":
+                raise ProviderAuthenticationError(
+                    provider_request_id=interaction.error.provider_request_id
+                )
+            if interaction.error.code == "provider_capability_unsupported":
+                raise ProviderCapabilityError("the recorded request feature")
             if interaction.error.code == "provider_unavailable":
                 raise ProviderUnavailableError()
             if interaction.error.code == "partial_provider_response":

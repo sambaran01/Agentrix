@@ -1488,3 +1488,30 @@ local-user development boundary, not a multi-user or production service. Enablin
 live calls can send user-supplied data to a provider and incur charges. A groundedness
 score is a model judgment, not objective ground truth. Provider metadata and local
 artifacts do not imply that live network services are configured or available.
+
+## ADR-044 — Keep RAG judge requests provider-neutral (2026-10-27)
+
+### Status
+
+Accepted for multi-provider RAG evaluation.
+
+### Context
+
+The RAG judge previously sent `temperature=0` on every provider request. Gemini 3
+rejects temperature and top-p controls, and the current Anthropic Messages API
+version rejects its sampling controls. This made the shared judge unusable with
+otherwise supported model configurations.
+
+### Decision
+
+Keep the judge's bounded 64-token output limit and omit optional sampling
+controls from its provider-neutral request. Provider adapters may apply only
+controls supported by their declared contract; the evaluator does not infer
+capabilities from model names.
+
+### Consequences and limits
+
+Provider defaults may produce different judgments across repeated calls. The
+judge remains fallible and non-ground-truth, with provider/model and usage
+provenance; deterministic retrieval metrics and citation checks remain separate.
+No repeatability or objective-groundedness claim is made for the model judgment.

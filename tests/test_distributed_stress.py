@@ -9,6 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
+pytest.importorskip(
+    "psycopg", reason="distributed stress tests require the pgvector extra"
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.distributed.provider import AuditProvider  # noqa: E402

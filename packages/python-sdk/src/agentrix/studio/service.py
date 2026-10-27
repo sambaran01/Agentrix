@@ -7,9 +7,10 @@ import os
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import cast
+from datetime import UTC, datetime
+from typing import Literal, cast
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -34,13 +35,17 @@ from agentrix.evaluation.comparison_artifacts import (
     write_model_comparison_artifact,
 )
 from agentrix.evaluation.datasets import ModelComparisonDataset
+from agentrix.managed.errors import (
+    ProviderEndpointProbeError,
+    endpoint_reachability_from_error,
+)
 from agentrix.managed.models import (
     GenerationParameters,
     ModelMessage,
     ModelRequest,
     ModelResponse,
 )
-from agentrix.managed.providers import ModelProviderRegistry
+from agentrix.managed.providers import ModelProviderRegistry, ProviderCapabilities
 from agentrix.plugins import (
     AGENT_ENTRY_POINT_GROUP,
     AgentPluginError,
@@ -147,38 +152,103 @@ class StudioRuntime:
         for binding in self.providers:
             self.provider_registry.register(binding.provider_id, binding.provider)
         self.operations = _OperationLimiter(settings.max_concurrent_operations)
+        self._provider_health: dict[str, Literal["available", "unavailable"]] = {}
+        self._provider_endpoint_status: dict[
+            str, Literal["not_checked", "reachable", "unreachable", "unsupported"]
+        ] = {}
+        self._provider_last_test: dict[str, dict[str, str]] = {}
 
     def provider_page(self) -> ProviderPage:
         rows: dict[str, ProviderSummary] = {}
-        for provider_id, adapter, tool_calls, model_listing, secret_configured in (
-            (
-                "openai",
+        defaults = {
+            "openai": (
                 "openai-chat-completions",
-                True,
-                False,
-                bool(os.environ.get("OPENAI_API_KEY")),
+                ProviderCapabilities(
+                    tool_calls=True,
+                    endpoint_check=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    structured_outputs=True,
+                    embeddings=True,
+                    supports_seed=True,
+                ),
+                _configured_secret(os.environ.get("OPENAI_API_KEY")),
             ),
-            (
-                "ollama",
+            "ollama": (
                 "ollama-local",
-                False,
-                True,
+                ProviderCapabilities(
+                    model_listing=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    embeddings=True,
+                    supports_seed=True,
+                ),
                 False,
             ),
-        ):
+            "gemini": (
+                "google-gemini",
+                ProviderCapabilities(
+                    tool_calls=True,
+                    endpoint_check=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    structured_outputs=True,
+                    embeddings=True,
+                    supports_seed=True,
+                ),
+                _configured_secret(os.environ.get("GEMINI_API_KEY")),
+            ),
+            "anthropic": (
+                "anthropic-messages",
+                ProviderCapabilities(
+                    system_instructions=True,
+                    endpoint_check=True,
+                    multi_turn=True,
+                    conditional_capabilities=(
+                        "tool_calls",
+                        "structured_outputs",
+                    ),
+                ),
+                _configured_secret(os.environ.get("ANTHROPIC_API_KEY")),
+            ),
+            "openrouter": (
+                "openrouter-chat-completions",
+                ProviderCapabilities(
+                    tool_calls=False,
+                    endpoint_check=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    conditional_capabilities=(
+                        "tool_calls",
+                        "structured_outputs",
+                        "seed",
+                    ),
+                ),
+                _configured_secret(os.environ.get("OPENROUTER_API_KEY")),
+            ),
+        }
+        for provider_id, (
+            adapter,
+            default_capabilities,
+            configured_secret,
+        ) in defaults.items():
             binding = self.provider_bindings.get(provider_id)
+            capabilities = (
+                default_capabilities if binding is None else binding.capabilities
+            )
+            history = self._provider_last_test.get(provider_id, {})
             rows[provider_id] = ProviderSummary(
                 provider_id=provider_id,
-                adapter=adapter,
+                adapter=adapter if binding is None else binding.adapter,
                 model_ids=() if binding is None else binding.model_ids,
-                tool_calls=tool_calls,
-                model_listing=model_listing,
+                tool_calls=capabilities.tool_calls,
+                model_listing=capabilities.model_listing,
                 supports_seed=binding is not None and binding.supports_seed,
                 configured=binding is not None and bool(binding.model_ids),
                 secret_configured=(
-                    secret_configured
+                    configured_secret
                     if binding is None
-                    else binding.secret_configured or secret_configured
+                    else binding.secret_configured or configured_secret
                 ),
                 live_calls_enabled=(
                     binding is not None
@@ -187,7 +257,27 @@ class StudioRuntime:
                         or self.settings.allow_live_provider_calls
                     )
                 ),
-                health_status="not_checked",
+                health_status=self._provider_health.get(provider_id, "not_checked"),
+                endpoint_status=self._endpoint_status(
+                    provider_id, capabilities, binding
+                ),
+                system_instructions=capabilities.system_instructions,
+                multi_turn=capabilities.multi_turn,
+                structured_outputs=capabilities.structured_outputs,
+                embeddings=capabilities.embeddings,
+                conditional_capabilities=capabilities.conditional_capabilities,
+                embedding_profile=(
+                    None if binding is None else binding.embedding_profile
+                ),
+                embedding_model_id=(
+                    None if binding is None else binding.embedding_model_id
+                ),
+                embedding_dimensions=(
+                    None if binding is None else binding.embedding_dimensions
+                ),
+                last_success_at=history.get("last_success_at"),
+                last_error_at=history.get("last_error_at"),
+                last_error_code=history.get("last_error_code"),
             )
         for binding in self.providers:
             if binding.provider_id in rows:
@@ -205,9 +295,78 @@ class StudioRuntime:
                     not binding.requires_live_opt_in
                     or self.settings.allow_live_provider_calls
                 ),
-                health_status="not_checked",
+                health_status=self._provider_health.get(
+                    binding.provider_id, "not_checked"
+                ),
+                endpoint_status=self._endpoint_status(
+                    binding.provider_id, binding.capabilities, binding
+                ),
+                system_instructions=binding.capabilities.system_instructions,
+                multi_turn=binding.capabilities.multi_turn,
+                structured_outputs=binding.capabilities.structured_outputs,
+                embeddings=binding.capabilities.embeddings,
+                conditional_capabilities=binding.capabilities.conditional_capabilities,
+                embedding_profile=binding.embedding_profile,
+                embedding_model_id=binding.embedding_model_id,
+                embedding_dimensions=binding.embedding_dimensions,
+                last_success_at=self._provider_last_test.get(
+                    binding.provider_id, {}
+                ).get("last_success_at"),
+                last_error_at=self._provider_last_test.get(binding.provider_id, {}).get(
+                    "last_error_at"
+                ),
+                last_error_code=self._provider_last_test.get(
+                    binding.provider_id, {}
+                ).get("last_error_code"),
             )
         return ProviderPage(items=tuple(rows[key] for key in sorted(rows)))
+
+    def _endpoint_status(
+        self,
+        provider_id: str,
+        capabilities: ProviderCapabilities,
+        binding: object | None,
+    ) -> Literal["not_checked", "reachable", "unreachable", "unsupported"]:
+        checked = self._provider_endpoint_status.get(provider_id)
+        if checked is not None:
+            return checked
+        if binding is None:
+            supported = capabilities.model_listing or capabilities.endpoint_check
+        else:
+            provider = getattr(binding, "provider", None)
+            supports_listing = capabilities.model_listing and callable(
+                getattr(provider, "list_models", None)
+            )
+            supports_check = capabilities.endpoint_check and callable(
+                getattr(provider, "check_endpoint", None)
+            )
+            supported = supports_listing or supports_check
+        return "not_checked" if supported else "unsupported"
+
+    def record_provider_test_success(self, provider_id: str) -> None:
+        history = self._provider_last_test.setdefault(provider_id, {})
+        history["last_success_at"] = datetime.now(UTC).isoformat()
+
+    def record_provider_test_error(self, provider_id: str, code: str) -> None:
+        safe_codes = {
+            "provider_timeout",
+            "provider_rate_limit",
+            "provider_authentication",
+            "provider_configuration",
+            "provider_capability_unsupported",
+            "provider_error",
+            "provider_connection",
+            "provider_model_not_found",
+            "malformed_model_response",
+            "provider_test_failed",
+            "provider_test_timeout",
+            "model_not_installed",
+        }
+        history = self._provider_last_test.setdefault(provider_id, {})
+        history["last_error_at"] = datetime.now(UTC).isoformat()
+        history["last_error_code"] = (
+            code if code in safe_codes else "provider_test_failed"
+        )
 
 
 def create_app(settings: StudioSettings | None = None) -> FastAPI:
@@ -404,46 +563,87 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         if binding is None:
             raise StudioAPIError(404, "PROVIDER_NOT_FOUND", "Provider was not found.")
         list_models = getattr(binding.provider, "list_models", None)
-        if not binding.capabilities.model_listing or not callable(list_models):
+        check_endpoint = getattr(binding.provider, "check_endpoint", None)
+        use_model_listing = binding.capabilities.model_listing and callable(list_models)
+        use_endpoint_check = binding.capabilities.endpoint_check and callable(
+            check_endpoint
+        )
+        if not use_model_listing and not use_endpoint_check:
+            runtime._provider_endpoint_status[provider_id] = "unsupported"
             raise StudioAPIError(
                 409,
                 "HEALTH_CHECK_UNSUPPORTED",
-                "This provider does not support a local model-list health check.",
+                "This provider does not support an endpoint health check.",
+            )
+        if (
+            binding.requires_live_opt_in
+            and not active_settings.allow_live_provider_calls
+        ):
+            raise StudioAPIError(
+                409,
+                "LIVE_CALLS_DISABLED",
+                "Live provider checks are disabled for this Studio server.",
             )
         started = time.perf_counter()
+        check_succeeded = False
         async with runtime.operations.slot():
             try:
-                installed = await _await_request_operation(
-                    request,
-                    cast(Awaitable[tuple[str, ...]], list_models()),
-                    timeout_seconds=active_settings.operation_timeout_seconds,
-                )
+                if use_model_listing:
+                    installed = await _await_request_operation(
+                        request,
+                        cast(Callable[[], Awaitable[tuple[str, ...]]], list_models)(),
+                        timeout_seconds=active_settings.operation_timeout_seconds,
+                    )
+                    endpoint_reachable: bool | None = True
+                    check_succeeded = True
+                else:
+                    await _await_request_operation(
+                        request,
+                        cast(Callable[[], Awaitable[None]], check_endpoint)(),
+                        timeout_seconds=active_settings.operation_timeout_seconds,
+                    )
+                    installed = ()
+                    endpoint_reachable = True
+                    check_succeeded = True
             except asyncio.CancelledError:
                 raise
             except TimeoutError:
+                runtime._provider_health[provider_id] = "unavailable"
+                runtime._provider_endpoint_status[provider_id] = "unreachable"
                 raise StudioAPIError(
                     504, "PROVIDER_CHECK_TIMEOUT", "Provider check timed out."
                 ) from None
-            except Exception:
-                return ProviderHealthResult(
-                    provider_id=provider_id,
-                    status="unavailable",
-                    installed_model_ids=(),
-                    configured_model_available=(False if binding.model_ids else None),
-                    duration_ms=min(
-                        300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
-                    ),
+            except ProviderEndpointProbeError as error:
+                endpoint_reachable = error.endpoint_reachable
+                installed = ()
+                runtime._provider_health[provider_id] = "unavailable"
+            except Exception as error:
+                endpoint_reachable = endpoint_reachability_from_error(error)
+                installed = ()
+                runtime._provider_health[provider_id] = "unavailable"
+            if endpoint_reachable is None:
+                runtime._provider_endpoint_status[provider_id] = "not_checked"
+            else:
+                runtime._provider_endpoint_status[provider_id] = (
+                    "reachable" if endpoint_reachable else "unreachable"
                 )
+            if check_succeeded:
+                runtime._provider_health[provider_id] = "available"
+            else:
+                runtime._provider_health[provider_id] = "unavailable"
         return ProviderHealthResult(
             provider_id=provider_id,
-            status="available",
+            status=("available" if check_succeeded else "unavailable"),
             installed_model_ids=tuple(installed[:64]),
             configured_model_available=(
-                binding.model_ids[0] in installed if binding.model_ids else None
+                binding.model_ids[0] in installed
+                if use_model_listing and binding.model_ids
+                else None
             ),
             duration_ms=min(
                 300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
             ),
+            endpoint_reachable=endpoint_reachable,
         )
 
     @app.post(
@@ -479,7 +679,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         model_request = ModelRequest(
             model=body.model_id,
             messages=(ModelMessage(role="user", content="Reply with OK."),),
-            parameters=GenerationParameters(temperature=0, max_tokens=1),
+            parameters=GenerationParameters(max_tokens=1),
         )
 
         async def run_test() -> ModelResponse:
@@ -511,18 +711,23 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 )
             except asyncio.CancelledError:
                 raise
-            except StudioAPIError:
+            except StudioAPIError as error:
+                runtime.record_provider_test_error(provider_id, error.code.lower())
                 raise
             except TimeoutError:
+                runtime.record_provider_test_error(provider_id, "provider_test_timeout")
                 raise StudioAPIError(
                     504, "PROVIDER_TEST_TIMEOUT", "Provider test timed out."
                 ) from None
             except Exception:
+                runtime.record_provider_test_error(provider_id, "provider_test_failed")
                 raise StudioAPIError(
                     502, "PROVIDER_TEST_FAILED", "Provider test failed."
                 ) from None
         if not response.content.strip() or response.tool_calls:
+            runtime.record_provider_test_error(provider_id, "malformed_model_response")
             raise StudioAPIError(502, "PROVIDER_TEST_FAILED", "Provider test failed.")
+        runtime.record_provider_test_success(provider_id)
         return ProviderTestResult(
             provider_id=provider_id,
             model_id=body.model_id,
@@ -901,6 +1106,10 @@ def _registered_agent_ids() -> tuple[str, ...]:
     except Exception:
         return ()
     return tuple(sorted(set(names)))
+
+
+def _configured_secret(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _require_agent(runtime: StudioRuntime, agent_id: str) -> None:

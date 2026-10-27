@@ -4,6 +4,9 @@ from pathlib import Path
 from typing import Annotated, TypedDict
 
 import pytest
+
+pytest.importorskip("langgraph", reason="requires agentrix[langgraph]")
+
 from langchain_core.messages import AIMessage, AnyMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages

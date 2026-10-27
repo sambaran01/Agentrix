@@ -31,6 +31,8 @@ from agentrix.managed.models import (
     RetrievalDocument,
     RetrievalRequest,
     RetrievalResponse,
+    managed_model_request_payload,
+    managed_model_response_payload,
 )
 from agentrix.managed.providers import ModelProviderRegistry
 from agentrix.managed.retrieval import RetrieverRegistry
@@ -189,7 +191,7 @@ class ManagedServicesSession:
             boundary_type="model",
             identifier=provider_name,
             operation="generate",
-            request=request.model_dump(mode="json"),
+            request=managed_model_request_payload(request),
             invocation_number=invocation_number,
             invoke=invoke,
             validate=_validate_model_response,
@@ -344,7 +346,11 @@ class ManagedServicesSession:
                 )
             self._finish_capture(
                 invocation_id,
-                response=result.model_dump(mode="json", exclude_none=True),
+                response=(
+                    managed_model_response_payload(cast(ModelResponse, result))
+                    if boundary_type == "model"
+                    else result.model_dump(mode="json", exclude_none=True)
+                ),
                 outcome=RecordingOutcome.SUCCESS_RESPONSE,
                 fault_behavior=None if fault is None else fault.behavior,
                 fault_metadata=fault_metadata,

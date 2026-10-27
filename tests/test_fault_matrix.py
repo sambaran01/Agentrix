@@ -24,6 +24,7 @@ from agentrix import (
     ToolExecutionError,
 )
 from agentrix.managed.errors import MalformedRetrievalResponseError
+from agentrix.managed.models import managed_model_request_payload
 from agentrix.managed.providers import ModelProviderRegistry
 from agentrix.managed.retrieval import RetrieverRegistry
 from agentrix.managed.session import ManagedServicesSession
@@ -378,9 +379,9 @@ def test_replay_boundary_reconstructs_v5_fault_without_live_boundary(
             "request_arguments": {
                 "availability": "available",
                 "canonical_json": canonicalize_json_value(
-                    request.model_dump(
-                        mode="json", exclude_none=boundary_type == "retriever"
-                    )
+                    managed_model_request_payload(request)
+                    if boundary_type == "model"
+                    else request.model_dump(mode="json", exclude_none=True)
                 ),
             },
             "error": {"code": error_code},

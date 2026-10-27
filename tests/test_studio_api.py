@@ -435,7 +435,7 @@ def test_provider_configuration_limit_accounts_for_default_rows(
             model_ids=("fixture-v1",),
             requires_live_opt_in=False,
         )
-        for index in range(62)
+        for index in range(59)
     )
     app = create_app(
         StudioSettings(
@@ -451,12 +451,12 @@ def test_provider_configuration_limit_accounts_for_default_rows(
     assert health.json()["provider_count"] == 64
     assert providers.status_code == 200
     assert len(providers.json()["items"]) == 64
-    with pytest.raises(ValueError, match="at most 62"):
+    with pytest.raises(ValueError, match="at most 59"):
         StudioSettings(
             providers=(
                 *bindings,
                 StudioProviderBinding(
-                    provider_id="custom-62",
+                    provider_id="custom-59",
                     provider=provider,
                     model_ids=("fixture-v1",),
                     requires_live_opt_in=False,
@@ -536,6 +536,7 @@ def test_provider_live_test_uses_a_fixed_bounded_prompt_and_redacts_response(
     assert provider.last_request is not None
     assert provider.last_request.messages[0].content == "Reply with OK."
     assert provider.last_request.parameters.max_tokens == 1
+    assert provider.last_request.parameters.temperature is None
 
 
 def test_provider_health_only_lists_models_without_generating(tmp_path: Path) -> None:
@@ -543,6 +544,7 @@ def test_provider_health_only_lists_models_without_generating(tmp_path: Path) ->
     app = create_app(
         StudioSettings(
             scenario_directory=_scenario_dir(tmp_path),
+            allow_live_provider_calls=True,
             providers=(
                 StudioProviderBinding(
                     provider_id="ollama",
@@ -1085,6 +1087,79 @@ def test_provider_metadata_exposes_secret_presence_but_never_secret_value(
     )
     assert openai["secret_configured"] is True
     assert openai["health_status"] == "not_checked"
+    assert openai["system_instructions"] is True
+    assert openai["structured_outputs"] is True
+    assert "last_success_at" in openai
+    assert secret not in response.text
+
+
+def test_provider_page_lists_multi_provider_adapters_without_probing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-secret")
+    monkeypatch.setenv("AGENTRIX_GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-secret")
+    monkeypatch.setenv("AGENTRIX_ANTHROPIC_MODEL", "claude-sonnet-current")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router-test-secret")
+    monkeypatch.setenv("AGENTRIX_OPENROUTER_MODEL", "vendor/model")
+    app = create_app(StudioSettings(scenario_directory=_scenario_dir(tmp_path)))
+
+    response = _run(_request(app, "GET", "/api/v1/providers"))
+
+    assert response.status_code == 200
+    assert all(
+        provider_id in {item["provider_id"] for item in response.json()["items"]}
+        for provider_id in ("gemini", "anthropic", "openrouter", "openai", "ollama")
+    )
+    rows = {item["provider_id"]: item for item in response.json()["items"]}
+    assert rows["gemini"]["configured"] is True
+    assert rows["gemini"]["embeddings"] is True
+    assert rows["gemini"]["secret_configured"] is True
+    assert rows["openrouter"]["conditional_capabilities"]
+    assert "gemini-test-secret" not in response.text
+    assert "anthropic-test-secret" not in response.text
+    assert "router-test-secret" not in response.text
+
+
+def test_provider_page_reports_explicit_model_capabilities_without_probing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-secret")
+    monkeypatch.setenv("AGENTRIX_ANTHROPIC_MODEL", "claude-sonnet-current")
+    monkeypatch.setenv(
+        "AGENTRIX_ANTHROPIC_MODEL_CAPABILITIES", "tool_calls,structured_outputs"
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router-test-secret")
+    monkeypatch.setenv("AGENTRIX_OPENROUTER_MODEL", "vendor/model")
+    monkeypatch.setenv("AGENTRIX_OPENROUTER_MODEL_CAPABILITIES", "tool_calls,seed")
+    app = create_app(StudioSettings(scenario_directory=_scenario_dir(tmp_path)))
+
+    response = _run(_request(app, "GET", "/api/v1/providers"))
+
+    assert response.status_code == 200
+    rows = {item["provider_id"]: item for item in response.json()["items"]}
+    assert rows["anthropic"]["tool_calls"] is True
+    assert rows["anthropic"]["structured_outputs"] is True
+    assert rows["anthropic"]["conditional_capabilities"] == []
+    assert rows["openrouter"]["tool_calls"] is True
+    assert rows["openrouter"]["supports_seed"] is True
+    assert rows["openrouter"]["structured_outputs"] is False
+    assert rows["openrouter"]["conditional_capabilities"] == []
+    assert rows["anthropic"]["health_status"] == "not_checked"
+    assert rows["openrouter"]["health_status"] == "not_checked"
+    assert "anthropic-test-secret" not in response.text
+    assert "router-test-secret" not in response.text
+
+
+def test_provider_page_rejects_invalid_model_capability_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-secret")
+    monkeypatch.setenv("AGENTRIX_ANTHROPIC_MODEL", "claude-sonnet-current")
+    monkeypatch.setenv("AGENTRIX_ANTHROPIC_MODEL_CAPABILITIES", "tool_calls,network")
+
+    with pytest.raises(ValueError, match="AGENTRIX_ANTHROPIC_MODEL_CAPABILITIES"):
+        create_app(StudioSettings(scenario_directory=_scenario_dir(tmp_path)))
 
 
 def test_bad_payload_shape_is_returned_as_sanitized_error(tmp_path: Path) -> None:

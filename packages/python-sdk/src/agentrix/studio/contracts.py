@@ -139,6 +139,20 @@ class ProviderSummary(StudioContract):
     secret_configured: bool
     live_calls_enabled: bool
     health_status: Literal["not_checked", "available", "unavailable"]
+    endpoint_status: Literal[
+        "not_checked", "reachable", "unreachable", "unsupported"
+    ] = "not_checked"
+    system_instructions: bool = False
+    multi_turn: bool = False
+    structured_outputs: bool = False
+    embeddings: bool = False
+    conditional_capabilities: tuple[str, ...] = Field(default=(), max_length=16)
+    embedding_profile: str | None = Field(default=None, max_length=256)
+    embedding_model_id: str | None = Field(default=None, max_length=256)
+    embedding_dimensions: int | None = Field(default=None, ge=1, le=65_536)
+    last_success_at: str | None = Field(default=None, max_length=64)
+    last_error_at: str | None = Field(default=None, max_length=64)
+    last_error_code: str | None = Field(default=None, max_length=64)
 
 
 class ProviderPage(StudioContract):
@@ -151,6 +165,7 @@ class ProviderHealthResult(StudioContract):
     installed_model_ids: tuple[str, ...] = Field(max_length=64)
     configured_model_available: bool | None
     duration_ms: float = Field(ge=0, le=300_000)
+    endpoint_reachable: bool | None = None
 
 
 class ProviderTestRequest(StudioContract):

@@ -934,7 +934,7 @@ async def evaluate_with_judge(
                 ModelMessage(role="system", content=_judge_system_prompt(kind)),
                 ModelMessage(role="user", content=user_content),
             ),
-            parameters=GenerationParameters(temperature=0.0, max_tokens=64),
+            parameters=GenerationParameters(max_tokens=64),
         )
         if len(request.model_dump_json().encode("utf-8")) > MAX_RAG_JUDGE_PROMPT_BYTES:
             raise ValueError

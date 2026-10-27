@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
-from agentrix.managed.providers import ProviderCapabilities
+from agentrix.managed.providers import ProviderCapabilities, provider_capabilities
 
 if TYPE_CHECKING:
     from agentrix.managed.providers import ModelProvider
+
+
+class _EmbeddingMetadata(TypedDict, total=False):
+    embedding_profile: str
+    embedding_model_id: str
+    embedding_dimensions: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +30,9 @@ class StudioProviderBinding:
     secret_configured: bool = False
     requires_live_opt_in: bool = True
     supports_seed: bool = False
+    embedding_profile: str | None = None
+    embedding_model_id: str | None = None
+    embedding_dimensions: int | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.provider_id, "provider ID", 64)
@@ -36,6 +45,15 @@ class StudioProviderBinding:
             raise ValueError("requires_live_opt_in must be a boolean")
         if type(self.supports_seed) is not bool:
             raise ValueError("supports_seed must be a boolean")
+        if self.embedding_profile is not None:
+            _identifier(self.embedding_profile, "embedding profile", 256)
+        if self.embedding_model_id is not None:
+            _identifier(self.embedding_model_id, "embedding model ID", 256)
+        if self.embedding_dimensions is not None and (
+            type(self.embedding_dimensions) is not int
+            or not 1 <= self.embedding_dimensions <= 65_536
+        ):
+            raise ValueError("embedding dimensions are outside supported bounds")
         if not isinstance(self.model_ids, tuple) or len(self.model_ids) > 64:
             raise ValueError("model_ids must be a tuple of at most 64 values")
         for model_id in self.model_ids:
@@ -53,7 +71,7 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
     openai_model = _safe_model_id(
         os.environ.get("AGENTRIX_OPENAI_MODEL"), (openai_key,)
     )
-    if openai_key and openai_model is not None:
+    if openai_model is not None:
         from agentrix.managed.providers import OpenAIProvider
 
         bindings.append(
@@ -61,9 +79,17 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
                 provider_id="openai",
                 provider=OpenAIProvider(),
                 model_ids=(openai_model,),
-                capabilities=ProviderCapabilities(tool_calls=True),
+                capabilities=ProviderCapabilities(
+                    tool_calls=True,
+                    endpoint_check=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    structured_outputs=True,
+                    embeddings=True,
+                    supports_seed=True,
+                ),
                 adapter="openai-chat-completions",
-                secret_configured=True,
+                secret_configured=_configured_secret(openai_key),
                 requires_live_opt_in=True,
                 supports_seed=True,
             )
@@ -85,14 +111,156 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
                     provider_id="ollama",
                     provider=provider,
                     model_ids=(ollama_model,),
-                    capabilities=ProviderCapabilities(model_listing=True),
+                    capabilities=ProviderCapabilities(
+                        model_listing=True,
+                        system_instructions=True,
+                        multi_turn=True,
+                        embeddings=True,
+                        supports_seed=True,
+                    ),
                     adapter="ollama-local",
                     secret_configured=False,
                     requires_live_opt_in=True,
                     supports_seed=True,
                 )
             )
+
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    gemini_model = _safe_model_id(
+        os.environ.get("AGENTRIX_GEMINI_MODEL"), (gemini_key,)
+    )
+    if gemini_model is not None:
+        from agentrix.managed.gemini import GeminiProvider
+
+        embedding = _configured_embedding_metadata("gemini")
+        bindings.append(
+            StudioProviderBinding(
+                provider_id="gemini",
+                provider=GeminiProvider(),
+                model_ids=(gemini_model,),
+                capabilities=ProviderCapabilities(
+                    tool_calls=True,
+                    endpoint_check=True,
+                    system_instructions=True,
+                    multi_turn=True,
+                    structured_outputs=True,
+                    embeddings=True,
+                    supports_seed=True,
+                ),
+                adapter="google-gemini",
+                secret_configured=_configured_secret(gemini_key),
+                supports_seed=True,
+                **embedding,
+            )
+        )
+
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+    anthropic_model = _safe_model_id(
+        os.environ.get("AGENTRIX_ANTHROPIC_MODEL"), (anthropic_key,)
+    )
+    if anthropic_model is not None:
+        from agentrix.managed.anthropic import AnthropicProvider
+
+        model_capabilities = _configured_model_capabilities(
+            "AGENTRIX_ANTHROPIC_MODEL_CAPABILITIES",
+            anthropic_model,
+            AnthropicProvider.capabilities.conditional_capabilities,
+        )
+        anthropic_provider = AnthropicProvider(model_capabilities=model_capabilities)
+        capabilities = (
+            provider_capabilities(anthropic_provider, anthropic_model)
+            if model_capabilities
+            else AnthropicProvider.capabilities
+        )
+        bindings.append(
+            StudioProviderBinding(
+                provider_id="anthropic",
+                provider=anthropic_provider,
+                model_ids=(anthropic_model,),
+                capabilities=capabilities,
+                adapter="anthropic-messages",
+                secret_configured=_configured_secret(anthropic_key),
+                supports_seed=False,
+            )
+        )
+
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY")
+    openrouter_model = _safe_model_id(
+        os.environ.get("AGENTRIX_OPENROUTER_MODEL"), (openrouter_key,)
+    )
+    if openrouter_model is not None:
+        from agentrix.managed.openrouter import OpenRouterProvider
+
+        model_capabilities = _configured_model_capabilities(
+            "AGENTRIX_OPENROUTER_MODEL_CAPABILITIES",
+            openrouter_model,
+            OpenRouterProvider.capabilities.conditional_capabilities,
+        )
+        openrouter_provider = OpenRouterProvider(model_capabilities=model_capabilities)
+        capabilities = (
+            provider_capabilities(openrouter_provider, openrouter_model)
+            if model_capabilities
+            else OpenRouterProvider.capabilities
+        )
+        bindings.append(
+            StudioProviderBinding(
+                provider_id="openrouter",
+                provider=openrouter_provider,
+                model_ids=(openrouter_model,),
+                capabilities=capabilities,
+                adapter="openrouter-chat-completions",
+                secret_configured=_configured_secret(openrouter_key),
+                supports_seed=capabilities.supports_seed,
+            )
+        )
     return tuple(bindings)
+
+
+def _configured_embedding_metadata(provider_id: str) -> _EmbeddingMetadata:
+    if os.environ.get("AGENTRIX_EMBEDDING_PROVIDER") != provider_id:
+        return {}
+    credential_env = {
+        "openai": "OPENAI_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "ollama": None,
+    }.get(provider_id)
+    credential = None if credential_env is None else os.environ.get(credential_env)
+    model_id = _safe_model_id(os.environ.get("AGENTRIX_EMBEDDING_MODEL"), (credential,))
+    try:
+        dimensions = int(os.environ.get("AGENTRIX_EMBEDDING_DIMENSION", ""))
+    except ValueError:
+        return {}
+    if model_id is None or not 1 <= dimensions <= 65_536:
+        return {}
+    if provider_id == "gemini" and not 128 <= dimensions <= 3_072:
+        return {}
+    return {
+        "embedding_profile": f"{provider_id}:{model_id}:{dimensions}",
+        "embedding_model_id": model_id,
+        "embedding_dimensions": dimensions,
+    }
+
+
+def _configured_model_capabilities(
+    environment_name: str,
+    model_id: str,
+    allowed_capabilities: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    raw = os.environ.get(environment_name)
+    if raw is None:
+        return {}
+    if len(raw) > 256 or any(ord(character) < 32 for character in raw):
+        raise ValueError(f"{environment_name} must contain bounded capability names")
+    if not raw.strip():
+        return {model_id: ()}
+    capabilities = tuple(value.strip() for value in raw.split(","))
+    if (
+        any(not value for value in capabilities)
+        or len(set(capabilities)) != len(capabilities)
+        or any(value not in allowed_capabilities for value in capabilities)
+    ):
+        raise ValueError(f"{environment_name} contains unsupported model capabilities")
+    return {model_id: capabilities}
 
 
 def _safe_model_id(value: str | None, secrets: tuple[str | None, ...]) -> str | None:
@@ -105,6 +273,10 @@ def _safe_model_id(value: str | None, secrets: tuple[str | None, ...]) -> str | 
     ):
         return None
     return value.strip()
+
+
+def _configured_secret(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _identifier(value: str, field: str, limit: int) -> str:

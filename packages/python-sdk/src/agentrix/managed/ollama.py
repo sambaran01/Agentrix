@@ -25,7 +25,11 @@ from agentrix.managed.models import (
     ModelResponse,
     TokenUsage,
 )
-from agentrix.managed.providers import ProviderCapabilities, _provider_identifier
+from agentrix.managed.providers import (
+    ProviderCapabilities,
+    _provider_identifier,
+    require_provider_capabilities,
+)
 
 
 def _httpx() -> Any:
@@ -43,7 +47,12 @@ class OllamaProvider:
     not retry, follow redirects, or use environment proxy settings.
     """
 
-    capabilities = ProviderCapabilities(model_listing=True)
+    capabilities = ProviderCapabilities(
+        model_listing=True,
+        system_instructions=True,
+        multi_turn=True,
+        supports_seed=True,
+    )
 
     def __init__(
         self,
@@ -91,10 +100,12 @@ class OllamaProvider:
         self._client = client
 
     async def generate(self, request: ModelRequest, /) -> ModelResponse:
+        require_provider_capabilities(self, request)
         if request.tools or any(
             message.role not in ("system", "user", "assistant")
             or message.name is not None
             or message.tool_call_id is not None
+            or message.tool_calls
             for message in request.messages
         ):
             raise ProviderConfigurationError(
@@ -113,7 +124,7 @@ class OllamaProvider:
             {
                 "model": request.model,
                 "messages": [
-                    message.model_dump(exclude_none=True)
+                    {"role": message.role, "content": message.content}
                     for message in request.messages
                 ],
                 "stream": False,
@@ -234,7 +245,10 @@ def _parse_chat(raw: dict[str, Any]) -> ModelResponse:
                 total_tokens=counts[0] + counts[1],
             )
         return ModelResponse(
-            content=message["content"], usage=usage, provider_model_id=model
+            content=message["content"],
+            usage=usage,
+            provider_model_id=model,
+            finish_reason=_provider_identifier(raw.get("done_reason")),
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         raise MalformedModelResponseError() from None

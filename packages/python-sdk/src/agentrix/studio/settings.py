@@ -17,6 +17,9 @@ DEFAULT_ALLOWED_ORIGINS = (
     "http://127.0.0.1:8765",
     "http://localhost:8765",
 )
+MAX_STUDIO_PROVIDER_ROWS = 64
+DEFAULT_PROVIDER_ROWS = 5
+MAX_CUSTOM_PROVIDER_BINDINGS = MAX_STUDIO_PROVIDER_ROWS - DEFAULT_PROVIDER_ROWS
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +56,14 @@ class StudioSettings:
         if len(set(self.allowed_origins)) != len(self.allowed_origins):
             raise ValueError("allowed_origins must be unique")
         if self.providers is not None:
-            if not isinstance(self.providers, tuple) or len(self.providers) > 62:
-                raise ValueError("providers must be a tuple of at most 62 values")
+            if (
+                not isinstance(self.providers, tuple)
+                or len(self.providers) > MAX_CUSTOM_PROVIDER_BINDINGS
+            ):
+                raise ValueError(
+                    "providers must be a tuple of at most "
+                    f"{MAX_CUSTOM_PROVIDER_BINDINGS} values"
+                )
             if any(
                 not isinstance(item, StudioProviderBinding) for item in self.providers
             ):

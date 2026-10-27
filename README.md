@@ -77,6 +77,15 @@ confirmation. See [Studio API](docs/STUDIO_API.md),
 [AI expansion acceptance report](docs/AI_CAPABILITIES_ACCEPTANCE.md),
 [OpenAI live testing](docs/OPENAI_LIVE_TESTING.md), and [Ollama setup](docs/OLLAMA_PROVIDER.md).
 
+The separate multi-provider initiative adds optional Gemini, Anthropic and
+OpenRouter adapters through the existing managed model registry, plus Gemini
+retrieval embeddings. See [provider architecture](docs/MULTI_PROVIDER_ARCHITECTURE.md),
+[configuration](docs/PROVIDER_CONFIGURATION.md) and
+[acceptance gates](docs/MULTI_PROVIDER_ACCEPTANCE.md). Contract tests use mocked
+SDK responses; they do not establish live inference or semantic quality.
+The bounded Gemini live suite is excluded by default and requires explicit
+approval, credentials and opt-in. Anthropic/OpenRouter live calls remain gated.
+
 M5.2 extends the same console with **New workflow** authoring for an explicit
 dependency DAG and a **Replay comparison** page for local M2 regression
 artifacts. In graph mode, every step has an ID and a `depends_on` list; an

@@ -1,5 +1,26 @@
 # Agentrix roadmap
 
+## Multi-provider initiative [AUTHORIZED; OFFLINE ACCEPTANCE VERIFIED; LIVE ACCEPTANCE BLOCKED]
+
+This separately scoped initiative extends the existing Python managed-provider
+registry with Gemini, Anthropic and OpenRouter, adds Gemini retrieval embeddings,
+and connects configured providers to existing Studio/evaluation/comparison paths.
+It does not change M7 or the existing M8 definition/status.
+
+- [x] Verify additive contracts, optional extras, credential isolation, provider
+  adapters, embedding profiles, simulation faults and strict replay regressions.
+- [ ] Verify Models & Providers metadata, conditional capabilities, explicit
+  invocation gates and browser behavior without exposing credentials.
+- [x] Complete integrated local Python/frontend/package/security verification and
+  publish exact mock-versus-live evidence in
+  [multi-provider acceptance](docs/MULTI_PROVIDER_ACCEPTANCE.md).
+- [ ] Gemini bounded live smoke acceptance after explicit model/budget approval;
+  Anthropic/OpenRouter paid calls remain unapproved.
+
+See [architecture](docs/MULTI_PROVIDER_ARCHITECTURE.md),
+[configuration](docs/PROVIDER_CONFIGURATION.md), and
+[implementation plan](docs/superpowers/plans/2026-10-27-multi-provider-llm-integration.md).
+
 **Baseline:** 2026-10-23. Task completion is tracked below; status changes require implementation and verification evidence.
 
 ## Sequencing principles

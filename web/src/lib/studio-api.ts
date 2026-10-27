@@ -108,17 +108,48 @@ export interface StudioRunResponse {
   result: StudioRunSummary;
 }
 
+export type StudioProviderCapability =
+  | "system_instructions"
+  | "multi_turn"
+  | "structured_outputs"
+  | "tool_calls"
+  | "model_listing"
+  | "embeddings";
+
+export type StudioProviderEndpointStatus =
+  | "not_checked"
+  | "reachable"
+  | "unreachable"
+  | "unsupported";
+
 export interface StudioProviderSummary {
   provider_id: string;
   adapter: string;
   model_ids: string[];
+  /** Optional during the server rollout so older Studio responses remain readable. */
+  system_instructions?: boolean;
+  /** Optional during the server rollout so older Studio responses remain readable. */
+  multi_turn?: boolean;
+  /** Optional during the server rollout so older Studio responses remain readable. */
+  structured_outputs?: boolean;
   tool_calls: boolean;
   model_listing: boolean;
+  /** Optional during the server rollout so older Studio responses remain readable. */
+  embeddings?: boolean;
+  conditional_capabilities?: StudioProviderCapability[];
+  embedding_profile?: string | null;
+  embedding_model_id?: string | null;
+  embedding_dimensions?: number | null;
   supports_seed: boolean;
   configured: boolean;
   secret_configured: boolean;
   live_calls_enabled: boolean;
   health_status: "not_checked" | "available" | "unavailable";
+  /** Optional while older local Studio servers are still in use. */
+  endpoint_status?: StudioProviderEndpointStatus;
+  last_success_at?: string | null;
+  last_error_at?: string | null;
+  last_error_code?: string | null;
 }
 
 export interface StudioProviderPage {
@@ -131,6 +162,8 @@ export interface StudioProviderHealth {
   installed_model_ids: string[];
   configured_model_available: boolean | null;
   duration_ms: number;
+  /** Optional during the endpoint-probe API rollout. */
+  endpoint_reachable?: boolean | null;
 }
 
 export interface StudioProviderTest {

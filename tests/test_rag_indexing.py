@@ -123,6 +123,9 @@ def test_indexing_rejects_invalid_qdrant_configuration_before_calls(
 def test_partial_index_failure_is_sanitized_and_has_no_success_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip(
+        "qdrant_client", reason="partial index test requires agentrix[qdrant]"
+    )
     import agentrix.rag.indexing as indexing
 
     provider = CountingEmbeddings()

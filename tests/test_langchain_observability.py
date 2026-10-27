@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 from typing import cast
 
+import pytest
+
+pytest.importorskip("langchain_core.runnables", reason="requires agentrix[langchain]")
+
 from langchain_core.runnables import RunnableLambda
 
 from agentrix import ExecutionContext

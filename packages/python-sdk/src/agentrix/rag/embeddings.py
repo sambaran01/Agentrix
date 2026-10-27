@@ -141,13 +141,14 @@ class RemoteEmbeddings:
 def configured_embedding_provider(config: Mapping[str, str]) -> EmbeddingProvider:
     """Select explicitly; never infer a real provider from available credentials.
 
-    Real providers require AGENTRIX_EMBEDDING_MODEL and DIMENSION. OpenAI auth
-    remains SDK environment auth; Ollama models must already be installed.
+    Real providers require AGENTRIX_EMBEDDING_MODEL and DIMENSION. Credentials
+    resolve from their provider-specific environment variable at execution time;
+    Ollama models must already be installed.
     """
     choice = config.get("AGENTRIX_EMBEDDING_PROVIDER")
     if choice == "deterministic":
         return DeterministicFakeEmbeddings()
-    if choice not in {"openai", "ollama"}:
+    if choice not in {"openai", "ollama", "gemini"}:
         raise EmbeddingContractError(
             "an explicit embedding provider choice is required"
         )
@@ -162,6 +163,10 @@ def configured_embedding_provider(config: Mapping[str, str]) -> EmbeddingProvide
         from agentrix.integrations.openai_embeddings import OpenAIEmbeddings
 
         return OpenAIEmbeddings(model_id=model, dimension=dimension)
+    if choice == "gemini":
+        from agentrix.integrations.gemini_embeddings import GeminiEmbeddings
+
+        return GeminiEmbeddings(model_id=model, dimension=dimension)
     from agentrix.integrations.ollama_embeddings import OllamaEmbeddings
 
     return OllamaEmbeddings(
