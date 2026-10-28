@@ -12,6 +12,7 @@ import pytest
 from fastapi import Request
 
 from agentrix.evaluation.comparison_artifacts import read_model_comparison_artifact
+from agentrix.managed.bedrock import BedrockModelAvailability, BedrockProvider
 from agentrix.managed.models import ModelRequest, ModelResponse
 from agentrix.managed.providers import ProviderCapabilities
 from agentrix.scenarios.models import Fault
@@ -435,7 +436,7 @@ def test_provider_configuration_limit_accounts_for_default_rows(
             model_ids=("fixture-v1",),
             requires_live_opt_in=False,
         )
-        for index in range(59)
+        for index in range(58)
     )
     app = create_app(
         StudioSettings(
@@ -451,18 +452,77 @@ def test_provider_configuration_limit_accounts_for_default_rows(
     assert health.json()["provider_count"] == 64
     assert providers.status_code == 200
     assert len(providers.json()["items"]) == 64
-    with pytest.raises(ValueError, match="at most 59"):
+    with pytest.raises(ValueError, match="at most 58"):
         StudioSettings(
             providers=(
                 *bindings,
                 StudioProviderBinding(
-                    provider_id="custom-59",
+                    provider_id="custom-58",
                     provider=provider,
                     model_ids=("fixture-v1",),
                     requires_live_opt_in=False,
                 ),
             )
         )
+
+
+def test_bedrock_health_does_not_claim_runtime_endpoint_reachability(
+    tmp_path: Path, monkeypatch
+) -> None:
+    provider = BedrockProvider(region_name="us-west-2")
+    calls: list[str] = []
+
+    async def check_model_availability(model_id: str) -> BedrockModelAvailability:
+        calls.append(model_id)
+        return BedrockModelAvailability(
+            model_id=model_id,
+            region="us-west-2",
+            region_available=True,
+            entitlement_available=True,
+            authorized=True,
+            agreement_status="AVAILABLE",
+        )
+
+    monkeypatch.setattr(provider, "check_model_availability", check_model_availability)
+    app = create_app(
+        StudioSettings(
+            scenario_directory=_scenario_dir(tmp_path),
+            providers=(
+                StudioProviderBinding(
+                    provider_id="bedrock",
+                    provider=provider,
+                    model_ids=("amazon.nova-micro-v1:0",),
+                    capabilities=ProviderCapabilities(endpoint_check=True),
+                    adapter="aws-bedrock-runtime",
+                    requires_live_opt_in=True,
+                ),
+            ),
+            allow_live_provider_calls=True,
+        )
+    )
+
+    metadata = _run(_request(app, "GET", "/api/v1/providers"))
+    assert metadata.status_code == 200
+    assert calls == []
+
+    health = _run(
+        _request(
+            app,
+            "POST",
+            "/api/v1/providers/bedrock/health",
+            headers=_mutation_headers(),
+        )
+    )
+
+    assert health.status_code == 200
+    assert health.json()["status"] == "available"
+    assert health.json()["configured_model_available"] is True
+    assert health.json()["region_available"] is True
+    assert health.json()["entitlement_available"] is True
+    assert health.json()["model_authorized"] is True
+    assert health.json()["agreement_status"] == "AVAILABLE"
+    assert health.json()["endpoint_reachable"] is None
+    assert calls == ["amazon.nova-micro-v1:0"]
 
 
 def test_provider_live_test_is_disabled_by_default(tmp_path: Path) -> None:

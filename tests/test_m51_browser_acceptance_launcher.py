@@ -4,6 +4,7 @@ import importlib.util
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 LAUNCHER_PATH = (
     Path(__file__).resolve().parents[1] / "web" / "e2e" / "launch_browser_acceptance.py"
@@ -38,6 +39,64 @@ def test_native_commands_are_not_routed_through_cmd() -> None:
         "cargo",
         "build",
     ]
+
+
+def test_browser_acceptance_installs_explicit_safe_optional_extras() -> None:
+    command = LAUNCHER.python_acceptance_sync_command()
+
+    assert command[:4] == ["uv", "sync", "--locked", "--all-packages"]
+    extras = tuple(
+        command[index + 1]
+        for index, value in enumerate(command[:-1])
+        if value == "--extra"
+    )
+    assert "bedrock" in extras
+    assert "qdrant" in extras
+    assert "pgvector" in extras
+    assert "chroma" not in extras
+    assert "rag" not in extras
+    assert "--all-extras" not in command
+
+
+def test_browser_acceptance_refuses_nonlocal_docker_host() -> None:
+    try:
+        LAUNCHER.verify_local_docker_context(
+            cwd=LAUNCHER.ROOT,
+            env={"DOCKER_HOST": "tcp://docker.example.com:2376"},
+        )
+    except RuntimeError as error:
+        assert "non-local DOCKER_HOST" in str(error)
+    else:
+        raise AssertionError("non-local Docker host was accepted")
+
+
+def test_browser_acceptance_refuses_remote_selected_context(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    calls = iter(
+        (
+            SimpleNamespace(returncode=0, stdout="remote\n"),
+            SimpleNamespace(returncode=0, stdout="tcp://docker.example.com:2376\n"),
+        )
+    )
+    monkeypatch.setattr(LAUNCHER.subprocess, "run", lambda *args, **kwargs: next(calls))
+
+    try:
+        LAUNCHER.verify_local_docker_context(cwd=LAUNCHER.ROOT, env={})
+    except RuntimeError as error:
+        assert "endpoint is not local" in str(error)
+    else:
+        raise AssertionError("remote Docker context was accepted")
+
+
+def test_browser_acceptance_accepts_loopback_docker_context(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    calls = iter(
+        (
+            SimpleNamespace(returncode=0, stdout="local\n"),
+            SimpleNamespace(returncode=0, stdout="tcp://127.0.0.1:2375\n"),
+        )
+    )
+    monkeypatch.setattr(LAUNCHER.subprocess, "run", lambda *args, **kwargs: next(calls))
+
+    assert LAUNCHER.verify_local_docker_context(cwd=LAUNCHER.ROOT, env={}) == "local"
 
 
 def test_manual_coordinator_controls_only_allow_valid_state_transitions() -> None:

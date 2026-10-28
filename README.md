@@ -86,6 +86,15 @@ SDK responses; they do not establish live inference or semantic quality.
 The bounded Gemini live suite is excluded by default and requires explicit
 approval, credentials and opt-in. Anthropic/OpenRouter live calls remain gated.
 
+AWS Bedrock is available as an optional `agentrix[bedrock]` provider using the
+existing managed-model, recording/replay, Studio, and embedding contracts. It
+supports capability-declared Converse/ConverseStream models and only the
+explicitly tested InvokeModel schemas; it does not claim compatibility with
+every Bedrock model. Mocked acceptance passes, while real AWS inference and the
+database-backed browser workflow remain gated. See [Bedrock architecture](docs/BEDROCK_ARCHITECTURE.md),
+[configuration](docs/BEDROCK_CONFIGURATION.md), and
+[acceptance evidence](docs/BEDROCK_ACCEPTANCE.md).
+
 M5.2 extends the same console with **New workflow** authoring for an explicit
 dependency DAG and a **Replay comparison** page for local M2 regression
 artifacts. In graph mode, every step has an ID and a `depends_on` list; an

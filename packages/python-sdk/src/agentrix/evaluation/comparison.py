@@ -571,6 +571,22 @@ async def compare_models(
         dataset.model_dump(mode="json"), max_bytes=MAX_COMPARISON_DATASET_BYTES
     )
     config_digest = _configuration_digest(active_config, targets, pricing)
+    prepared_expectations = {
+        sample.sample_id: (
+            None
+            if sample.expected_output is None
+            else canonicalize_json_value(sample.expected_output),
+            None
+            if sample.expected_tool_calls is None
+            else canonicalize_json_value(
+                [
+                    {"name": call.name, "arguments": call.arguments}
+                    for call in sample.expected_tool_calls
+                ]
+            ),
+        )
+        for sample in dataset.samples
+    }
     rows: list[list[ComparisonSampleResult]] = [[] for _ in targets]
     rag_rows: list[list[RagDatasetSample]] = [[] for _ in targets]
     has_rag = dataset.corpus_version is not None and any(
@@ -651,11 +667,16 @@ async def compare_models(
                             latency_ms=_elapsed_ms(started),
                         )
                     else:
+                        expected_output_json, expected_tool_calls_json = (
+                            prepared_expectations[sample.sample_id]
+                        )
                         row, parsed = _completed_sample(
                             sample,
                             trial_index,
                             seed,
                             response,
+                            expected_output_json=expected_output_json,
+                            expected_tool_calls_json=expected_tool_calls_json,
                             latency_ms=_elapsed_ms(started),
                         )
                         if has_rag:
@@ -736,6 +757,8 @@ def _completed_sample(
     seed: int | None,
     response: ModelResponse,
     *,
+    expected_output_json: str | None,
+    expected_tool_calls_json: str | None,
     latency_ms: float,
 ) -> tuple[ComparisonSampleResult, JsonObject | None]:
     parsed = (
@@ -754,22 +777,19 @@ def _completed_sample(
     )
     assertion_passed: bool | None = None
     if sample.expected_output is not None:
-        assertion_passed = parsed is not None and canonicalize_json_value(
-            parsed
-        ) == canonicalize_json_value(sample.expected_output)
+        assertion_passed = (
+            parsed is not None
+            and canonicalize_json_value(parsed) == expected_output_json
+        )
     tool_call_correct: bool | None = None
     if sample.expected_tool_calls is not None:
-        expected = [
-            {"name": call.name, "arguments": call.arguments}
-            for call in sample.expected_tool_calls
-        ]
         observed = [
             {"name": call.name, "arguments": call.arguments}
             for call in response.tool_calls
         ]
-        tool_call_correct = canonicalize_json_value(
-            expected
-        ) == canonicalize_json_value(observed)
+        tool_call_correct = expected_tool_calls_json == canonicalize_json_value(
+            observed
+        )
     defined_checks = tuple(
         item for item in (assertion_passed, tool_call_correct) if item is not None
     )

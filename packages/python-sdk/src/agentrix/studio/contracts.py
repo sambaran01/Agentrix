@@ -150,6 +150,17 @@ class ProviderSummary(StudioContract):
     embedding_profile: str | None = Field(default=None, max_length=256)
     embedding_model_id: str | None = Field(default=None, max_length=256)
     embedding_dimensions: int | None = Field(default=None, ge=1, le=65_536)
+    aws_region: str | None = Field(default=None, max_length=64)
+    credentials_configured: bool | None = None
+    inference_profile_configured: bool | None = None
+    invocation_apis: (
+        tuple[Literal["converse", "converse_stream", "invoke_model"], ...] | None
+    ) = Field(default=None, max_length=3)
+    endpoint_check: bool | None = None
+    streaming: bool | None = None
+    converse: bool | None = None
+    converse_stream: bool | None = None
+    invoke_model: bool | None = None
     last_success_at: str | None = Field(default=None, max_length=64)
     last_error_at: str | None = Field(default=None, max_length=64)
     last_error_code: str | None = Field(default=None, max_length=64)
@@ -166,6 +177,10 @@ class ProviderHealthResult(StudioContract):
     configured_model_available: bool | None
     duration_ms: float = Field(ge=0, le=300_000)
     endpoint_reachable: bool | None = None
+    region_available: bool | None = None
+    entitlement_available: bool | None = None
+    model_authorized: bool | None = None
+    agreement_status: str | None = Field(default=None, max_length=64)
 
 
 class ProviderTestRequest(StudioContract):

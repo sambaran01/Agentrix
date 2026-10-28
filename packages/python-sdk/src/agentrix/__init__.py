@@ -23,6 +23,11 @@ from agentrix.adapters.protocols import AgentCallable
 from agentrix.evaluation import AssertionResult
 from agentrix.managed import (
     AnthropicProvider,
+    BedrockInvocationAPI,
+    BedrockModelAvailability,
+    BedrockModelCapabilities,
+    BedrockProvider,
+    BedrockStreamEvent,
     DeterministicFakeProvider,
     DuplicateModelProviderError,
     DuplicateRetrieverError,
@@ -68,6 +73,7 @@ from agentrix.managed import (
     RetrieverRegistry,
     StructuredOutputSpec,
     TokenUsage,
+    bedrock_model_capabilities,
     provider_capabilities,
     require_provider_capabilities,
 )
@@ -230,6 +236,12 @@ class Agentrix:
 
 __all__ = [
     "AnthropicProvider",
+    "BedrockInvocationAPI",
+    "BedrockModelAvailability",
+    "BedrockModelCapabilities",
+    "BedrockProvider",
+    "BedrockStreamEvent",
+    "bedrock_model_capabilities",
     "provider_capabilities",
     "require_provider_capabilities",
     "OllamaProvider",

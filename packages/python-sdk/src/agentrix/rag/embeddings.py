@@ -3,6 +3,8 @@
 import hashlib
 import math
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Literal, Protocol
 
@@ -13,6 +15,8 @@ MAX_EMBEDDING_BATCH = 128
 MAX_EMBEDDING_TEXT_BYTES = 256 * 1024
 MAX_EMBEDDING_BATCH_BYTES = 1024 * 1024
 MAX_EMBEDDING_RESPONSE_BYTES = 16 * 1024 * 1024
+_FAKE_EMBEDDING_CACHE_BYTES = 256 * 1024
+_FAKE_EMBEDDING_VALUE_BYTES = 32
 
 
 class EmbeddingProfile(BaseModel):
@@ -55,7 +59,14 @@ class EmbeddingProviderError(RuntimeError):
     """Sanitized observed provider failure; contains no raw provider response."""
 
     def __init__(
-        self, code: Literal["timeout", "rate_limit", "unavailable", "provider_error"]
+        self,
+        code: Literal[
+            "timeout",
+            "rate_limit",
+            "authentication",
+            "unavailable",
+            "provider_error",
+        ],
     ) -> None:
         self.code = code
         super().__init__(
@@ -148,7 +159,7 @@ def configured_embedding_provider(config: Mapping[str, str]) -> EmbeddingProvide
     choice = config.get("AGENTRIX_EMBEDDING_PROVIDER")
     if choice == "deterministic":
         return DeterministicFakeEmbeddings()
-    if choice not in {"openai", "ollama", "gemini"}:
+    if choice not in {"openai", "ollama", "gemini", "bedrock"}:
         raise EmbeddingContractError(
             "an explicit embedding provider choice is required"
         )
@@ -167,6 +178,15 @@ def configured_embedding_provider(config: Mapping[str, str]) -> EmbeddingProvide
         from agentrix.integrations.gemini_embeddings import GeminiEmbeddings
 
         return GeminiEmbeddings(model_id=model, dimension=dimension)
+    if choice == "bedrock":
+        from agentrix.integrations.bedrock_embeddings import BedrockEmbeddings
+
+        return BedrockEmbeddings(
+            model_id=model,
+            dimension=dimension,
+            region_name=config.get("AGENTRIX_BEDROCK_REGION"),
+            profile_name=config.get("AGENTRIX_BEDROCK_PROFILE"),
+        )
     from agentrix.integrations.ollama_embeddings import OllamaEmbeddings
 
     return OllamaEmbeddings(
@@ -206,6 +226,12 @@ class DeterministicFakeEmbeddings:
             raise EmbeddingContractError("embedding model identity must be non-empty")
         self._dimension = dimension
         self._model_id = model_id
+        # Cache keys are one-way digests so input text is not retained. The
+        # component budget bounds vector storage even for large dimensions.
+        vector_bytes = dimension * _FAKE_EMBEDDING_VALUE_BYTES + 64
+        self._cache_capacity = _FAKE_EMBEDDING_CACHE_BYTES // vector_bytes
+        self._embedding_cache: OrderedDict[bytes, tuple[float, ...]] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     @property
     def dimension(self) -> int:
@@ -235,8 +261,32 @@ class DeterministicFakeEmbeddings:
     def _embed(self, text: str) -> tuple[float, ...]:
         if not isinstance(text, str):
             raise EmbeddingContractError("embedding input must be text")
-        if len(text.encode("utf-8")) > MAX_EMBEDDING_TEXT_BYTES:
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeError:
+            raise EmbeddingContractError(
+                "embedding input must be valid UTF-8"
+            ) from None
+        if len(encoded) > MAX_EMBEDDING_TEXT_BYTES:
             raise EmbeddingContractError("embedding input exceeds the size limit")
+        key = hashlib.sha256(encoded).digest()
+        if self._cache_capacity:
+            with self._cache_lock:
+                cached = self._embedding_cache.get(key)
+                if cached is not None:
+                    self._embedding_cache.move_to_end(key)
+                    return cached
+
+        vector = self._embed_uncached(text)
+        if self._cache_capacity:
+            with self._cache_lock:
+                self._embedding_cache[key] = vector
+                self._embedding_cache.move_to_end(key)
+                while len(self._embedding_cache) > self._cache_capacity:
+                    self._embedding_cache.popitem(last=False)
+        return vector
+
+    def _embed_uncached(self, text: str) -> tuple[float, ...]:
         vector = [0.0] * self._dimension
         for token in re.findall(r"[\w]+", text.casefold()):
             digest = hashlib.sha256(f"{self._model_id}\0{token}".encode()).digest()

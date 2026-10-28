@@ -116,6 +116,30 @@ const configuredPage: StudioProviderPage = {
       conditional_capabilities: ["structured_outputs", "tool_calls"],
       endpoint_status: "unsupported",
     }),
+    provider("bedrock", {
+      adapter: "aws-bedrock-runtime",
+      model_ids: ["amazon.nova-micro-v1:0"],
+      system_instructions: true,
+      multi_turn: true,
+      structured_outputs: false,
+      tool_calls: true,
+      embeddings: true,
+      embedding_profile: "bedrock:amazon.titan-embed-text-v2:0:1024",
+      embedding_model_id: "amazon.titan-embed-text-v2:0",
+      embedding_dimensions: 1024,
+      configured: true,
+      secret_configured: false,
+      credentials_configured: true,
+      aws_region: "us-west-2",
+      inference_profile_configured: true,
+      invocation_apis: ["converse", "converse_stream", "invoke_model"],
+      streaming: true,
+      converse: true,
+      converse_stream: true,
+      invoke_model: true,
+      endpoint_check: true,
+      endpoint_status: "reachable",
+    }),
   ],
 };
 
@@ -133,13 +157,29 @@ function renderPage() {
 describe("Models & Providers page", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("treats null Bedrock invocation API metadata as unknown", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({
+      items: [
+        provider("bedrock", {
+          adapter: "aws-bedrock-runtime",
+          invocation_apis: null,
+        }),
+      ],
+    });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("Invocation APIs", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+  });
+
   it("renders all provider metadata, capability states, and safe status without probing providers", async () => {
     vi.mocked(studioApi.listProviders).mockResolvedValue(configuredPage);
 
     renderPage();
 
     expect(await screen.findByRole("heading", { name: "Models & Providers" })).toBeInTheDocument();
-    for (const name of ["OpenAI", "Ollama", "Gemini", "Anthropic Claude", "OpenRouter"]) {
+    for (const name of ["OpenAI", "Ollama", "Gemini", "Anthropic Claude", "OpenRouter", "AWS Bedrock"]) {
       expect(await screen.findByRole("heading", { name })).toBeInTheDocument();
     }
     const openai = within(screen.getByRole("article", { name: "OpenAI" }));
@@ -147,12 +187,23 @@ describe("Models & Providers page", () => {
     const gemini = within(screen.getByRole("article", { name: "Gemini" }));
     const anthropic = within(screen.getByRole("article", { name: "Anthropic Claude" }));
     const openrouter = within(screen.getByRole("article", { name: "OpenRouter" }));
+    const bedrock = within(screen.getByRole("article", { name: "AWS Bedrock" }));
     expect(openai.getByText("gpt-test")).toBeInTheDocument();
     expect(openai.getByText("Credential configured (value hidden)")).toBeInTheDocument();
     expect(ollama.getByText("Credential not required (local provider)")).toBeInTheDocument();
     expect(ollama.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Reachable");
     expect(anthropic.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Unreachable");
     expect(openrouter.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Unsupported");
+    expect(bedrock.getByText("amazon.nova-micro-v1:0")).toBeInTheDocument();
+    expect(bedrock.getByText("AWS region", { selector: "dt" }).parentElement).toHaveTextContent("us-west-2");
+    expect(bedrock.getByText("AWS credential chain", { selector: "dt" }).parentElement).toHaveTextContent("Configured (value hidden)");
+    expect(bedrock.getByText("Inference profile", { selector: "dt" }).parentElement).toHaveTextContent("Configured");
+    expect(bedrock.getByText("Invocation APIs", { selector: "dt" }).parentElement).toHaveTextContent("Converse · ConverseStream · InvokeModel");
+    expect(bedrock.getByText("ConverseStream", { selector: "dt" }).parentElement).toHaveTextContent("Supported");
+    expect(bedrock.getByText("InvokeModel", { selector: "dt" }).parentElement).toHaveTextContent("Supported");
+    expect(bedrock.getByText("Embedding profile", { selector: "dt" }).parentElement).toHaveTextContent("bedrock:amazon.titan-embed-text-v2:0:1024");
+    expect(bedrock.getByText("Embedding model", { selector: "dt" }).parentElement).toHaveTextContent("amazon.titan-embed-text-v2:0");
+    expect(bedrock.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Not checked");
     expect(openai.getByText("1536 dimensions")).toBeInTheDocument();
     expect(openai.getByText("text-embedding-3-small")).toBeInTheDocument();
     expect(gemini.getByText("gemini-embedding-2")).toBeInTheDocument();
@@ -178,6 +229,173 @@ describe("Models & Providers page", () => {
     expect(studioApi.listProviders).toHaveBeenCalledWith(expect.any(AbortSignal));
     expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
     expect(studioApi.testProvider).not.toHaveBeenCalled();
+    expect(bedrock.getByRole("button", { name: "Test connection" })).toBeInTheDocument();
+  });
+
+  it("keeps Bedrock availability unknown until an explicit connection check", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue(configuredPage);
+    vi.mocked(studioApi.checkProviderHealth).mockResolvedValue({
+      provider_id: "bedrock",
+      status: "available",
+      installed_model_ids: [],
+      configured_model_available: null,
+      duration_ms: 28,
+      endpoint_reachable: null,
+      region_available: true,
+      entitlement_available: true,
+      model_authorized: true,
+      agreement_status: "AVAILABLE",
+    });
+
+    renderPage();
+    const user = userEvent.setup();
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Not checked");
+    expect(bedrock.queryByText("Configured model available", { selector: "dt" })).not.toBeInTheDocument();
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+
+    await user.click(bedrock.getByRole("button", { name: "Test connection" }));
+
+    expect(await bedrock.findByText("AWS model availability", { selector: "dt" })).toBeInTheDocument();
+    expect(bedrock.getByText("AWS model availability", { selector: "dt" }).parentElement).toHaveTextContent("Available");
+    expect(bedrock.getByText("AWS region availability", { selector: "dt" }).parentElement).toHaveTextContent("Available");
+    expect(bedrock.getByText("AWS entitlement availability", { selector: "dt" }).parentElement).toHaveTextContent("Available");
+    expect(bedrock.getByText("AWS model authorization", { selector: "dt" }).parentElement).toHaveTextContent("Authorized");
+    expect(bedrock.getByText("AWS model agreement", { selector: "dt" }).parentElement).toHaveTextContent("Available");
+    expect(bedrock.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Not checked");
+    expect(bedrock.getByText("AWS credential chain", { selector: "dt" }).parentElement).toHaveTextContent("Configured (value hidden)");
+    expect(studioApi.checkProviderHealth).toHaveBeenCalledWith("bedrock");
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+
+  it("shows partial Bedrock account availability evidence without claiming runtime reachability", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue(configuredPage);
+    vi.mocked(studioApi.checkProviderHealth).mockResolvedValue({
+      provider_id: "bedrock",
+      status: "unavailable",
+      installed_model_ids: [],
+      configured_model_available: null,
+      duration_ms: 31,
+      endpoint_reachable: null,
+      region_available: false,
+      entitlement_available: null,
+      model_authorized: false,
+      agreement_status: "PENDING",
+    });
+
+    renderPage();
+    const user = userEvent.setup();
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    await user.click(bedrock.getByRole("button", { name: "Test connection" }));
+
+    expect(await bedrock.findByText("AWS model availability", { selector: "dt" })).toBeInTheDocument();
+    expect(bedrock.getByText("AWS model availability", { selector: "dt" }).parentElement).toHaveTextContent("Unavailable");
+    expect(bedrock.getByText("AWS region availability", { selector: "dt" }).parentElement).toHaveTextContent("Not available");
+    expect(bedrock.getByText("AWS entitlement availability", { selector: "dt" }).parentElement).toHaveTextContent("Unknown (not reported)");
+    expect(bedrock.getByText("AWS model authorization", { selector: "dt" }).parentElement).toHaveTextContent("Not authorized");
+    expect(bedrock.getByText("AWS model agreement", { selector: "dt" }).parentElement).toHaveTextContent("Pending");
+    expect(bedrock.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Not checked");
+  });
+
+  it("does not infer Bedrock credentials, region, profile, or API support from a provider row", async () => {
+    const unconfiguredBedrock = provider("bedrock", { adapter: "aws-bedrock-runtime" });
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [unconfiguredBedrock] });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("AWS region", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+    expect(bedrock.getByText("AWS credential chain", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+    expect(bedrock.getByText("Inference profile", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+    expect(bedrock.getByText("Converse API", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+    expect(bedrock.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+
+  it("does not offer a Bedrock availability check without a configured model", async () => {
+    const bedrockWithoutModel = provider("bedrock", {
+      adapter: "aws-bedrock-runtime",
+      model_ids: [],
+      configured: false,
+      credentials_configured: true,
+      aws_region: "us-west-2",
+      endpoint_check: true,
+    });
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [bedrockWithoutModel] });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    expect(bedrock.getByText(/configure a model id before checking/i)).toBeInTheDocument();
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+  });
+
+  it("blocks Bedrock health and invocation actions when the local credential chain is absent", async () => {
+    const bedrockWithoutCredentials = provider("bedrock", {
+      adapter: "aws-bedrock-runtime",
+      model_ids: ["amazon.nova-micro-v1:0"],
+      configured: true,
+      aws_region: "us-west-2",
+      credentials_configured: false,
+      endpoint_check: true,
+      live_calls_enabled: true,
+    });
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [bedrockWithoutCredentials] });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("AWS credential chain", { selector: "dt" }).parentElement).toHaveTextContent("Not configured");
+    expect(bedrock.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    expect(bedrock.getByRole("button", { name: "Run one-token test" })).toBeDisabled();
+    expect(bedrock.getByText("Eligible for a comparison run", { selector: "dt" }).parentElement).toHaveTextContent("No — AWS credentials are not configured");
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+
+  it("allows explicit Bedrock checks when role credentials cannot be inspected locally", async () => {
+    const roleCredentials = provider("bedrock", {
+      adapter: "aws-bedrock-runtime",
+      model_ids: ["amazon.nova-micro-v1:0"],
+      configured: true,
+      secret_configured: false,
+      credentials_configured: null,
+      aws_region: "us-west-2",
+      endpoint_check: true,
+      live_calls_enabled: true,
+    });
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [roleCredentials] });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("AWS credential chain", { selector: "dt" }).parentElement).toHaveTextContent("Unknown");
+    expect(bedrock.getByRole("button", { name: "Test connection" })).toBeEnabled();
+    expect(bedrock.getByRole("button", { name: "Run one-token test" })).toBeEnabled();
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+
+  it("hides AWS account and resource identifiers embedded in Bedrock model ARNs", async () => {
+    const modelArn = "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.amazon.nova-micro-v1:0";
+    const bedrockWithArn = provider("bedrock", {
+      adapter: "aws-bedrock-runtime",
+      model_ids: [modelArn],
+      configured: true,
+      aws_region: "us-west-2",
+      credentials_configured: true,
+    });
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [bedrockWithArn] });
+
+    renderPage();
+
+    const bedrock = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(bedrock.getByText("AWS resource ARN (hidden)")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("123456789012");
+    expect(document.body.innerHTML).not.toContain(modelArn);
   });
 
   it("shows unknown capability values when older metadata omits the new fields", async () => {

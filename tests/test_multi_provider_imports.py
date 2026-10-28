@@ -20,7 +20,7 @@ import sys
 
 blocked = (
     "openai", "anthropic", "google.genai", "httpx", "langgraph",
-    "langchain_core", "chromadb", "qdrant_client", "psycopg",
+    "langchain_core", "chromadb", "qdrant_client", "psycopg", "boto3", "botocore",
 )
 
 class NoOptionalSDKs(importlib.abc.MetaPathFinder):
@@ -32,14 +32,14 @@ sys.meta_path.insert(0, NoOptionalSDKs())
 
 import agentrix
 from agentrix.managed import (
-    AnthropicProvider, GeminiProvider, OllamaProvider, OpenAIProvider,
+    AnthropicProvider, BedrockProvider, GeminiProvider, OllamaProvider, OpenAIProvider,
     OpenRouterProvider,
 )
 from agentrix.integrations.gemini_embeddings import GeminiEmbeddings
 
 for provider in (
     AnthropicProvider, GeminiProvider, OllamaProvider, OpenAIProvider,
-    OpenRouterProvider,
+    OpenRouterProvider, BedrockProvider,
 ):
     provider()
 GeminiEmbeddings(dimension=128)

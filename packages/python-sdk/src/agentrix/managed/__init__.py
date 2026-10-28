@@ -1,6 +1,14 @@
 """Managed model and retrieval boundary contracts."""
 
 from agentrix.managed.anthropic import AnthropicProvider
+from agentrix.managed.bedrock import (
+    BedrockInvocationAPI,
+    BedrockModelAvailability,
+    BedrockModelCapabilities,
+    BedrockProvider,
+    BedrockStreamEvent,
+    bedrock_model_capabilities,
+)
 from agentrix.managed.errors import (
     MalformedModelResponseError,
     MalformedRetrievalResponseError,
@@ -61,6 +69,12 @@ __all__ = [
     "provider_capabilities",
     "require_provider_capabilities",
     "AnthropicProvider",
+    "BedrockInvocationAPI",
+    "BedrockModelAvailability",
+    "BedrockModelCapabilities",
+    "BedrockProvider",
+    "BedrockStreamEvent",
+    "bedrock_model_capabilities",
     "GeminiProvider",
     "OpenRouterProvider",
     "OllamaProvider",

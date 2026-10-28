@@ -124,3 +124,29 @@ See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.
 **Acceptance:** Every requested capability is either verified with reproducible evidence or explicitly classified blocked with the observed reason. Fixtures, mocks, simulated failures, and live measurements remain distinct. Disposable service ownership and shutdown are verified. M7 is unchanged. `docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md` records exact revision/worktree state, topology, commands/results, metrics, security findings, blockers and reproduction steps. Roadmap completion requires that report and all feasible local gates to be verified; external/paid gates remain separate.
 
 **Current gates:** Local Rust workspace tests, Clippy/build/format, the safe non-Chroma Python optional profile, provider contracts, Python/Rust/PostgreSQL process integration, pgvector plumbing, isolated Redis lifecycle acceptance, and frontend typecheck/lint/tests/build pass. Browser acceptance verified Simulation Lab SDK-artifact agreement, persisted remote Rust-worker execution/debugging, and strict replay comparison. Frontend serial test execution passes 233/233. OpenAI live calls and semantic embeddings are blocked by absent credentials; Ollama and Qdrant servers/models are unavailable. Fixed-vector and in-memory results remain fixture/plumbing evidence. `uv audit --locked` still fails on unresolved ChromaDB advisories, and hosted CI is unverified. M8 remains in progress and is not release-ready. See [M8 implementation and verification plan](docs/superpowers/plans/2026-10-27-m8-live-integration.md) and [M8 live integration acceptance](docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md).
+
+## M9 — AWS Bedrock provider and integration acceptance [AUTHORIZED; IMPLEMENTATION AND MOCK VERIFICATION PASSED; FULL-STACK/LIVE ACCEPTANCE OPEN]
+
+**Goal:** Add a capability-aware Bedrock provider through the existing managed
+model contracts, with tested Converse/ConverseStream paths, explicit
+InvokeModel family adapters, Titan embeddings, Studio metadata, and
+recording/replay coverage.
+
+- [x] Implement the optional boto3-backed provider and Titan Text Embeddings V2
+  adapter; keep credentials out of recordings and ignore ambient custom
+  endpoint URLs for SDK-owned clients.
+- [x] Verify deterministic provider, embedding, error, recording/replay, Studio
+  contract, and credential-redaction behavior using mocked clients.
+- [ ] Verify the complete coordinator/worker/database stack and Studio browser
+  API against disposable local infrastructure.
+- [ ] Run bounded live AWS identity/model acceptance after explicit operator
+  authorization; no account identity or model call has been made in this run.
+
+M9 implementation is locally testable, but the milestone remains open: local
+PostgreSQL initialization and loopback browser access were blocked in this
+environment, the optional boto3/Qdrant/pgvector runtime dependencies are not
+installed, and the Bedrock credentials detected locally have not been used.
+See [Bedrock architecture](docs/BEDROCK_ARCHITECTURE.md),
+[configuration](docs/BEDROCK_CONFIGURATION.md), and the current
+[acceptance report](docs/BEDROCK_ACCEPTANCE.md). M8 remains defined and in
+progress above; this separate Bedrock scope does not change M7 semantics.

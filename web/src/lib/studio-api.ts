@@ -114,7 +114,13 @@ export type StudioProviderCapability =
   | "structured_outputs"
   | "tool_calls"
   | "model_listing"
-  | "embeddings";
+  | "embeddings"
+  | "streaming"
+  | "converse"
+  | "converse_stream"
+  | "invoke_model";
+
+export type StudioBedrockInvocationApi = "converse" | "converse_stream" | "invoke_model";
 
 export type StudioProviderEndpointStatus =
   | "not_checked"
@@ -140,6 +146,21 @@ export interface StudioProviderSummary {
   embedding_profile?: string | null;
   embedding_model_id?: string | null;
   embedding_dimensions?: number | null;
+  /** Bedrock metadata only; never includes a profile name, ARN, or account ID. */
+  aws_region?: string | null;
+  /** Credential-chain presence is reported separately from successful AWS access. */
+  credentials_configured?: boolean | null;
+  /** Inference-profile presence only; profile names and ARNs are never returned. */
+  inference_profile_configured?: boolean | null;
+  /** Explicitly declared API modes for the configured Bedrock model. */
+  invocation_apis?: StudioBedrockInvocationApi[] | null;
+  /** Optional model/API-specific Bedrock capabilities. */
+  streaming?: boolean;
+  converse?: boolean;
+  converse_stream?: boolean;
+  invoke_model?: boolean;
+  /** Controls whether an explicit, non-generative check is available. */
+  endpoint_check?: boolean;
   supports_seed: boolean;
   configured: boolean;
   secret_configured: boolean;
@@ -164,6 +185,11 @@ export interface StudioProviderHealth {
   duration_ms: number;
   /** Optional during the endpoint-probe API rollout. */
   endpoint_reachable?: boolean | null;
+  /** Bedrock model availability metadata; these values come from an explicit AWS check. */
+  region_available?: boolean | null;
+  entitlement_available?: boolean | null;
+  model_authorized?: boolean | null;
+  agreement_status?: "AVAILABLE" | "PENDING" | "NOT_AVAILABLE" | "ERROR" | "available" | "pending" | "not_available" | "error" | null;
 }
 
 export interface StudioProviderTest {

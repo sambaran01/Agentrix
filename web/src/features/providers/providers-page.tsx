@@ -16,6 +16,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   gemini: "Gemini",
   anthropic: "Anthropic Claude",
   openrouter: "OpenRouter",
+  bedrock: "AWS Bedrock",
 };
 
 function providerName(providerId: string): string {
@@ -69,11 +70,91 @@ function isLocalProvider(provider: StudioProviderSummary): boolean {
   return provider.provider_id.toLowerCase() === "ollama" || provider.adapter.toLowerCase().includes("ollama");
 }
 
+function isBedrockProvider(provider: StudioProviderSummary): boolean {
+  return provider.provider_id.toLowerCase() === "bedrock";
+}
+
+function credentialConfiguration(provider: StudioProviderSummary): string {
+  if (isBedrockProvider(provider)) {
+    if (provider.credentials_configured === true) return "Configured (value hidden)";
+    if (provider.credentials_configured === false) return "Not configured";
+    return "Unknown";
+  }
+  if (isLocalProvider(provider)) return "Credential not required (local provider)";
+  return provider.secret_configured ? "Credential configured (value hidden)" : "Credential not configured";
+}
+
+function validAwsRegion(value: string | null | undefined): string | null {
+  return value && value.length <= 64 && /^[a-z]{2}(?:-[a-z0-9]+){1,3}-\d$/.test(value) ? value : null;
+}
+
+function displayModelId(provider: StudioProviderSummary, modelId: string): string {
+  return isBedrockProvider(provider) && /^arn:/i.test(modelId)
+    ? "AWS resource ARN (hidden)"
+    : modelId;
+}
+
+function bedrockApis(provider: StudioProviderSummary): string {
+  if (provider.invocation_apis == null) return "Unknown";
+  if (provider.invocation_apis.length === 0) return "None declared";
+  const labels = {
+    converse: "Converse",
+    converse_stream: "ConverseStream",
+    invoke_model: "InvokeModel",
+  } as const;
+  return provider.invocation_apis.map((api) => labels[api]).join(" · ");
+}
+
+function availabilityFact(value: boolean | null | undefined, wasChecked: boolean): string {
+  if (!wasChecked) return "Not checked";
+  if (value === true) return "Available";
+  if (value === false) return "Not available";
+  return "Unknown (not reported)";
+}
+
+function agreementFact(status: StudioProviderHealth["agreement_status"], wasChecked: boolean): string {
+  if (!wasChecked) return "Not checked";
+  const normalized = status?.toUpperCase();
+  if (normalized === "AVAILABLE") return "Available";
+  if (normalized === "PENDING") return "Pending";
+  if (normalized === "NOT_AVAILABLE") return "Not available";
+  if (normalized === "ERROR") return "Error";
+  return "Unknown (not reported)";
+}
+
+function bedrockModelAvailability(result: StudioProviderHealth | undefined): string {
+  if (result === undefined) return "Not checked";
+  const agreementStatus = result.agreement_status?.toUpperCase();
+  if (
+    result.region_available === false ||
+    result.entitlement_available === false ||
+    result.model_authorized === false ||
+    agreementStatus === "NOT_AVAILABLE" ||
+    agreementStatus === "ERROR"
+  ) return "Unavailable";
+  if (agreementStatus === "PENDING") return "Pending";
+  if (
+    result.region_available === true &&
+    result.entitlement_available === true &&
+    result.model_authorized === true &&
+    agreementStatus === "AVAILABLE"
+  ) return "Available";
+  return "Unknown";
+}
+
 function comparisonReadiness(provider: StudioProviderSummary): string {
   if (!provider.configured) return "No — provider is not configured";
   if (provider.model_ids.length === 0) return "No — no configured model is available";
   if (!provider.live_calls_enabled) return "No — server live-call opt-in is disabled";
-  if (!isLocalProvider(provider) && !provider.secret_configured) {
+  if (isBedrockProvider(provider)) {
+    if (provider.credentials_configured !== true) {
+      return provider.credentials_configured === false
+        ? "No — AWS credentials are not configured"
+        : "No — AWS credential-chain status is unknown";
+    }
+    if (validAwsRegion(provider.aws_region) === null) return "No — AWS region is not configured";
+  }
+  if (!isLocalProvider(provider) && !isBedrockProvider(provider) && !provider.secret_configured) {
     return "No — credentials are not configured";
   }
   return "Yes — metadata requirements are met";
@@ -83,36 +164,49 @@ function endpointReachability(
   provider: StudioProviderSummary,
   healthResult?: StudioProviderHealth,
 ): { label: string; className: string } {
+  if (isBedrockProvider(provider)) {
+    return { label: "Not checked", className: "provider-endpoint--not-checked" };
+  }
+  const reachable = healthResult?.endpoint_reachable;
+  if (reachable === true) return { label: "Reachable", className: "provider-endpoint--reachable" };
+  if (reachable === false) return { label: "Unreachable", className: "provider-endpoint--unreachable" };
+
   const status = provider.endpoint_status;
   if (status === "reachable") return { label: "Reachable", className: "provider-endpoint--reachable" };
   if (status === "unreachable") return { label: "Unreachable", className: "provider-endpoint--unreachable" };
   if (status === "unsupported") return { label: "Unsupported", className: "provider-endpoint--unsupported" };
   if (status === "not_checked") return { label: "Not checked", className: "provider-endpoint--not-checked" };
 
-  const reachable = healthResult?.endpoint_reachable;
-  if (reachable === true) return { label: "Reachable", className: "provider-endpoint--reachable" };
-  if (reachable === false) return { label: "Unreachable", className: "provider-endpoint--unreachable" };
   return { label: "Not checked", className: "provider-endpoint--not-checked" };
 }
 
-function ProviderHealthDetails({ result }: { result: StudioProviderHealth }) {
+function ProviderHealthDetails({ result, providerId }: { result: StudioProviderHealth; providerId: string }) {
+  const bedrockProvider = providerId === "bedrock";
   return (
-    <section className="provider-result" aria-label="Local model health result" role="status">
+    <section className="provider-result" aria-label={providerId === "bedrock" ? "AWS Bedrock connection check result" : "Local model health result"} role="status">
       <dl className="provider-result__facts">
-        <div><dt>Health check</dt><dd>{result.status === "available" ? "Available" : "Unavailable"}</dd></div>
+        <div><dt>{bedrockProvider ? "AWS availability metadata check" : "Health check"}</dt><dd>{result.status === "available" ? (bedrockProvider ? "Completed" : "Available") : "Unavailable"}</dd></div>
         <div><dt>Latency</dt><dd>{result.duration_ms} ms</dd></div>
-        {result.configured_model_available !== null ? (
+        {bedrockProvider ? (
+          <>
+            <div><dt>AWS region availability</dt><dd>{availabilityFact(result.region_available, true)}</dd></div>
+            <div><dt>AWS entitlement availability</dt><dd>{availabilityFact(result.entitlement_available, true)}</dd></div>
+            <div><dt>AWS model authorization</dt><dd>{result.model_authorized === true ? "Authorized" : result.model_authorized === false ? "Not authorized" : "Unknown (not reported)"}</dd></div>
+            <div><dt>AWS model agreement</dt><dd>{agreementFact(result.agreement_status, true)}</dd></div>
+          </>
+        ) : null}
+        {!bedrockProvider && result.configured_model_available !== null ? (
           <div><dt>Configured model available</dt><dd>{result.configured_model_available ? "Yes" : "No"}</dd></div>
         ) : null}
       </dl>
-      <div>
+      {providerId !== "bedrock" ? <div>
         <p className="provider-result__label">Model IDs returned by the adapter</p>
         {result.installed_model_ids.length > 0 ? (
           <ul className="provider-model-list">
             {result.installed_model_ids.map((model) => <li key={model}><code>{model}</code></li>)}
           </ul>
         ) : <p className="provider-result__empty">No model IDs were returned.</p>}
-      </div>
+      </div> : null}
     </section>
   );
 }
@@ -134,14 +228,21 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
     ? selectedModelId
     : provider.model_ids[0] ?? "";
   const healthStatus = healthMutation.data?.status ?? provider.health_status;
-  const healthLabel = !provider.model_listing
+  const bedrockProvider = isBedrockProvider(provider);
+  const canCheckEndpoint = bedrockProvider
+    ? provider.configured && provider.endpoint_check === true
+    : provider.model_listing || provider.endpoint_check === true;
+  const bedrockRegion = validAwsRegion(provider.aws_region);
+  const bedrockCredentialsKnownUnavailable = provider.credentials_configured === false;
+  const canTestBedrock = !bedrockProvider || (!bedrockCredentialsKnownUnavailable && bedrockRegion !== null);
+  const bedrockAvailability = bedrockModelAvailability(healthMutation.data);
+  const healthLabel = !provider.model_listing && !bedrockProvider
     ? "Not checked (model listing unsupported)"
     : healthStatus === "not_checked"
     ? "Not checked"
     : healthStatus === "available"
       ? "Available"
       : "Unavailable";
-  const localProvider = isLocalProvider(provider);
   const embeddingMetadataFallback = provider.embeddings === undefined
     ? "Unknown"
     : provider.embeddings
@@ -172,14 +273,14 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
           <dd>
             {provider.model_ids.length > 0 ? (
               <ul className="provider-model-list">
-                {provider.model_ids.map((model) => <li key={model}><code>{model}</code></li>)}
+                {provider.model_ids.map((model) => <li key={model}><code>{displayModelId(provider, model)}</code></li>)}
               </ul>
             ) : "No model is registered"}
           </dd>
         </div>
         <div>
-          <dt>Credential configuration</dt>
-          <dd>{localProvider ? "Credential not required (local provider)" : provider.secret_configured ? "Credential configured (value hidden)" : "Credential not configured"}</dd>
+          <dt>{bedrockProvider ? "AWS credential chain" : "Credential configuration"}</dt>
+          <dd>{credentialConfiguration(provider)}</dd>
         </div>
         <CapabilityFact provider={provider} name="system_instructions" label="System instructions" supported={provider.system_instructions} />
         <CapabilityFact provider={provider} name="multi_turn" label="Multi-turn conversations" supported={provider.multi_turn} />
@@ -187,12 +288,27 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
         <CapabilityFact provider={provider} name="tool_calls" label="Tool calls" supported={provider.tool_calls} />
         <CapabilityFact provider={provider} name="model_listing" label="Model listing" supported={provider.model_listing} />
         <CapabilityFact provider={provider} name="embeddings" label="Embeddings" supported={provider.embeddings} />
+        {bedrockProvider ? (
+          <>
+            <CapabilityFact provider={provider} name="streaming" label="Streaming" supported={provider.streaming} />
+            <CapabilityFact provider={provider} name="converse" label="Converse API" supported={provider.converse} />
+            <CapabilityFact provider={provider} name="converse_stream" label="ConverseStream" supported={provider.converse_stream} />
+            <CapabilityFact provider={provider} name="invoke_model" label="InvokeModel" supported={provider.invoke_model} />
+            <div><dt>AWS region</dt><dd>{bedrockRegion ?? "Unknown"}</dd></div>
+            <div>
+              <dt>Inference profile</dt>
+              <dd>{provider.inference_profile_configured === true ? "Configured" : provider.inference_profile_configured === false ? "Not configured" : "Unknown"}</dd>
+            </div>
+            <div><dt>Invocation APIs</dt><dd>{bedrockApis(provider)}</dd></div>
+            <div><dt>AWS model availability</dt><dd>{bedrockAvailability}</dd></div>
+          </>
+        ) : null}
         <div><dt>Embedding profile</dt><dd>{provider.embedding_profile ? <code>{provider.embedding_profile}</code> : embeddingMetadataFallback}</dd></div>
         <div><dt>Embedding model</dt><dd>{provider.embedding_model_id ? <code>{provider.embedding_model_id}</code> : embeddingMetadataFallback}</dd></div>
         <div><dt>Embedding dimensions</dt><dd>{embeddingDimensions}</dd></div>
         <div><dt>Seed support</dt><dd><CapabilityValue supported={provider.supports_seed} /></dd></div>
         <div><dt>Server live-call gate</dt><dd>{provider.live_calls_enabled ? "Enabled" : "Disabled"}</dd></div>
-        <div><dt>Connection health</dt><dd><span className="provider-health">{healthLabel}</span></dd></div>
+        <div><dt>{bedrockProvider ? "AWS availability check" : "Connection health"}</dt><dd><span className="provider-health">{bedrockProvider ? healthMutation.data === undefined ? "Not checked" : healthMutation.data.status === "available" ? "Metadata received" : "Check unavailable" : healthLabel}</span></dd></div>
         <div><dt>Endpoint reachability</dt><dd><span className={`provider-endpoint ${endpoint.className}`}>{endpoint.label}</span></dd></div>
         <div><dt>Eligible for a comparison run</dt><dd>{comparisonStatus}</dd></div>
         <div>
@@ -208,17 +324,17 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
         </div>
       </dl>
 
-      {provider.model_listing ? (
+      {canCheckEndpoint ? (
         <section className="provider-actions" aria-label={`${providerName(provider.provider_id)} connection check`}>
           <div className="provider-actions__heading">
             <div>
               <h3>Connection check</h3>
-              <p>Requests the adapter’s model listing and checks configured model availability. It does not generate a response.</p>
+              <p>{bedrockProvider ? "Checks AWS model availability metadata for this account and region. Runtime endpoint reachability remains not checked, and no model is invoked." : "Requests the adapter’s model listing and checks configured model availability. It does not generate a response."}</p>
             </div>
             <button
               className="button button--quiet"
               type="button"
-              disabled={healthMutation.isPending}
+              disabled={healthMutation.isPending || (bedrockProvider && (bedrockCredentialsKnownUnavailable || bedrockRegion === null))}
               onClick={() => {
                 healthMutation.reset();
                 healthMutation.mutate();
@@ -230,10 +346,10 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
           {healthMutation.isError ? (
             <p className="provider-action-error" role="alert">The connection check failed. Review the provider configuration and try again.</p>
           ) : null}
-          {healthMutation.data ? <ProviderHealthDetails result={healthMutation.data} /> : null}
+          {healthMutation.data ? <ProviderHealthDetails result={healthMutation.data} providerId={provider.provider_id} /> : null}
         </section>
       ) : (
-        <p className="provider-action-note">Connection checks are unavailable because this adapter does not support model listing. A live invocation test requires explicit confirmation.</p>
+        <p className="provider-action-note">{bedrockProvider ? "Configure a model ID before checking AWS account and model availability." : "Connection checks are unavailable because this adapter does not support model listing. A live invocation test requires explicit confirmation."}</p>
       )}
 
       {provider.live_calls_enabled ? (
@@ -255,14 +371,14 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
                       testMutation.reset();
                     }}
                   >
-                    {provider.model_ids.map((model) => <option key={model} value={model}>{model}</option>)}
+                {provider.model_ids.map((model) => <option key={model} value={model}>{displayModelId(provider, model)}</option>)}
                   </select>
                 </label>
               ) : null}
               <button
                 className="button button--quiet"
                 type="button"
-                disabled={provider.model_ids.length === 0 || testMutation.isPending}
+                disabled={provider.model_ids.length === 0 || !canTestBedrock || testMutation.isPending}
                 onClick={() => {
                   testMutation.reset();
                   setConfirmingTest(true);
@@ -275,13 +391,17 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
           {provider.model_ids.length === 0 ? (
             <p className="provider-action-note">The live-call gate is enabled, but no registered model is available to test.</p>
           ) : null}
+          {bedrockProvider && !canTestBedrock ? (
+            <p className="provider-action-note">Configure an AWS credential source and region on the local Studio server before requesting a model test.</p>
+          ) : null}
           {confirmingTest && selectedModel ? (
             <div className="provider-confirmation" aria-labelledby={`provider-test-confirm-${provider.provider_id}`}>
               <h4 id={`provider-test-confirm-${provider.provider_id}`}>Confirm one-token provider test</h4>
               <dl className="provider-confirmation__facts">
-                <div><dt>Model</dt><dd><code>{selectedModel}</code></dd></div>
+                <div><dt>Model</dt><dd><code>{displayModelId(provider, selectedModel)}</code></dd></div>
                 <div><dt>Fixed prompt</dt><dd><code>{ONE_TOKEN_TEST_PROMPT}</code></dd></div>
                 <div><dt>Output limit</dt><dd>1 token</dd></div>
+                {bedrockProvider ? <div><dt>AWS region</dt><dd>{bedrockRegion}</dd></div> : null}
               </dl>
               <p>This live call may incur provider charges. For local model-list adapters, the server first checks that the selected model is installed and never downloads a model. Response content is not displayed or stored by this page; provider credentials remain on the server.</p>
               {testMutation.isError ? (

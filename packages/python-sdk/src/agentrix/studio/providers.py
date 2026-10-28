@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypedDict
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from agentrix.managed.providers import ProviderCapabilities, provider_capabilities
 
@@ -33,6 +33,16 @@ class StudioProviderBinding:
     embedding_profile: str | None = None
     embedding_model_id: str | None = None
     embedding_dimensions: int | None = None
+    aws_region: str | None = None
+    credentials_configured: bool | None = None
+    inference_profile_configured: bool | None = None
+    invocation_apis: (
+        tuple[Literal["converse", "converse_stream", "invoke_model"], ...] | None
+    ) = None
+    streaming: bool | None = None
+    converse: bool | None = None
+    converse_stream: bool | None = None
+    invoke_model: bool | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.provider_id, "provider ID", 64)
@@ -54,6 +64,29 @@ class StudioProviderBinding:
             or not 1 <= self.embedding_dimensions <= 65_536
         ):
             raise ValueError("embedding dimensions are outside supported bounds")
+        if self.aws_region is not None:
+            _identifier(self.aws_region, "AWS region", 64)
+        for name in (
+            "credentials_configured",
+            "inference_profile_configured",
+            "streaming",
+            "converse",
+            "converse_stream",
+            "invoke_model",
+        ):
+            value = getattr(self, name)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"{name} must be a boolean or None")
+        if self.invocation_apis is not None and (
+            not isinstance(self.invocation_apis, tuple)
+            or len(self.invocation_apis) > 3
+            or len(set(self.invocation_apis)) != len(self.invocation_apis)
+            or any(
+                api not in {"converse", "converse_stream", "invoke_model"}
+                for api in self.invocation_apis
+            )
+        ):
+            raise ValueError("invocation_apis must contain unique known Bedrock APIs")
         if not isinstance(self.model_ids, tuple) or len(self.model_ids) > 64:
             raise ValueError("model_ids must be a tuple of at most 64 values")
         for model_id in self.model_ids:
@@ -213,7 +246,82 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
                 supports_seed=capabilities.supports_seed,
             )
         )
+
+    bedrock_binding = default_bedrock_provider_binding()
+    if bedrock_binding.model_ids:
+        bindings.append(bedrock_binding)
     return tuple(bindings)
+
+
+def default_bedrock_provider_binding() -> StudioProviderBinding:
+    """Return safe Bedrock metadata; callers register it only with a model ID."""
+    from agentrix.managed.bedrock import BedrockProvider
+
+    bedrock_model = _safe_model_id(
+        os.environ.get("AGENTRIX_BEDROCK_MODEL"), _bedrock_credential_env_values()
+    )
+    configured_region = _safe_model_id(
+        os.environ.get("AGENTRIX_BEDROCK_REGION")
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION"),
+        (),
+    )
+    bedrock_profile = _safe_model_id(os.environ.get("AGENTRIX_BEDROCK_PROFILE"), ())
+    bedrock_provider = BedrockProvider(
+        region_name=configured_region,
+        profile_name=bedrock_profile,
+    )
+    bedrock_region = bedrock_provider.region_name
+    model_ids = () if bedrock_model is None else (bedrock_model,)
+    capabilities = (
+        bedrock_provider.capabilities
+        if bedrock_model is None
+        else bedrock_provider.capabilities_for_model(bedrock_model)
+    )
+    capabilities = replace(capabilities, embeddings=True)
+    embedding_metadata = _configured_embedding_metadata("bedrock")
+    invocation_apis: (
+        tuple[Literal["converse", "converse_stream", "invoke_model"], ...] | None
+    ) = None
+    streaming: bool | None = None
+    converse: bool | None = None
+    converse_stream: bool | None = None
+    invoke_model: bool | None = None
+    inference_profile_configured: bool | None = None
+    if bedrock_model is not None:
+        api = bedrock_provider.api_for_model(bedrock_model)
+        streaming_api = bedrock_provider.api_for_model(bedrock_model, streaming=True)
+        invocation_apis = tuple(
+            selected_api
+            for selected_api in (api, streaming_api)
+            if selected_api is not None
+        )
+        streaming = capabilities.streaming
+        converse = api == "converse"
+        converse_stream = streaming_api == "converse_stream"
+        invoke_model = api == "invoke_model"
+        inference_profile_configured = bedrock_provider.is_inference_profile(
+            bedrock_model
+        )
+    return StudioProviderBinding(
+        provider_id="bedrock",
+        provider=bedrock_provider,
+        model_ids=model_ids,
+        capabilities=capabilities,
+        adapter="aws-bedrock-runtime",
+        secret_configured=False,
+        requires_live_opt_in=True,
+        supports_seed=capabilities.supports_seed,
+        aws_region=bedrock_region,
+        credentials_configured=bedrock_provider.credentials_configured,
+        inference_profile_configured=inference_profile_configured,
+        invocation_apis=invocation_apis,
+        streaming=streaming,
+        converse=converse,
+        converse_stream=converse_stream,
+        invoke_model=invoke_model,
+        **embedding_metadata,
+    )
 
 
 def _configured_embedding_metadata(provider_id: str) -> _EmbeddingMetadata:
@@ -223,9 +331,13 @@ def _configured_embedding_metadata(provider_id: str) -> _EmbeddingMetadata:
         "openai": "OPENAI_API_KEY",
         "gemini": "GEMINI_API_KEY",
         "ollama": None,
+        "bedrock": None,
     }.get(provider_id)
     credential = None if credential_env is None else os.environ.get(credential_env)
-    model_id = _safe_model_id(os.environ.get("AGENTRIX_EMBEDDING_MODEL"), (credential,))
+    secrets = (
+        _bedrock_credential_env_values() if provider_id == "bedrock" else (credential,)
+    )
+    model_id = _safe_model_id(os.environ.get("AGENTRIX_EMBEDDING_MODEL"), secrets)
     try:
         dimensions = int(os.environ.get("AGENTRIX_EMBEDDING_DIMENSION", ""))
     except ValueError:
@@ -233,6 +345,8 @@ def _configured_embedding_metadata(provider_id: str) -> _EmbeddingMetadata:
     if model_id is None or not 1 <= dimensions <= 65_536:
         return {}
     if provider_id == "gemini" and not 128 <= dimensions <= 3_072:
+        return {}
+    if provider_id == "bedrock" and dimensions not in {256, 512, 1024}:
         return {}
     return {
         "embedding_profile": f"{provider_id}:{model_id}:{dimensions}",
@@ -273,6 +387,21 @@ def _safe_model_id(value: str | None, secrets: tuple[str | None, ...]) -> str | 
     ):
         return None
     return value.strip()
+
+
+def _bedrock_credential_env_values() -> tuple[str | None, ...]:
+    """Return credential environment values only for local leak detection."""
+    return tuple(
+        os.environ.get(name)
+        for name in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_SECURITY_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        )
+    )
 
 
 def _configured_secret(value: str | None) -> bool:

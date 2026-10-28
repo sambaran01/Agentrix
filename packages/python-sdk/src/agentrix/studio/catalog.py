@@ -35,6 +35,10 @@ class ScenarioCatalog:
         if len(set(identifiers)) != len(identifiers):
             raise ScenarioCatalogError("Scenario identifiers must be unique.")
         self._entries = {entry.item.scenario_id: entry for entry in entries}
+        self._ordered_items = tuple(
+            entry.item
+            for entry in sorted(entries, key=lambda entry: entry.item.scenario_id)
+        )
 
     @classmethod
     def load(cls, directory: str | Path) -> ScenarioCatalog:
@@ -125,10 +129,7 @@ class ScenarioCatalog:
     def page(
         self, *, limit: int, offset: int
     ) -> tuple[tuple[ScenarioListItem, ...], int]:
-        ordered = sorted(self._entries.values(), key=lambda item: item.item.scenario_id)
-        return tuple(entry.item for entry in ordered[offset : offset + limit]), len(
-            ordered
-        )
+        return self._ordered_items[offset : offset + limit], len(self._ordered_items)
 
     def get(self, scenario_id: str) -> RegisteredScenario | None:
         return self._entries.get(scenario_id)

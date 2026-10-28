@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,84 @@ PYTHON_APPS = (
     "agentrix.examples.observability_worker:build_observability_worker_a",
     "agentrix.examples.observability_worker:build_observability_worker_b",
 )
+SAFE_ACCEPTANCE_EXTRAS = (
+    "durable",
+    "worker",
+    "otel",
+    "langchain",
+    "langgraph",
+    "openai",
+    "gemini",
+    "anthropic",
+    "openrouter",
+    "ollama",
+    "bedrock",
+    "qdrant",
+    "pgvector",
+    "studio",
+)
+_LOCAL_DOCKER_ENDPOINT = re.compile(
+    r"^(?:npipe:////\./pipe/docker(?:DesktopLinuxEngine|_engine)|"
+    r"unix:///var/run/docker\.sock|tcp://(?:127\.0\.0\.1|localhost|\[::1\]):\d+)$"
+)
+
+
+def python_acceptance_sync_command() -> list[str]:
+    """Install required full-stack extras without the advisory-blocked Chroma extra."""
+    return [
+        "uv",
+        "sync",
+        "--locked",
+        "--all-packages",
+        *[
+            argument
+            for extra in SAFE_ACCEPTANCE_EXTRAS
+            for argument in ("--extra", extra)
+        ],
+    ]
+
+
+def verify_local_docker_context(
+    *, cwd: Path, env: Mapping[str, str] | None = None
+) -> str:
+    """Fail closed before creating a disposable DB unless Docker is local."""
+    environment = os.environ if env is None else env
+    docker_host = environment.get("DOCKER_HOST", "").strip()
+    if docker_host and _LOCAL_DOCKER_ENDPOINT.fullmatch(docker_host) is None:
+        raise RuntimeError("Refusing a non-local DOCKER_HOST override.")
+
+    context = subprocess.run(
+        ["docker", "context", "show"],
+        cwd=cwd,
+        capture_output=True,
+        check=False,
+        timeout=10,
+        text=True,
+    )
+    selected = context.stdout.strip()
+    if context.returncode != 0 or not selected:
+        raise RuntimeError("Could not determine the selected Docker context.")
+    inspected = subprocess.run(
+        [
+            "docker",
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+            selected,
+        ],
+        cwd=cwd,
+        capture_output=True,
+        check=False,
+        timeout=10,
+        text=True,
+    )
+    endpoint = inspected.stdout.strip()
+    if inspected.returncode != 0 or _LOCAL_DOCKER_ENDPOINT.fullmatch(endpoint) is None:
+        raise RuntimeError(
+            f"Refusing Docker context {selected!r} because its endpoint is not local."
+        )
+    return selected
 
 
 class SanitizedLog:
@@ -146,6 +224,7 @@ class LocalStack:
             raise RuntimeError(
                 f"required local tools are unavailable: {', '.join(missing)}"
             )
+        verify_local_docker_context(cwd=ROOT)
         if sys.prefix == sys.base_prefix:
             raise RuntimeError(
                 "run with `uv run python web/e2e/launch_browser_acceptance.py`"
@@ -165,7 +244,7 @@ class LocalStack:
 
     def _build(self) -> None:
         self._checked(
-            ["uv", "sync", "--locked", "--all-packages", "--all-extras"],
+            python_acceptance_sync_command(),
             name="uv-sync.log",
             timeout=300,
         )

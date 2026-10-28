@@ -90,6 +90,7 @@ from agentrix.studio.middleware import (
     SecurityHeadersMiddleware,
 )
 from agentrix.studio.providers import (
+    default_bedrock_provider_binding,
     default_provider_bindings,
 )
 from agentrix.studio.settings import StudioSettings
@@ -146,6 +147,11 @@ class StudioRuntime:
             else default_provider_bindings()
         )
         self.provider_bindings = {item.provider_id: item for item in self.providers}
+        self._bedrock_metadata_binding = (
+            default_bedrock_provider_binding()
+            if settings.providers is None and "bedrock" not in self.provider_bindings
+            else None
+        )
         if len(self.provider_bindings) != len(self.providers):
             raise ValueError("Studio provider IDs must be unique")
         self.provider_registry = ModelProviderRegistry()
@@ -226,6 +232,11 @@ class StudioRuntime:
                 ),
                 _configured_secret(os.environ.get("OPENROUTER_API_KEY")),
             ),
+            "bedrock": (
+                "aws-bedrock-runtime",
+                ProviderCapabilities(endpoint_check=True, embeddings=True),
+                False,
+            ),
         }
         for provider_id, (
             adapter,
@@ -233,6 +244,11 @@ class StudioRuntime:
             configured_secret,
         ) in defaults.items():
             binding = self.provider_bindings.get(provider_id)
+            metadata_binding = (
+                self._bedrock_metadata_binding
+                if provider_id == "bedrock" and binding is None
+                else binding
+            )
             capabilities = (
                 default_capabilities if binding is None else binding.capabilities
             )
@@ -259,7 +275,7 @@ class StudioRuntime:
                 ),
                 health_status=self._provider_health.get(provider_id, "not_checked"),
                 endpoint_status=self._endpoint_status(
-                    provider_id, capabilities, binding
+                    provider_id, capabilities, metadata_binding
                 ),
                 system_instructions=capabilities.system_instructions,
                 multi_turn=capabilities.multi_turn,
@@ -267,14 +283,53 @@ class StudioRuntime:
                 embeddings=capabilities.embeddings,
                 conditional_capabilities=capabilities.conditional_capabilities,
                 embedding_profile=(
-                    None if binding is None else binding.embedding_profile
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.embedding_profile
                 ),
                 embedding_model_id=(
-                    None if binding is None else binding.embedding_model_id
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.embedding_model_id
                 ),
                 embedding_dimensions=(
-                    None if binding is None else binding.embedding_dimensions
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.embedding_dimensions
                 ),
+                aws_region=(
+                    None if metadata_binding is None else metadata_binding.aws_region
+                ),
+                credentials_configured=(
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.credentials_configured
+                ),
+                inference_profile_configured=(
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.inference_profile_configured
+                ),
+                invocation_apis=(
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.invocation_apis
+                ),
+                streaming=(
+                    None if metadata_binding is None else metadata_binding.streaming
+                ),
+                converse=(
+                    None if metadata_binding is None else metadata_binding.converse
+                ),
+                converse_stream=(
+                    None
+                    if metadata_binding is None
+                    else metadata_binding.converse_stream
+                ),
+                invoke_model=(
+                    None if metadata_binding is None else metadata_binding.invoke_model
+                ),
+                endpoint_check=capabilities.endpoint_check,
                 last_success_at=history.get("last_success_at"),
                 last_error_at=history.get("last_error_at"),
                 last_error_code=history.get("last_error_code"),
@@ -309,6 +364,15 @@ class StudioRuntime:
                 embedding_profile=binding.embedding_profile,
                 embedding_model_id=binding.embedding_model_id,
                 embedding_dimensions=binding.embedding_dimensions,
+                aws_region=binding.aws_region,
+                credentials_configured=binding.credentials_configured,
+                inference_profile_configured=binding.inference_profile_configured,
+                invocation_apis=binding.invocation_apis,
+                streaming=binding.streaming,
+                converse=binding.converse,
+                converse_stream=binding.converse_stream,
+                invoke_model=binding.invoke_model,
+                endpoint_check=binding.capabilities.endpoint_check,
                 last_success_at=self._provider_last_test.get(
                     binding.provider_id, {}
                 ).get("last_success_at"),
@@ -340,7 +404,10 @@ class StudioRuntime:
             supports_check = capabilities.endpoint_check and callable(
                 getattr(provider, "check_endpoint", None)
             )
-            supported = supports_listing or supports_check
+            supports_availability = provider_id == "bedrock" and callable(
+                getattr(provider, "check_model_availability", None)
+            )
+            supported = supports_listing or supports_check or supports_availability
         return "not_checked" if supported else "unsupported"
 
     def record_provider_test_success(self, provider_id: str) -> None:
@@ -564,11 +631,23 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             raise StudioAPIError(404, "PROVIDER_NOT_FOUND", "Provider was not found.")
         list_models = getattr(binding.provider, "list_models", None)
         check_endpoint = getattr(binding.provider, "check_endpoint", None)
+        check_model_availability = getattr(
+            binding.provider, "check_model_availability", None
+        )
         use_model_listing = binding.capabilities.model_listing and callable(list_models)
         use_endpoint_check = binding.capabilities.endpoint_check and callable(
             check_endpoint
         )
-        if not use_model_listing and not use_endpoint_check:
+        use_model_availability = (
+            provider_id == "bedrock"
+            and bool(binding.model_ids)
+            and callable(check_model_availability)
+        )
+        if (
+            not use_model_listing
+            and not use_endpoint_check
+            and not use_model_availability
+        ):
             runtime._provider_endpoint_status[provider_id] = "unsupported"
             raise StudioAPIError(
                 409,
@@ -586,6 +665,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             )
         started = time.perf_counter()
         check_succeeded = False
+        availability: object | None = None
+        configured_model_available: bool | None = None
+        installed: tuple[str, ...] = ()
+        endpoint_reachable: bool | None = None
         async with runtime.operations.slot():
             try:
                 if use_model_listing:
@@ -594,7 +677,35 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                         cast(Callable[[], Awaitable[tuple[str, ...]]], list_models)(),
                         timeout_seconds=active_settings.operation_timeout_seconds,
                     )
-                    endpoint_reachable: bool | None = True
+                    endpoint_reachable = True
+                    check_succeeded = True
+                elif use_model_availability:
+                    availability = await _await_request_operation(
+                        request,
+                        cast(
+                            Callable[[str], Awaitable[object]],
+                            check_model_availability,
+                        )(binding.model_ids[0]),
+                        timeout_seconds=active_settings.operation_timeout_seconds,
+                    )
+                    installed = ()
+                    # GetFoundationModelAvailability is control-plane metadata;
+                    # it does not make a Bedrock Runtime endpoint connection.
+                    endpoint_reachable = None
+                    region_available = getattr(availability, "region_available", None)
+                    entitlement_available = getattr(
+                        availability, "entitlement_available", None
+                    )
+                    model_authorized = getattr(availability, "authorized", None)
+                    availability_values = (
+                        region_available,
+                        entitlement_available,
+                        model_authorized,
+                    )
+                    if any(value is False for value in availability_values):
+                        configured_model_available = False
+                    elif all(value is True for value in availability_values):
+                        configured_model_available = True
                     check_succeeded = True
                 else:
                     await _await_request_operation(
@@ -609,16 +720,24 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 raise
             except TimeoutError:
                 runtime._provider_health[provider_id] = "unavailable"
-                runtime._provider_endpoint_status[provider_id] = "unreachable"
+                runtime._provider_endpoint_status[provider_id] = (
+                    "not_checked" if use_model_availability else "unreachable"
+                )
                 raise StudioAPIError(
                     504, "PROVIDER_CHECK_TIMEOUT", "Provider check timed out."
                 ) from None
             except ProviderEndpointProbeError as error:
-                endpoint_reachable = error.endpoint_reachable
+                endpoint_reachable = (
+                    None if use_model_availability else error.endpoint_reachable
+                )
                 installed = ()
                 runtime._provider_health[provider_id] = "unavailable"
             except Exception as error:
-                endpoint_reachable = endpoint_reachability_from_error(error)
+                endpoint_reachable = (
+                    None
+                    if use_model_availability
+                    else endpoint_reachability_from_error(error)
+                )
                 installed = ()
                 runtime._provider_health[provider_id] = "unavailable"
             if endpoint_reachable is None:
@@ -635,15 +754,37 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             provider_id=provider_id,
             status=("available" if check_succeeded else "unavailable"),
             installed_model_ids=tuple(installed[:64]),
-            configured_model_available=(
-                binding.model_ids[0] in installed
-                if use_model_listing and binding.model_ids
-                else None
-            ),
             duration_ms=min(
                 300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
             ),
             endpoint_reachable=endpoint_reachable,
+            configured_model_available=configured_model_available
+            if use_model_availability
+            else (
+                binding.model_ids[0] in installed
+                if use_model_listing and binding.model_ids
+                else None
+            ),
+            region_available=(
+                getattr(availability, "region_available", None)
+                if availability is not None
+                else None
+            ),
+            entitlement_available=(
+                getattr(availability, "entitlement_available", None)
+                if availability is not None
+                else None
+            ),
+            model_authorized=(
+                getattr(availability, "authorized", None)
+                if availability is not None
+                else None
+            ),
+            agreement_status=(
+                getattr(availability, "agreement_status", None)
+                if availability is not None
+                else None
+            ),
         )
 
     @app.post(
