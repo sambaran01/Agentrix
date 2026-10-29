@@ -6,6 +6,7 @@ pub mod errors;
 pub mod execution;
 pub mod health;
 pub mod lifecycle;
+mod local_host;
 pub mod logging;
 pub mod operator_auth;
 pub mod persistence;

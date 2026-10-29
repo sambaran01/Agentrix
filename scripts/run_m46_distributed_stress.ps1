@@ -488,7 +488,7 @@ with psycopg.connect(os.environ["AGENTRIX_DURABLE_TEST_DATABASE_URL"], connect_t
 } finally {
     Restore-TaskEnvironment
     if ($containerStarted) {
-        docker rm --force $containerName 2>$null | Out-Null
+        docker rm --force --volumes $containerName 2>$null | Out-Null
     }
     if (Test-Path -LiteralPath $credentialFile -PathType Leaf) {
         Remove-Item -LiteralPath $credentialFile -Force

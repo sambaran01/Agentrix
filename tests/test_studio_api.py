@@ -556,6 +556,74 @@ def test_provider_live_test_is_disabled_by_default(tmp_path: Path) -> None:
     assert provider.calls == 0
 
 
+def test_provider_live_test_requires_server_opt_in_even_when_called_directly(
+    tmp_path: Path,
+) -> None:
+    """A forged direct request cannot turn a UI opt-in into server authorization."""
+    provider = _CountingProvider()
+    app = create_app(
+        StudioSettings(
+            scenario_directory=_scenario_dir(tmp_path),
+            providers=(
+                StudioProviderBinding(
+                    provider_id="fixture",
+                    provider=provider,
+                    model_ids=("fixture-v1",),
+                    requires_live_opt_in=True,
+                ),
+            ),
+        )
+    )
+
+    response = _run(
+        _request(
+            app,
+            "POST",
+            "/api/v1/providers/fixture/test",
+            json={"model_id": "fixture-v1"},
+            headers=_mutation_headers(),
+        )
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "LIVE_CALLS_DISABLED"
+    assert provider.calls == 0
+
+
+def test_provider_live_test_rejects_cross_origin_before_provider_execution(
+    tmp_path: Path,
+) -> None:
+    provider = _CountingProvider()
+    app = create_app(
+        StudioSettings(
+            scenario_directory=_scenario_dir(tmp_path),
+            providers=(
+                StudioProviderBinding(
+                    provider_id="fixture",
+                    provider=provider,
+                    model_ids=("fixture-v1",),
+                    requires_live_opt_in=True,
+                ),
+            ),
+            allow_live_provider_calls=True,
+        )
+    )
+
+    response = _run(
+        _request(
+            app,
+            "POST",
+            "/api/v1/providers/fixture/test",
+            json={"model_id": "fixture-v1"},
+            headers=_mutation_headers("https://attacker.example"),
+        )
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "ORIGIN_NOT_ALLOWED"
+    assert provider.calls == 0
+
+
 def test_provider_live_test_uses_a_fixed_bounded_prompt_and_redacts_response(
     tmp_path: Path,
 ) -> None:

@@ -2,6 +2,31 @@
 
 ## Boundary and API selection
 
+### Authentication boundary
+
+One shared `managed/bedrock_auth.py` helper configures SDK sessions for both
+generation and Titan embeddings; it is not a second provider framework.
+Explicit `api_key`, `iam`, and `aws_profile` modes select SDK bearer or SigV4
+signing. Absent mode preserves legacy SDK behavior. Short- and long-term API
+keys use the same mode; no format/lifetime parsing or token refresh is added.
+
+Bearer mode uses a session-local empty SDK credential resolver to avoid
+unrelated IAM/SSO/role lookups, while retaining the SDK scoped-token resolver
+and bearer signer. API-key and explicit-IAM sessions isolate the profile
+setting per session. No global environment modification, dummy AWS credential,
+manual Authorization header or custom signer is used. Profile/role mode keeps
+the normal credential chain. Credential presence is not authentication proof.
+
+The safe additive Studio `auth_mode` field is an enum, not a token/subtype.
+The read-only console explains `.env` selection and never accepts secrets.
+SDK service/operation metadata gates bearer compatibility before an API call;
+supported control-plane availability checks use bearer auth in API-key mode,
+without IAM fallback. Runtime Converse/streaming,
+supported InvokeModel adapters and Titan embeddings share the selected signer;
+model/API/account compatibility constraints still apply. No live AWS operation
+was performed for the authentication acceptance. See
+[configuration and limitations](BEDROCK_CONFIGURATION.md).
+
 Bedrock uses Agentrix's existing `ModelProvider` and `ProviderCapabilities`
 contracts. The provider lazily constructs official boto3 clients and keeps
 synchronous boto3 calls in worker threads; SDK import, credential resolution,

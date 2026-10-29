@@ -8,6 +8,35 @@ import { ProvidersPage } from "@/features/providers/providers-page";
 import { studioApi } from "@/lib/studio-api";
 import type { StudioProviderPage, StudioProviderSummary } from "@/lib/studio-api";
 
+describe("Bedrock authentication configuration", () => {
+  it.each([
+    ["api_key", "Bedrock API key"],
+    ["iam", "AWS IAM credentials"],
+    ["aws_profile", "AWS profile / IAM role"],
+  ] as const)("shows safe read-only %s configuration without live calls", async (mode, label) => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider("bedrock", {
+      model_ids: ["amazon.nova-micro-v1:0"], configured: true,
+      auth_mode: mode, aws_region: "us-east-1", credentials_configured: true,
+      endpoint_check: false,
+    })] });
+    vi.mocked(studioApi.checkProviderHealth).mockClear();
+    vi.mocked(studioApi.testProvider).mockClear();
+    renderPage();
+    const card = within(await screen.findByRole("article", { name: "AWS Bedrock" }));
+    expect(card.getByText("Authentication method", { selector: "dt" }).parentElement).toHaveTextContent(label);
+    expect(card.getByText(/AGENTRIX_BEDROCK_AUTH_MODE/)).toBeInTheDocument();
+    expect(card.queryByRole("textbox")).not.toBeInTheDocument();
+    if (mode === "api_key") {
+      expect(card.getByText(/both short-term and long-term/i)).toBeInTheDocument();
+      expect(card.getByRole("button", { name: "Test connection" })).toBeEnabled();
+    } else {
+      expect(card.getByRole("button", { name: "Test connection" })).toBeEnabled();
+    }
+    expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+});
+
 vi.mock("@/lib/studio-api", () => ({
   studioApi: { listProviders: vi.fn(), checkProviderHealth: vi.fn(), testProvider: vi.fn() },
 }));

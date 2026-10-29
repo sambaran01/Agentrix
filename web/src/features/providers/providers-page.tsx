@@ -230,10 +230,11 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
   const healthStatus = healthMutation.data?.status ?? provider.health_status;
   const bedrockProvider = isBedrockProvider(provider);
   const canCheckEndpoint = bedrockProvider
-    ? provider.configured && provider.endpoint_check === true
+    ? provider.configured && provider.model_ids.length > 0
     : provider.model_listing || provider.endpoint_check === true;
   const bedrockRegion = validAwsRegion(provider.aws_region);
   const bedrockCredentialsKnownUnavailable = provider.credentials_configured === false;
+  const apiKeyMode = bedrockProvider && provider.auth_mode === "api_key";
   const canTestBedrock = !bedrockProvider || (!bedrockCredentialsKnownUnavailable && bedrockRegion !== null);
   const bedrockAvailability = bedrockModelAvailability(healthMutation.data);
   const healthLabel = !provider.model_listing && !bedrockProvider
@@ -268,6 +269,13 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
       </header>
 
       <dl className="provider-facts">
+        {bedrockProvider ? <div>
+          <dt>Authentication method</dt>
+          <dd>{provider.auth_mode === "api_key" ? "Bedrock API key"
+            : provider.auth_mode === "iam" ? "AWS IAM credentials"
+            : provider.auth_mode === "aws_profile" ? "AWS profile / IAM role"
+            : "AWS SDK default (legacy)"}</dd>
+        </div> : null}
         <div>
           <dt>Configured models</dt>
           <dd>
@@ -324,17 +332,23 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
         </div>
       </dl>
 
+      {bedrockProvider ? <p className="provider-action-note">
+        Read-only configuration. Choose api_key, iam, or aws_profile using AGENTRIX_BEDROCK_AUTH_MODE
+        in the server's local .env, then restart that runtime. Enter credentials only in the local file or AWS credential store.
+        {apiKeyMode ? " Both short-term and long-term Bedrock API keys use AWS_BEARER_TOKEN_BEDROCK; their lifetime is not inferred. Supported availability operations use this same bearer authentication. Runtime invocation remains unverified until an explicitly authorized test." : null}
+      </p> : null}
+
       {canCheckEndpoint ? (
         <section className="provider-actions" aria-label={`${providerName(provider.provider_id)} connection check`}>
           <div className="provider-actions__heading">
             <div>
               <h3>Connection check</h3>
-              <p>{bedrockProvider ? "Checks AWS model availability metadata for this account and region. Runtime endpoint reachability remains not checked, and no model is invoked." : "Requests the adapter’s model listing and checks configured model availability. It does not generate a response."}</p>
+              <p>{bedrockProvider ? "Checks AWS model availability metadata for this account and region using the selected authentication mode. Runtime endpoint reachability remains not checked, and no model is invoked." : "Requests the adapter’s model listing and checks configured model availability. It does not generate a response."}</p>
             </div>
             <button
               className="button button--quiet"
               type="button"
-              disabled={healthMutation.isPending || (bedrockProvider && (bedrockCredentialsKnownUnavailable || bedrockRegion === null))}
+              disabled={healthMutation.isPending || !canTestBedrock}
               onClick={() => {
                 healthMutation.reset();
                 healthMutation.mutate();

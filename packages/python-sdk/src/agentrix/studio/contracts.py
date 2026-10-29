@@ -151,6 +151,7 @@ class ProviderSummary(StudioContract):
     embedding_model_id: str | None = Field(default=None, max_length=256)
     embedding_dimensions: int | None = Field(default=None, ge=1, le=65_536)
     aws_region: str | None = Field(default=None, max_length=64)
+    auth_mode: Literal["legacy", "api_key", "iam", "aws_profile"] | None = None
     credentials_configured: bool | None = None
     inference_profile_configured: bool | None = None
     invocation_apis: (

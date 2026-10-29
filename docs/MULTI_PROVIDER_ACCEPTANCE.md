@@ -6,6 +6,14 @@
 
 **Worktree:** dirty; multi-provider and pre-existing local M8 work are uncommitted. No commit, push, deployment, or model download was made. The bounded Gemini suite, a separately authorized Gemini smoke, an OpenRouter adapter smoke, and a direct OpenRouter HTTP smoke were interrupted without successful response evidence; whether their requests reached the providers is unknown.
 
+> **Current dependency status (2026-10-28):** The `chroma` extra and Chroma
+> dependency in the `rag` extra have been removed. The `rag` extra now installs
+> Qdrant and pgvector; do not use `agentrix[chroma]`. The Python lock audit now
+> passes after Chroma removal. The Rust RSA advisory remains in the lockfile but
+> is in the inactive SQLx MySQL dependency path. See
+> [release security findings](RELEASE_SECURITY_FINDINGS.md). Historical counts
+> and findings below describe the 2026-10-27 acceptance run.
+
 ## Disposition
 
 The Gemini, Anthropic, and OpenRouter adapters, Gemini embeddings, shared managed-contract changes, recording/replay integration, evaluation/comparison integration, Models & Providers management UI, and CI/package updates are implemented. Local mocked, fixture, and offline integration acceptance passes as listed below. Live provider acceptance is **blocked**, so this is not a live-model or release-security acceptance.
@@ -122,15 +130,15 @@ try {
 }
 ```
 
-To include the real Gemini embedding + local Qdrant RAG case, first install the optional `gemini` and `qdrant` extras from a trusted package source; do not install the `rag` aggregate because it includes the separately blocked Chroma dependency. Only the user should configure the private key and authorize possible charges.
+To include the real Gemini embedding + local Qdrant RAG case, install the optional `gemini` and `qdrant` extras from a trusted package source. The `rag` aggregate now installs Qdrant and pgvector and does not include Chroma. Only the user should configure the private key and authorize possible charges.
 
 ## Remaining blockers
 
 1. The authorized Gemini suite has no completed report; its request count and outcomes are unknown. The separately authorized one-call connectivity smoke also timed out without a response, so API connectivity remains unverified. Do not retry without fresh authorization and reliable run completion capture.
-2. The Qdrant optional extra is absent, so real embedding/index/retrieval/RAG acceptance is not currently executable.
+2. The Qdrant extra was absent during the 2026-10-27 acceptance run, so that run did not execute real embedding/index/retrieval/RAG acceptance. The 2026-10-28 packaging audit installed the Qdrant extra, but no live semantic-provider acceptance was performed.
 3. Anthropic live credentials/approval remain absent. OpenRouter's key was configured for the smoke attempts, but neither the adapter nor direct HTTP attempt completed with evidence; live availability and account access remain unverified.
 4. Full local mypy needs the optional OpenTelemetry/LangChain/LangGraph dependencies; current hosted CI status is unknown.
-5. Release security remains blocked by the reported Chroma and Rust RSA advisories. They were not suppressed or risk-accepted.
+5. The 2026-10-27 run reported Chroma and Rust RSA advisories. Chroma has since been removed from supported installs and the current Python lock audit passes; the Rust RSA lockfile advisory remains unresolved. See the dated current status above and the linked security findings.
 6. Production readiness is not assessed.
 
 M7 remains unchanged. The multi-provider roadmap entry remains **acceptance in progress** until the live/blocked evidence is resolved; the existing M8 status is unchanged.

@@ -1,6 +1,13 @@
 # M8 Live Integration Acceptance
 
-**Status: local verification substantially passed; live semantic-provider and release-security gates remain blocked.** This is not a production-readiness claim.
+**Current update — 2026-10-28:** Subsequent release hardening removed Chroma,
+completed M7's fourteen local scenarios, verified real BGE/ONNX embeddings with
+pgvector twice, and reran packaging and Rust/Python/frontend checks.
+Generation-groundedness and live cloud gates remain pending; the inactive Rust
+RSA lockfile advisory is unresolved. See
+[current release hardening acceptance](RELEASE_HARDENING_ACCEPTANCE.md).
+
+**Historical M8 status:** local verification substantially passed; live semantic-provider and release-security gates remained blocked at this report's original revision. This is not a production-readiness claim.
 
 ## Revision and worktree
 

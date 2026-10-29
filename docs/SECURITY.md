@@ -1,5 +1,19 @@
 # Security and trust boundaries
 
+## RC1 browser-local request boundary
+
+The coordinator now rejects supplied nonlocal/duplicate Host headers and remote
+absolute-URI authorities, including userinfo and invalid ports. Browser mutations
+with opaque, duplicate or nonlocal Origin headers fail before route handlers;
+this includes body-free workflow cancellation. Local HTTP(S) origins remain
+supported for the Vite proxy. Missing Origin preserves trusted local CLI/SDK/
+worker clients; missing Host preserves HTTP/1.0 and in-process callers. These
+checks address DNS rebinding and cross-site browser mutation, not local-process
+authentication. Local processes remain trusted, and existing worker/operator
+credentials plus M7 execution enforcement remain required on their routes.
+No multi-tenant, arbitrary-code sandbox or universal exactly-once guarantee is
+introduced. See ADR-046 and [RC1 security review](RC1_SECURITY_REVIEW.md).
+
 ## Threat model
 Untrusted inputs: scenario YAML, agent prompts, retrieved documents, model outputs, tool responses, third-party SDKs. Sensitive assets: API keys, tool credentials, customer data, approval records, event logs, and filesystem/network access.
 
@@ -209,7 +223,7 @@ client.
 - Rust backend uses strong types and explicit error handling; avoid unnecessary `unsafe`. Bound async concurrency, use graceful shutdown, structured `tracing`, and cancellation-safe database/dispatch operations where applicable. Rust memory safety does not remove authorization, protocol, transaction, or logic risks.
 - SQLx state transitions and event writes use explicit PostgreSQL transactions; lease fencing is checked on every worker completion. Redis Streams never authorizes work or replaces PostgreSQL truth.
 - M6 Redis URLs are restricted to loopback `redis://` endpoints. The `localhost` allowlist entry relies on local name resolution; use `127.0.0.1` when fixed numeric loopback resolution is required. Stream entries carry only a generic wake kind; worker identity, attempt IDs, fencing tokens, workflow inputs, and credentials are never read as authority from Redis. Redis outage or dropped hints fall back to authenticated HTTP claims backed by PostgreSQL. `XREAD COUNT` bounds entry count, not aggregate bytes written by another local Redis client; keep the instance isolated and Redis write access trusted. Remote Redis and TLS deployment are unsupported by this local-only transport.
-- M6 local negative tests verified duplicate/forged hints cannot authorize results and outage fallback uses PostgreSQL claims. These checks assume a dedicated trusted local Redis instance; they do not defend against arbitrary privileged local Redis writers. The current `uv audit --locked` attempt could not reach OSV because DNS lookup failed. The last successful audit still reports findings under `PYSEC-2026-311`, `PYSEC-2026-3813`, `PYSEC-2026-3814`, and `PYSEC-2026-3815`; release-security remains blocked.
+- M6 local negative tests verified duplicate/forged hints cannot authorize results and outage fallback uses PostgreSQL claims. These checks assume a dedicated trusted local Redis instance; they do not defend against arbitrary privileged local Redis writers. Historical M6 audit attempts had DNS failures and Chroma advisories; release hardening removed Chroma and refreshed the Python audit successfully. Current RC1 RSA disposition and fresh audit evidence are in `docs/RC1_RSA_DISPOSITION.md` and `docs/RC1_RELEASE_ACCEPTANCE.md`.
 - Authenticate/authorize any remotely reachable API.
 - Tool gateway denies unregistered/unauthorized tools by default.
 - Sensitive actions require server-side approval state before dispatch.
@@ -237,7 +251,7 @@ rendering, and keyboard-accessible navigation; real PostgreSQL browser
 acceptance is recorded in `docs/M5_CONTROL_PLANE_ACCEPTANCE.md`.
 
 ## Security release gates
-Document supported threat model, dependency scanning, secret scanning, privacy handling, and private vulnerability reporting contact. **Owner decision pending:** security contact and license before public release.
+Document supported threat model, dependency scanning, secret scanning, privacy handling, and private vulnerability reporting contact. **Owner decision pending:** security contact/private reporting path and retention/privacy policy before public release. Existing Apache-2.0 license metadata and distribution text were aligned during release hardening.
 
 ## M3.6 audit notes
 The local M3.6 review found and closed a state-transition bypass: generic
@@ -249,27 +263,18 @@ loopback API or isolate trusted Rust handlers.
 The locked Rust dependency audit reports `RUSTSEC-2023-0071` for RSA through
 SQLx's optional MySQL dependency. The coordinator disables SQLx default
 features and its resolved active dependency tree contains no `rsa` crate. CI
-records this scoped ignore; remove it if a dependency feature or upgrade adds
-that path, and re-audit before release. This is a scanner finding, not a claim
-that Rust dependencies are vulnerability-free. The locked Python dependency
-audit reports four advisories for optional `chromadb`: CVE-2026-45829 and
-CVE-2026-45833 describe code-injection conditions in Chroma's Python server
-when untrusted model repositories are used with `trust_remote_code=true`; two
-other advisories concern authorization/tenant scoping. The current locked
-Chroma release has no fixed version listed by the advisory feeds. These findings
-do not prove the Agentrix ephemeral-client path is exploitable; no exploit
-payloads were executed. They are material risks for deployments that expose
-Chroma's Python server or enable untrusted remote-code loading. Keep Chroma
-optional, do not expose its Python server, and do not enable `trust_remote_code`
-for untrusted repositories. CI uses narrowly scoped `--ignore-until-fixed`
-exceptions for only these four advisory IDs. This is a temporary exception, not
-a clean dependency audit; remove the exceptions after fixes are available and
-the lockfile is updated.
+runs unsuppressed `cargo audit`; the lockfile finding remains unresolved and
+the audit fails. No ignore is configured. On 2026-10-28 the vulnerable optional
+Chroma integration and its extra were removed, including from `rag`, because
+no patched release was available. The compatibility class fails before importing
+Chroma. A freshly refreshed `uv audit --locked` passed for 98 audited packages;
+this does not establish application security. CI runs unsuppressed Python and
+Rust audits. See [release security findings](RELEASE_SECURITY_FINDINGS.md).
 
 Artifacts and workflow JSON remain unsigned and may contain sensitive inputs,
 outputs, or operator evidence. Field-name redaction is not comprehensive
-secret detection. A public release remains blocked on an approved license,
-security contact/private reporting path, and an owner-approved retention and
+secret detection. A public release remains blocked on a
+security contact/private reporting path and an owner-approved retention and
 privacy policy.
 
 ## M4.1 worker control plane
@@ -374,19 +379,23 @@ responsible for trusted packages, host access, database protection, retention,
 and TLS termination.
 ## M4.4 vector stores and RAG evidence
 Vector-store adapters are optional and execute trusted local Python client code.
-Chroma may persist a local collection if configured; Qdrant may connect to a
+Qdrant may connect to a
 remote endpoint; pgvector uses a caller-owned PostgreSQL connection. The
 pgvector adapter performs read-only parameterized search and validates/quotes
 the configured relation identifier. It does not change the coordinator
 database schema or claim tenant isolation.
 
-The optional `chromadb` dependency is currently flagged for four unpatched
+Historically the optional `chromadb` dependency was flagged for four unpatched
 advisories, including critical code-injection conditions in the Python server
 and high-severity authorization-scope issues. Exposure depends on Chroma
 deployment mode and configuration; using an ephemeral local client is not a
 general mitigation guarantee. Do not expose a Chroma Python server or trust
 untrusted remote-code embedding repositories. Recheck advisory status before
-release. The Chroma integration is not a security endorsement of Chroma.
+release. On 2026-10-28 Chroma support and its extra were removed, including from
+the `rag` aggregate. Its compatibility class fails closed without importing
+Chroma. Migrate to Qdrant or pgvector. The fresh Python lockfile audit is clean;
+the inactive Rust RSA lockfile finding remains unresolved. See
+[current release security findings](RELEASE_SECURITY_FINDINGS.md) and ADR-045.
 
 Query text, document content, identifiers, metadata, filters, and model prompts
 may be sensitive or adversarial. Existing recording redaction is field-name
@@ -419,8 +428,9 @@ tool arguments, or credentials by default. Diagnostic rows have a configurable
 storage policy remain operator responsibilities. `complete` is scoped to
 instrumented capture reports and is not proof of arbitrary trace coverage.
 Trace identifiers are correlation values, never credentials.
-The M4.4 Chroma advisories remain unresolved and release-security blocked; this
-work does not accept that risk. See `docs/M4_OBSERVABILITY_ACCEPTANCE.md`.
+At the historical M4.4 revision, Chroma advisories blocked release security.
+Release hardening removed that integration; the separate Rust lockfile audit
+remains unresolved. See `docs/RELEASE_SECURITY_FINDINGS.md`.
 
 M4.6.1 closes one confirmed label-redaction gap. Python diagnostic recording and
 Rust persistence drop `target` labels and replace unsafe `error_category`
@@ -479,19 +489,20 @@ M4.6.1 verification on 2026-10-25 ran `uv audit --locked`: exit code 1, eight
 records representing the four Chroma advisory IDs, with no fix versions
 reported; current OSV pages still list locked `chromadb==1.5.9` as affected.
 A clean core wheel and clean `otel,qdrant` extra installation both
-omitted Chroma; the `chroma` and `rag` extras still install the affected
-integration and remain release-blocked. Optional dependency isolation does
-not remediate the vulnerable Chroma feature. M4.6 technical acceptance was
+omitted Chroma; at that historical revision the `chroma` and `rag` extras installed
+the affected integration. Release hardening subsequently removed it as described
+above. M4.6 technical acceptance was
 granted after heartbeat regressions and repeated process campaigns passed.
-Release-security approval remains blocked by Chroma; hosted CI is unverified
+The historical Chroma blocker is remediated by removal; the separate Rust RSA
+lockfile audit remains red. Hosted CI is unverified
 and production readiness is not assessed. See
 `docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`.
 
 M5.1 local technical acceptance does not change these trust assumptions. The
 console's UI/API boundary protects against accidental exposure to browser
 JavaScript credentials; it does not protect against another local process or
-user who can reach the loopback coordinator. Chroma remains a release blocker
-for configurations that install its affected integration.
+user who can reach the loopback coordinator. Manually installing affected Chroma
+versions remains outside the supported dependency profile.
 
 M5.2 graph authoring adds workflow-creation capability, but does not change the
 console trust model: workflow routes remain unauthenticated and rely on the

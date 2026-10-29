@@ -311,6 +311,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--concurrency", type=int, default=10)
     parser.add_argument("--rust-workers", type=int, default=2)
     parser.add_argument("--python-workers", type=int, default=2)
+    parser.add_argument("--database-pool-size", type=int, default=32)
+    parser.add_argument(
+        "--log-level",
+        choices=("trace", "debug", "info", "warn", "error"),
+        default="error",
+    )
     parser.add_argument("--worker-concurrency", type=int, default=1)
     parser.add_argument(
         "--restart-coordinator-after",
@@ -338,7 +344,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--command-timeout-seconds", type=int, default=1800)
     parser.add_argument(
+        "--run-id",
+        help="optional 12-character lowercase hex ID for this isolated schema",
+    )
+    parser.add_argument(
         "--output", type=Path, default=Path("target/distributed/m46-stress.json")
+    )
+    parser.add_argument(
+        "--preserve-logs",
+        "--retain-logs",
+        dest="preserve_logs",
+        action="store_true",
+        help="copy sanitized coordinator and worker logs beside the report",
     )
     parser.add_argument(
         "--coordinator-binary",
@@ -378,9 +395,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--database-url or AGENTRIX_DURABLE_TEST_DATABASE_URL is required")
     if args.duration_seconds is None and args.workflows < 1:
         parser.error("--workflows must be positive")
-    if args.duration_seconds is not None and not 600 <= args.duration_seconds <= 900:
+    if args.duration_seconds is not None and not 600 <= args.duration_seconds <= 1800:
         parser.error(
-            "--duration-seconds must be 600 through 900 for sustained profiles"
+            "--duration-seconds must be 600 through 1800 for sustained profiles"
         )
     if args.max_workflows is not None and args.max_workflows < 1:
         parser.error("--max-workflows must be positive")
@@ -388,8 +405,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--warmups-per-workload cannot be negative")
     if not 1 <= args.concurrency <= 1000:
         parser.error("--concurrency must be between 1 and 1000")
-    if not 2 <= args.rust_workers <= 64 or not 2 <= args.python_workers <= 64:
-        parser.error("at least two and at most 64 Rust and Python workers are required")
+    if not 1 <= args.rust_workers <= 64 or not 1 <= args.python_workers <= 64:
+        parser.error("Rust and Python worker counts must be between 1 and 64")
+    if not 1 <= args.database_pool_size <= 100:
+        parser.error("--database-pool-size must be between 1 and 100")
+    if args.run_id is not None and re.fullmatch(r"[a-f0-9]{12}", args.run_id) is None:
+        parser.error("--run-id must be exactly 12 lowercase hexadecimal characters")
     if not 1 <= args.worker_concurrency <= 64:
         parser.error("--worker-concurrency must be between 1 and 64")
     for name in (
@@ -787,7 +808,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
     if not worker_binary.is_file():
         raise FileNotFoundError(f"worker binary does not exist: {worker_binary}")
 
-    run_id = uuid4().hex[:12]
+    run_id = args.run_id or uuid4().hex[:12]
     schema_name = f"agentrix_m46_stress_{run_id}"
     scoped_url = schema_url(database_url, schema_name)
     token = f"m46-stress-{uuid4().hex}-worker-token"
@@ -827,7 +848,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
         coordinator_environment = {
             **os.environ,
             "AGENTRIX_DATABASE_URL": scoped_url,
-            "AGENTRIX_DATABASE_POOL_SIZE": "32",
+            "AGENTRIX_DATABASE_POOL_SIZE": str(args.database_pool_size),
             "AGENTRIX_DATABASE_CONNECT_TIMEOUT_SECS": "3",
             "AGENTRIX_DATABASE_OPERATION_TIMEOUT_SECS": "10",
             "AGENTRIX_PERSISTENCE_MODE": "postgres",
@@ -845,7 +866,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             "AGENTRIX_WORKFLOW_HEARTBEAT_SECS": "2",
             "AGENTRIX_STEP_HANDLER_TIMEOUT_SECS": str(RETRY_HANDLER_TIMEOUT_SECONDS),
             "AGENTRIX_PYTHON_WORKER_HANDLER_ALLOWLIST": ",".join(PYTHON_HANDLER_IDS),
-            "AGENTRIX_LOG_LEVEL": "error",
+            "AGENTRIX_LOG_LEVEL": args.log_level,
             "AGENTRIX_LOG_FORMAT": "json",
             "AGENTRIX_DIAGNOSTICS_ENABLED": "true",
             "AGENTRIX_OTEL_EXPORTER": "otlp" if args.otlp else "none",
@@ -908,7 +929,7 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                     "AGENTRIX_COORDINATOR_URL": base_url,
                     "AGENTRIX_WORKER_HANDLER_IDS": "json.identity",
                     "AGENTRIX_WORKER_EXECUTION_ENABLED": "true",
-                    "RUST_LOG": "error",
+                    "RUST_LOG": args.log_level,
                 },
                 temp_dir / f"rust-worker-{index}.log",
                 secrets,
@@ -1178,8 +1199,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             },
             "topology": {
                 "coordinator_processes": 1,
-                "rust_worker_processes": args.rust_workers,
-                "python_worker_processes": args.python_workers,
+                "rust_worker_processes": len(rust_ids),
+                "python_worker_processes": len(python_ids),
+                "registered_worker_count": len(worker_ids),
                 "worker_concurrency": args.worker_concurrency,
                 "independent_os_processes": True,
                 "registered_before_workload_submission": True,
@@ -1192,6 +1214,9 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 "warmups_per_workload": args.warmups_per_workload,
                 "warmups_excluded_from_measurements": True,
                 "sustained_duration_seconds": args.duration_seconds,
+                "database_pool_size": args.database_pool_size,
+                "log_level": args.log_level,
+                "preserve_logs": args.preserve_logs,
                 "measured_duration_seconds": measurement_ended - measurement_started,
                 "otel_export_enabled": args.otlp,
                 "diagnostics_enabled": True,
@@ -1258,7 +1283,10 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
                 "claim_request_latency": (
                     "No persisted claim-request/claim-response boundary exists."
                 ),
-                "queue_wait": "No authoritative queue-entered timestamp exists.",
+                "queue_wait": (
+                    "First-step creation-to-attempt-start latency is reported; "
+                    "per-step eligibility time is not persisted."
+                ),
                 "result_submission_latency": (
                     "No persisted worker submission-start timestamp exists."
                 ),
@@ -1289,6 +1317,8 @@ async def run_stress(args: argparse.Namespace) -> dict[str, Any]:
             redis_sampler.stop()
         for process in reversed(processes):
             process.stop()
+        if args.preserve_logs:
+            _preserve_process_logs(processes, output_path)
         if receiver is not None:
             receiver.stop()
         if schema_created:
@@ -1366,11 +1396,46 @@ def _wait_for_running_attempt(database_url: str, worker_id: UUID | None) -> str:
     raise TimeoutError("no active attempt observed for deterministic process fault")
 
 
-def _crash_process(wrapper: Process) -> None:
+def _crash_process(wrapper: Process) -> dict[str, Any]:
+    # A Windows console launcher may own a separate Python interpreter process.
+    # Capture exact owned identities before termination; never kill by process name.
+    import psutil
+
+    if wrapper.process.poll() is not None:
+        raise RuntimeError("target process exited before crash injection")
+    parent = psutil.Process(wrapper.process.pid)
+    if getattr(wrapper, "_created_time", parent.create_time()) != parent.create_time():
+        raise RuntimeError("target process identity changed before crash injection")
+    owned = [*parent.children(recursive=True), parent]
+    identities = [(item.pid, item.create_time()) for item in owned]
+    for pid, created in reversed(identities[:-1]):
+        try:
+            item = psutil.Process(pid)
+            if item.create_time() == created:
+                item.kill()
+        except psutil.NoSuchProcess:
+            pass
     wrapper.process.kill()
     wrapper.process.wait(timeout=5)
+    survivors = []
+    for pid, created in identities:
+        try:
+            item = psutil.Process(pid)
+            if item.create_time() == created:
+                item.wait(timeout=5)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.TimeoutExpired:
+            survivors.append(pid)
     wrapper.log.close()
     wrapper.stopped = True
+    if survivors:
+        raise RuntimeError("owned processes survived crash injection")
+    return {
+        "captured_process_count": len(identities),
+        "all_captured_processes_exited": True,
+        "captured_pids": [pid for pid, _ in identities],
+    }
 
 
 async def _restart_coordinator_during_claim(
@@ -1419,10 +1484,11 @@ async def _crash_python_worker_during_claim(
     attempt_id = await asyncio.to_thread(
         _wait_for_running_attempt, database_url, worker_id
     )
-    await asyncio.to_thread(_crash_process, target)
+    termination = await asyncio.to_thread(_crash_process, target)
     processes.remove(target)
     return {
         "type": "python_worker_crash",
+        "process_termination": termination,
         "trigger": "persisted_running_attempt_after_batch_submission",
         "observed_attempt_id": attempt_id,
         "worker_id": str(worker_id),
@@ -1578,6 +1644,10 @@ def _workflow_evidence(
             "successful_attempt_count": 0,
             "worker_attempts": {},
             "attempt_latency_ms": [],
+            "handler_start_to_commit_ms": [],
+            "claim_to_handler_start_ms": [],
+            "first_step_queue_wait_ms": [],
+            "lease_expired_attempt_count": 0,
             "trace_operations": {},
             "duplicate_successful_results": 0,
             "diagnostic_attempt_identity_mismatches": 0,
@@ -1589,9 +1659,11 @@ def _workflow_evidence(
             SELECT a.workflow_run_id, a.step_id, s.handler_id, a.attempt_number,
                    a.worker_id, a.status, a.started_at, a.completed_at,
                    a.handler_started_at, a.fencing_token,
-                   a.worker_registration_generation
+                   a.worker_registration_generation, a.outcome_category,
+                   w.created_at, s.ordinal
             FROM workflow_step_attempts AS a
             JOIN workflow_steps AS s ON s.id = a.step_id
+            JOIN workflow_runs AS w ON w.id = a.workflow_run_id
             WHERE a.workflow_run_id = ANY(%s)
             ORDER BY a.workflow_run_id, a.step_id, a.attempt_number
             """,
@@ -1642,6 +1714,8 @@ def _workflow_evidence(
     attempt_latency_ms: list[float] = []
     handler_start_to_commit_ms: list[float] = []
     claim_to_handler_start_ms: list[float] = []
+    first_step_queue_wait_ms: list[float] = []
+    lease_expired_attempt_count = 0
     retry_count = 0
     successful_count = 0
     for row in attempts:
@@ -1655,9 +1729,15 @@ def _workflow_evidence(
         counts["attempts"] += 1
         if int(attempt_number) > 1:
             retry_count += 1
+        if row[11] == "LEASE_EXPIRED":
+            lease_expired_attempt_count += 1
         if status == "SUCCEEDED":
             successful_count += 1
         started_at = row[6]
+        if int(row[13]) == 0 and int(attempt_number) == 1 and started_at is not None:
+            first_step_queue_wait_ms.append(
+                max(0.0, (started_at - row[12]).total_seconds() * 1000)
+            )
         completed_at = row[7]
         if completed_at is not None and started_at is not None:
             attempt_latency_ms.append(
@@ -1687,6 +1767,8 @@ def _workflow_evidence(
         "attempt_latency_ms": attempt_latency_ms,
         "handler_start_to_commit_ms": handler_start_to_commit_ms,
         "claim_to_handler_start_ms": claim_to_handler_start_ms,
+        "first_step_queue_wait_ms": first_step_queue_wait_ms,
+        "lease_expired_attempt_count": lease_expired_attempt_count,
         "trace_operations": trace_operations,
         "duplicate_successful_results": duplicate_successes,
         "diagnostic_attempt_identity_mismatches": identity_mismatches,
@@ -1703,9 +1785,22 @@ def _build_metrics(
     timing_paths: list[Path],
 ) -> dict[str, Any]:
     by_workload: dict[str, list[float]] = {workload: [] for workload in WORKLOADS}
+    failed_by_workload: dict[str, list[float]] = {
+        workload: [] for workload in WORKLOADS
+    }
+    accepted_workflows = sum(sample.workflow_id is not None for sample in samples)
+    failed_accepted_workflows = sum(
+        sample.workflow_id is not None
+        and sample.status != WorkflowStatus.COMPLETED.value
+        for sample in samples
+    )
+    failed_submissions = sum(sample.workflow_id is None for sample in samples)
     for sample in samples:
         if sample.elapsed_ms is not None:
-            by_workload[sample.workload].append(sample.elapsed_ms)
+            if sample.status == WorkflowStatus.COMPLETED.value:
+                by_workload[sample.workload].append(sample.elapsed_ms)
+            else:
+                failed_by_workload[sample.workload].append(sample.elapsed_ms)
     persisted_attempt_ms = evidence["attempt_latency_ms"]
 
     timing_durations: dict[str, list[float]] = {workload: [] for workload in WORKLOADS}
@@ -1747,6 +1842,18 @@ def _build_metrics(
         "failed_workflows": sum(
             sample.status != WorkflowStatus.COMPLETED.value for sample in samples
         ),
+        "workflow_submission_attempt_count": len(samples),
+        "accepted_workflow_count": accepted_workflows,
+        "submission_outcome_unknown_count": failed_submissions,
+        "failed_accepted_workflow_count": failed_accepted_workflows,
+        "no_observed_workflow_id_rate": (
+            failed_submissions / len(samples) if samples else None
+        ),
+        "accepted_workflow_failure_rate": (
+            failed_accepted_workflows / accepted_workflows
+            if accepted_workflows
+            else None
+        ),
         "completed_workflows_per_second": (
             None
             if measured_duration_seconds <= 0
@@ -1758,6 +1865,10 @@ def _build_metrics(
         "workflow_end_to_end_latency_by_workload": {
             workload: percentile_summary(values, "ms")
             for workload, values in by_workload.items()
+        },
+        "failed_elapsed_latency_by_workload": {
+            workload: percentile_summary(values, "ms")
+            for workload, values in failed_by_workload.items()
         },
         "python_handler_execution_latency_by_workload": {
             workload: percentile_summary(values, "ms")
@@ -1772,6 +1883,11 @@ def _build_metrics(
         "persisted_claim_to_handler_start_latency": percentile_summary(
             evidence["claim_to_handler_start_ms"], "ms"
         ),
+        # Uses persisted creation/attempt timestamps for ordinal 0, attempt 1 only.
+        "persisted_first_step_queue_wait_latency": percentile_summary(
+            evidence.get("first_step_queue_wait_ms", []), "ms"
+        ),
+        "lease_expired_attempt_count": evidence.get("lease_expired_attempt_count", 0),
         "attempt_count": evidence["attempt_count"],
         "retry_count": evidence["retry_count"],
         "successful_attempt_count": evidence["successful_attempt_count"],
@@ -2028,6 +2144,20 @@ def _preserve_failure_logs(processes: list[Process], output_path: Path) -> None:
         return
 
 
+def _preserve_process_logs(processes: list[Process], output_path: Path) -> None:
+    log_directory = output_path.parent / f"{output_path.stem}-logs"
+    try:
+        log_directory.mkdir(parents=True, exist_ok=True)
+        for wrapper in processes:
+            if wrapper.log.path.is_file():
+                shutil.copyfile(
+                    wrapper.log.path,
+                    log_directory / wrapper.log.path.name,
+                )
+    except OSError:
+        return
+
+
 def _executable_name(name: str) -> str:
     return name + ".exe" if os.name == "nt" else name
 
@@ -2049,6 +2179,11 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "status": report["status"],
                 "output": str(args.output),
+                "logs": (
+                    str(args.output.parent / f"{args.output.stem}-logs")
+                    if args.preserve_logs
+                    else None
+                ),
                 "measured_workflows": report["profile"]["measured_workflows"],
                 "failures": report["failure_count"],
             },

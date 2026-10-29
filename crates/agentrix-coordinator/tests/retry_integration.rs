@@ -1133,7 +1133,14 @@ async fn confirmed_not_applied_reconciliation_allows_only_the_configured_retry()
 #[tokio::test]
 async fn retry_due_time_is_durable_and_only_one_concurrent_worker_claims_it() {
     let database = support::TestDatabase::migrated().await;
-    let (run_id, step_id) = create_one_step(&database, retry_policy(3), "test.transient").await;
+    // Keep the retry in the future across the pre-due database calls, then
+    // explicitly advance its persisted timestamp below instead of racing 50 ms.
+    let policy = RetryPolicy {
+        initial_delay_ms: 300_000,
+        max_delay_ms: 300_000,
+        ..retry_policy(3)
+    };
+    let (run_id, step_id) = create_one_step(&database, policy, "test.transient").await;
     let first = database
         .repository
         .claim_next_step(WorkerId::new(), Duration::from_secs(30))

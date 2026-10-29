@@ -10,7 +10,6 @@ from agentrix.integrations.vectordb.base import (
     VectorStoreConfigurationError,
     embedding_profile,
 )
-from agentrix.integrations.vectordb.chroma import ChromaRetriever
 from agentrix.integrations.vectordb.pgvector import PgVectorRetriever
 from agentrix.integrations.vectordb.qdrant import QdrantRetriever
 from agentrix.managed.models import RetrievalDocument, RetrievalRequest
@@ -22,33 +21,6 @@ def test_index_profile_roundtrips() -> None:
         index_id="collection", embedding=DeterministicFakeEmbeddings().profile
     )
     assert VectorIndexProfile.model_validate_json(profile.model_dump_json()) == profile
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        {"provider": "other"},
-        {"model_id": "other"},
-        {"dimension": 4},
-        {"normalization": "none"},
-    ],
-)
-def test_chroma_rejects_incompatible_profiles_before_embedding(
-    change: dict[str, object],
-) -> None:
-    provider = DeterministicFakeEmbeddings(dimension=2)
-    expected = provider.profile.model_dump() | change
-    profile = VectorIndexProfile(
-        index_id="collection", embedding=EmbeddingProfile.model_validate(expected)
-    )
-    collection = SimpleNamespace(
-        name="collection",
-        metadata={"agentrix_index_profile": profile.model_dump_json()},
-        query=lambda **_: pytest.fail("query must not run"),
-    )
-    retriever = ChromaRetriever(collection, embedding_provider=provider)
-    with pytest.raises(VectorStoreConfigurationError, match="profile"):
-        asyncio.run(retriever.search(RetrievalRequest(query="one")))
 
 
 def test_qdrant_reopen_checks_persisted_profile() -> None:
@@ -101,103 +73,27 @@ def test_real_embeddings_fail_closed_for_unprofiled_index_without_calls() -> Non
         asyncio.run(retriever.search(RetrievalRequest(query="sensitive")))
 
 
-def test_chroma_rejects_existing_unprofiled_index_before_seeding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import agentrix.integrations.vectordb.chroma as module
-
-    collection = SimpleNamespace(name="existing", metadata={}, count=lambda: 1)
-    client = SimpleNamespace(get_or_create_collection=lambda **_: collection)
-    monkeypatch.setattr(module, "_chromadb", lambda: SimpleNamespace())
-    with pytest.raises(VectorStoreConfigurationError, match="profile"):
-        ChromaRetriever.from_documents(
-            [RetrievalDocument(document_id="one", content="one")],
-            collection_name="existing",
-            embedding_provider=DeterministicFakeEmbeddings(),
-            client=client,
-        )
-
-
-@pytest.mark.parametrize("stored", ["not-json", '{"schema_version":2}', [1, 2]])
-def test_malformed_collection_profile_fails_closed(stored: object) -> None:
-    collection = SimpleNamespace(
-        name="collection",
-        metadata={"agentrix_index_profile": stored},
-        query=lambda **_: pytest.fail("query must not run"),
-    )
-    retriever = ChromaRetriever(
-        collection, embedding_provider=DeterministicFakeEmbeddings()
-    )
-    with pytest.raises(VectorStoreConfigurationError, match="profile"):
-        asyncio.run(retriever.search(RetrievalRequest(query="one")))
-
-
-def test_chroma_seed_records_profile_without_real_chroma(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import agentrix.integrations.vectordb.chroma as module
-
-    provider = DeterministicFakeEmbeddings(dimension=2)
-    created: dict[str, object] = {}
-
-    def create(**kwargs: object):
-        created.update(kwargs)
-        return SimpleNamespace(
-            name="new", metadata=kwargs["metadata"], query=lambda **_: {}
-        )
-
-    client = SimpleNamespace(get_or_create_collection=create)
-    monkeypatch.setattr(module, "_chromadb", lambda: SimpleNamespace())
-    retriever = ChromaRetriever.from_documents(
-        [], collection_name="new", embedding_provider=provider, client=client
-    )
-    metadata = created["metadata"]
-    assert isinstance(metadata, dict)
-    assert (
-        VectorIndexProfile.model_validate_json(metadata["agentrix_index_profile"])
-        == retriever.index_profile
-    )
-
-
-@pytest.mark.parametrize("store", ["chroma", "qdrant"])
-def test_missing_persisted_profile_does_not_fall_back_to_cached_profile(
-    store: str,
-) -> None:
+def test_missing_persisted_profile_does_not_fall_back_to_cached_profile() -> None:
     from agentrix.integrations.ollama_embeddings import OllamaEmbeddings
 
     provider = OllamaEmbeddings(model_id="installed-model", dimension=2)
     profile = VectorIndexProfile(index_id="collection", embedding=provider.profile)
     metadata = {"agentrix_index_profile": profile.model_dump(mode="json")}
-    if store == "chroma":
-        collection = SimpleNamespace(
-            name="collection",
-            metadata=metadata,
-            query=lambda **_: pytest.fail("unprofiled store must not be queried"),
-        )
-        retriever = ChromaRetriever(
-            collection,
-            embedding_provider=provider,
-            index_profile=profile,
-        )
-        collection.metadata = {}
-    else:
-        client = SimpleNamespace(
-            get_collection=lambda _: SimpleNamespace(
-                config=SimpleNamespace(metadata=metadata)
-            ),
-            query_points=lambda **_: pytest.fail(
-                "unprofiled store must not be queried"
-            ),
-        )
-        retriever = QdrantRetriever(
-            client,
-            "collection",
-            embedding_provider=provider,
-            index_profile=profile,
-        )
-        client.get_collection = lambda _: SimpleNamespace(
-            config=SimpleNamespace(metadata={})
-        )
+    client = SimpleNamespace(
+        get_collection=lambda _: SimpleNamespace(
+            config=SimpleNamespace(metadata=metadata)
+        ),
+        query_points=lambda **_: pytest.fail("unprofiled store must not be queried"),
+    )
+    retriever = QdrantRetriever(
+        client,
+        "collection",
+        embedding_provider=provider,
+        index_profile=profile,
+    )
+    client.get_collection = lambda _: SimpleNamespace(
+        config=SimpleNamespace(metadata={})
+    )
 
     with pytest.raises(VectorStoreConfigurationError, match="profile"):
         asyncio.run(retriever.search(RetrievalRequest(query="private query")))
@@ -211,15 +107,19 @@ def test_remote_caller_vector_requires_matching_model_identity(
 
     provider = OllamaEmbeddings(model_id="installed-model", dimension=2)
     profile = VectorIndexProfile(index_id="collection", embedding=provider.profile)
-    collection = SimpleNamespace(
-        name="collection",
-        metadata={"agentrix_index_profile": profile.model_dump_json()},
-        query=lambda **_: pytest.fail(
+    client = SimpleNamespace(
+        get_collection=lambda _: SimpleNamespace(
+            config=SimpleNamespace(
+                metadata={"agentrix_index_profile": profile.model_dump(mode="json")}
+            )
+        ),
+        query_points=lambda **_: pytest.fail(
             "a vector with missing or wrong identity must fail"
         ),
     )
-    retriever = ChromaRetriever(
-        collection,
+    retriever = QdrantRetriever(
+        client,
+        "collection",
         embedding_provider=provider,
         index_profile=profile,
     )

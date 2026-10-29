@@ -1,244 +1,187 @@
-# AWS Bedrock integration acceptance
+# AWS Bedrock M9 acceptance
 
-**Date:** 2026-10-28
-**Status:** Provider implementation and offline acceptance verified; full-stack
-local acceptance is blocked by this environment; live AWS acceptance is pending
-explicit authorization and model configuration.
+**Current continuation:** 2026-10-28 (Asia/Calcutta).
+**Status:** Local stack and mocked Bedrock acceptance verified; live AWS acceptance
+remains pending by the user's explicit choice. M9 is open, with no live Bedrock
+request, IAM/account verification, or embedding acceptance claimed.
 
-This report distinguishes mocked SDK evidence from real AWS and real local
-infrastructure evidence. No AWS identity lookup, Bedrock inference, AWS
-deployment, model download, commit, or push was performed.
+## Revision, scope, and safety
 
-Subsequent verification recovered disposable native PostgreSQL and installed safe
-optional extras. The full Rust workspace and 1,007 Python tests (including real
-coordinator/worker processes) passed. See [full-system follow-up](FULL_SYSTEM_ACCEPTANCE.md)
-for the newer environment evidence; live AWS acceptance remains pending.
+- Baseline HEAD: `25d1b031e45238ebd5297d0273ac4ac907765809`.
+- The worktree began with only pre-existing untracked `.agentrix/` data. This
+  continuation changes acceptance documentation, adds a bounded smoke harness and
+  offline tests, and repairs one timing-sensitive Rust integration test.
+- No production provider or M7 policy/approval semantics changed. No commit, push,
+  AWS infrastructure deployment, credential disclosure, or model download occurred.
+- Existing PostgreSQL on 5432 and unrelated local resources were left untouched.
+  Task-owned services and containers have explicit cleanup boundaries.
 
-## Revision and worktree
+## Local infrastructure diagnosis and recovery
 
-- **HEAD:** `07be472471553bbd9921b309e8bc2e963edd7e8b`
-- **Worktree:** dirty with uncommitted Bedrock integration and documentation
-  changes. A pre-existing untracked `.agentrix/` directory was left untouched.
-- **M7:** no M7 policy/approval implementation files were changed. Roadmap M8
-  remains defined and in progress; this Bedrock scope is tracked separately as
-  M9.
-- `git diff --check` passed. No commit or push was made.
-
-## Implementation status
-
-| Capability | Status | Evidence and boundary |
-|---|---|---|
-| Managed Bedrock chat provider | **Implemented; mock verified** | Uses the existing `ModelProvider`/`ModelResponse` contracts, lazy optional boto3, bounded worker-thread calls, explicit capabilities, safe errors, usage/latency/request metadata, and normal AWS credential resolution. |
-| Converse | **Implemented; mock verified** | Explicit model capability selection; supports normalized messages, system instructions, tool-use/tool-result blocks, structured output only when declared, usage, finish reason, and request ID where returned. |
-| ConverseStream | **Implemented; mock verified** | Emits normalized text/tool deltas only for declared streaming support. Partial tool arguments remain unexecuted strings. Cancellation closes the stream, but cannot stop boto3 work already executing in its thread. |
-| InvokeModel | **Implemented for explicit schemas** | Tested Titan Text and Anthropic Messages request/response families. Unknown families fail explicitly; API errors do not trigger fallback. `InvokeModelWithResponseStream` and bidirectional streaming are unsupported. |
-| Capability registry | **Implemented; local tests pass** | Conservative family metadata and explicit per-model descriptors. Model availability remains account/region-specific and is not inferred from the catalog. |
-| Bedrock embeddings | **Implemented; mock verified** | Titan Text Embeddings V2, dimensions 256/512/1024, stable provider/model/dimension profile, bounded sequential `inputText` requests, and vector validation. No real vector index was exercised. |
-| Recording and strict replay | **Mock verified** | A managed Bedrock call recorded once and strict replay completed with the fake provider call count unchanged at one. The artifact retained normalized response/request metadata and omitted a secret sentinel. This made zero AWS calls. |
-| Multi-model comparison | **Mock verified** | A Bedrock fake ran the same sample for two trials: 2 expected/attempted calls and 12 observed tokens total. With no sample assertions, task pass rate was correctly unavailable. This is contract evidence, not model-quality evidence. |
-| Studio Models & Providers | **API/component tests pass; browser blocked** | Bedrock metadata is passive; availability and invocation are separate explicit actions. Credential values and inference profile identifiers are not returned. Named-profile regions and standalone embedding configuration are surfaced. Unknown role credential state allows explicit checks; known-missing credentials remain blocked. Availability checks are hidden until a chat model is configured. Page and API could not be reached from the browser sandbox. |
-| Semantic RAG and groundedness | **Live acceptance blocked** | Bedrock embedding profile selection and adapter contracts pass. No Bedrock vectors were generated and no live index/retrieval/answer/groundedness measurement was performed. |
-| Full coordinator/worker workflow | **Blocked** | No disposable PostgreSQL/pgvector + Redis stack could be brought up; no real coordinator workflow or persisted trace was executed. |
-
-The implementation intentionally does not claim that every Bedrock model
-supports the same API or features. AWS documents model-specific API support in
-its [compatibility matrix](https://docs.aws.amazon.com/bedrock/latest/userguide/models-api-compatibility.html).
-
-## Local infrastructure and browser evidence
-
-| Service | Observed status |
+| Component | Fresh evidence |
 |---|---|
-| Docker | CLI installed, but `docker info` failed because `npipe:////./pipe/dockerDesktopLinuxEngine` was absent. The `pgvector/pgvector:pg18-trixie` image was not available through the Docker engine. |
-| PostgreSQL | PostgreSQL 18 binaries are installed. `pg_isready -h 127.0.0.1 -p 5432` reported no response. Two isolated `initdb` attempts stalled during default configuration for over 90 seconds before a server started; the incomplete repository `target` cluster was stopped/removed. No unrelated database was changed. |
-| pgvector | `C:\Program Files\PostgreSQL\18\share\extension\vector.control` is absent. |
-| Redis | `redis-server` is not installed; no Redis service was started. |
-| Rust coordinator and workers | Not started because no isolated database was available for durable execution. |
-| Python Studio | The loopback serve command was launched on port 8765 with live provider calls disabled; health/API readiness could not be verified through the restricted loopback socket. The process was stopped. |
-| Vite frontend | Vite reported ready at `http://127.0.0.1:5173/`. The isolated in-app browser returned `ERR_CONNECTION_TIMED_OUT` for both `127.0.0.1` and `localhost`; the process was stopped. No DOM, network, screenshot, or browser interaction evidence was captured. |
-| Qdrant/Ollama | Not started. `qdrant-client` is absent. No local model download was attempted. |
+| Windows sandbox/loopback | Sandboxed Python initialization can hang in `socket.socketpair()` fallback `accept()` while creating asyncio's self-pipe. Approved local execution outside the restricted sandbox supports loopback; real browser/backend requests then succeed. No firewall, sandbox, or security restriction was disabled. |
+| Docker Desktop/Engine | CLI context `desktop-linux` initially failed on absent `npipe:////./pipe/dockerDesktopLinuxEngine`. The installed launcher was found under `C:/Users/Lenovo/AppData/Local/Programs/DockerDesktop/Docker Desktop.exe`; starting it normally restored Engine 29.9.2. The standard Program Files path was misleading. |
+| WSL2 | Default distro `docker-desktop`, version 2. Docker startup recovered its existing engine; no distro reset or installation. |
+| Native PostgreSQL | Existing PostgreSQL 18 on 5432 accepts connections. Reused only the task-owned stopped cluster under `target/fullstack-acceptance-pg-20261028`, bound to `127.0.0.1:55439`. |
+| pgvector | Native extension absent, but cached Docker `pgvector/pgvector:pg18-trixie` supplied extension 0.8.7. Existing M8 runner verified its disposable server on loopback port 15698 and vector integration tests. |
+| Redis | No native redis-server/CLI/Memurai or 6379 listener. Cached `redis:7-alpine` supplied the runner-owned Redis on loopback port 4181; PING/streams and three Redis security cases passed. |
+| Coordinator | Real process on `127.0.0.1:8080`, separate acceptance database; direct and Vite-proxied readiness returned HTTP 200. |
+| Rust/Python workers | Both registered ACTIVE, generation 1, with fresh heartbeat/lease rows. A Python worker executed the inspected durable workflow. |
+| Studio API | Real loopback service on 8765, live provider calls disabled; direct and Vite-proxied health returned HTTP 200. |
+| Vite | Real service on 5173; health proxies and browser workflows verified. Startup output alone was not used as acceptance. |
 
-As a result, these real-service scenarios remain unverified: persisted
-coordinator workflow execution, worker registration/health, refreshed trace
-inspection, Studio API connectivity, browser workflows, and PostgreSQL-backed
-RAG. Their absence is an environment blocker, not a passing test.
+The existing M8 runner requires PowerShell 7: Windows PowerShell 5.1 stopped before
+container startup because `RandomNumberGenerator.Fill` is unavailable. Retrying
+under the installed PowerShell 7.6.5 succeeded. This was a runtime prerequisite,
+not a container/database failure.
 
-## AWS configuration and live tests
+## Real workflow and browser acceptance
 
-Local, non-network configuration inspection reported **AWS credential
-configuration present**, but this proves neither validity nor permissions. No
-credential values were read into output or recorded. At inspection time,
-`AGENTRIX_BEDROCK_MODEL` and an explicit Bedrock region were not configured.
-Account identity, entitlements, model availability, IAM permissions, and
-current pricing were not checked.
+Workflow `m9-acceptance-python-810d37e4`, ID
+`cce41816-21ed-49c1-af3f-5a3183f9e33e`, executed `python.agent.echo` and completed.
+Database inspection confirmed one SUCCEEDED attempt from the registered Python
+worker, seven persisted workflow events, and one `ok` diagnostic span. The browser
+debugger showed ten timeline entries with the attempt and complete span. Refresh
+preserved COMPLETED status, the attempt, all ten entries, and diagnostic evidence.
 
-| Live test | Status |
-|---|---|
-| `sts:GetCallerIdentity` | **Not run** — external AWS access was not authorized. |
-| Bedrock generation/streaming/tool calls | **Not run** — no model/region configured and no live-call authorization. |
-| Bedrock embeddings and semantic RAG | **Not run** — no live-call authorization or vector infrastructure. |
-| Live usage, latency, token charges | **Unavailable** — there were zero AWS model requests; no cost was incurred by this run. |
+Overview, Workflows/debugger, worker status and provider metadata were inspected
+through actual local services. Both workers were ACTIVE with fresh heartbeats
+before cleanup. No live provider test action was triggered. This verifies a
+supported local workflow, not every model, dashboard action, or production load.
 
-To prepare a future bounded test without putting keys in source or chat, use
-the AWS CLI's existing profile/role chain and set only the model and region in
-the local process:
+## Fresh regression and integration evidence
 
-```powershell
-$env:AGENTRIX_BEDROCK_MODEL = "<approved-model-or-inference-profile-id>"
-$env:AGENTRIX_BEDROCK_REGION = "<approved-region>"
-```
+- Frontend: **248 passed across 30 files**, `--maxWorkers=1`; typecheck, lint and
+  production build passed. The build transformed 2,621 modules.
+- Focused Bedrock provider/embedding/recording/replay/Studio/harness tests:
+  **103 passed**, no skips, using mocked transports. The final standalone smoke
+  harness was also checked independently: **9 offline tests passed** and dry run
+  made zero AWS requests.
+- Full SDK mypy: **120 modules passed**. Ruff lint and formatting passed.
+- Initial Rust workspace run: one retry integration test failed because a 50 ms
+  future retry deadline elapsed across several database calls under load. The
+  test now schedules five minutes in the future and retains its existing explicit
+  SQL transition into the past before concurrent claims. No assertion, retry
+  decision, runtime behavior, or M7 rule was removed. Focused regression passed.
+- Full Rust workspace rerun with `--test-threads=1`: **passed** against the owned
+  database. `cargo fmt --all -- --check` passed.
+- Existing M8 runner: **exit 0**, including Clippy/workspace tests, four worker
+  process tests, 27 PostgreSQL cases, 20 execution cases, two Python durable/worker
+  cases, three Redis hint-security cases and five Qdrant/pgvector adapter cases.
+  Vector-adapter acceptance uses deterministic/local vectors; it is not live
+  Bedrock embedding generation or semantic quality evidence.
+- Existing M6 Redis runner (`-Suite redis`): **exit 0**, including three Redis
+  security tests and the previously ignored Redis outage/restart + process-restart
+  persistence case (1/1, 17.64s). The wrapper verified PING/XADD/XREAD/DEL on its
+  task-owned Redis at loopback port 60146 and PostgreSQL 18.6 + pgvector 0.8.7.
+- Initial full Python run: **1,025 passed, 1 failed, 4 skipped, 9 deselected**.
+  The failure used `test.ambiguous` against a coordinator built without the required
+  `test-support` feature. The documented feature build fixed that prerequisite;
+  M8 durable/independent-worker rerun passed. A fresh complete run uses copied
+  stable binaries via `AGENTRIX_COORDINATOR_BINARY` and `AGENTRIX_WORKER_BINARY`
+  so concurrent Cargo profiles cannot replace them. Final result: **1,035 passed,
+  4 skipped, 9 live tests deselected in 187.81s**. The four skips were the two
+  Docker-owned PostgreSQL restart/security profiles, excluded Chroma, and the
+  unset pgvector DSN in this particular run; pgvector adapter acceptance passed
+  separately in the M8 runner. No failed initial run was counted as a pass.
 
-Before any AWS request, obtain explicit approval for the identity check and
-exactly bounded model call. `--allow-live-provider-calls` is a server opt-in;
-the browser action requires a separate explicit confirmation. See
-[configuration](BEDROCK_CONFIGURATION.md).
+## Bounded Bedrock smoke preparation — AWS remains pending
 
-## Verification results
+Only local files/environment were inspected. Shared credentials have the default
+static credential fields; the shared default region is `ap-south-2`. There is no
+configured Bedrock model, environment/profile override, or Bedrock `.env` setting.
+This is credential configuration presence, not credential validity or IAM proof.
+No STS, Bedrock, IAM, credential-process/SSO or metadata-service request was made.
 
-### Python
+The prepared candidate is `amazon.nova-micro-v1:0` using Converse in `us-east-1`.
+AWS's [model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-micro.html)
+lists that in-region target; this differs from the locally configured region and
+requires explicit authorization. Account entitlement and `bedrock:InvokeModel`
+permission remain unknown; local configuration cannot establish them.
 
-- Full suite, after final Bedrock changes: **836 passed, 56 skipped, 9
-  deselected** (`pytest -q -ra`). The 9 deselected tests are excluded by the
-  repository default `-m 'not live'`. On this Windows host, the sandbox blocks
-  asyncio's loopback `socket.socketpair()` fallback, so the full suite was run
-  outside the restricted sandbox. The isolated CLI acceptance test then passed
-  (1 passed in 0.84s). Skips include missing optional OpenAI,
-  Gemini, Qdrant, LangChain/LangGraph, OpenTelemetry/gRPC, pgvector and
-  disposable-PostgreSQL dependencies/services.
-- Bedrock provider/embedding/configuration/recording/replay/Studio/API and
-  browser-launcher tests: **124 passed**.
-- `ruff check .`: passed.
-- `ruff format --check .`: passed, 284 files already formatted.
-- Mypy for the four changed Bedrock/provider/Studio modules: passed.
-- Full `mypy packages/python-sdk/src`: **blocked**, 9 diagnostics in 3 existing
-  optional-integration files because OpenTelemetry SDK/exporter, `langchain_core`
-  and `langgraph` packages are absent. No Bedrock module diagnostic remained.
-- `agentrix --help`: passed.
-- Python wheel and sdist: built offline after the final changes. The wheel was
-  installed to isolated `target/m9-install-final` with `--no-deps`; import,
-  Bedrock provider import, and optional `bedrock` metadata checks passed. This
-  is not a clean dependency installation and does not verify boto3 runtime
-  behavior.
+The public [AWS pricing page](https://aws.amazon.com/bedrock/pricing/) was inspected
+in the browser with Amazon Nova, Geo/in-region, US East (N. Virginia), Standard
+Tier selected: USD $0.035 per million input and $0.14 per million output tokens.
+At 128 input tokens and one output token, the estimated maximum is $0.00000462.
+The harness refuses a configured-rate estimate at or above $0.001; this is a
+preflight threshold, not an AWS-enforced spending limit.
 
-### Rust
+The exact proposed bundle is at most one each of:
 
-- `cargo fmt --all -- --check`: passed.
-- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
-- `cargo build --workspace`: passed.
-- `cargo test --workspace --lib --quiet`: **46 passed**.
-- `cargo test --workspace --quiet`: **not passed**. It stopped in the
-  database-backed `approval_integration` target: 9 tests require
-  `AGENTRIX_TEST_DATABASE_URL`; the variable was intentionally unset because no
-  isolated PostgreSQL was ready. Coordinator library tests ran first and passed
-  39/39. Remaining integration targets did not run in that command.
+1. STS `GetCallerIdentity`, suppressing identity values from artifacts/output.
+2. Bedrock `GetFoundationModelAvailability` for the specified model/region.
+3. Runtime `CountTokens` for fixed prompt `Reply with OK.`, requiring <=128 inputs.
+4. Runtime `Converse` for that same prompt/model/region, `maxTokens=1`.
 
-### Frontend and dependency checks
+Every SDK client uses one total attempt (zero retries). Failure at any preflight
+stops generation; unsupported Nova token counting is a stop, not fallback. There
+is no IAM simulation, embedding, streaming, fallback region/model, or provisioning.
 
-- `npm run test -- --run --maxWorkers=1`: **247 passed across 30 files**.
-  An earlier concurrent test/typecheck/lint run had three failures: trace navigation
-  did not reach its expected page and the provider/simulation tests exceeded their
-  5-second test timeout. The serial rerun passed all 247 tests.
-- `npm run typecheck`: passed.
-- `npm run lint`: passed.
-- `npm run build`: passed. Largest emitted JavaScript chunks were
-  `overview-page` 407.77 kB raw / 118.16 kB gzip and `index` 338.24 kB raw /
-  104.13 kB gzip; evaluation code is split into a 50.76 kB chunk. Vite emitted
-  no oversized-chunk warning in this run. The historical ~942 kB report was
-  not rebuilt as a same-revision baseline, so it is not treated as a measured
-  before/after comparison.
-- `npm audit --offline --json`: reported 0 cached vulnerabilities across 303
-  dependencies. Offline mode did not refresh the registry advisory database.
-- `uv audit --locked`: **blocked**. OSV batch requests failed after retries
-  with a DNS resolution error (`api.osv.dev`). The repository's prior M4/M8
-  security record lists four unresolved Chroma advisories:
-  `CVE-2026-45829`, `CVE-2026-45830`, `CVE-2026-45833`, and
-  `CVE-2026-45831`. This run did not re-verify their current upstream status;
-  no advisory was suppressed or risk-accepted.
-- GitHub-hosted CI was not run; workflow changes are only locally reviewed.
+The user selected **Keep AWS testing pending** when asked to approve that bundle.
+**No AWS call is authorized or executed.** Actual AWS request count and cost remain
+zero; live generation, recording/replay of a live response, IAM access, and live
+provider dashboard success remain unverified.
 
-## Security review and remediation
+Preparation artifacts:
 
-An independent review found and the implementation fixed:
-
-1. SDK-owned Bedrock clients now set
-   `ignore_configured_endpoint_urls=True`; ambient AWS environment/profile
-   endpoint overrides cannot silently route signed prompts elsewhere. Tests
-   cover global and Bedrock-specific override variables. There is no custom
-   endpoint option; tests inject clients.
-2. Studio omits a configured Bedrock model ID if it matches a known AWS
-   credential value from environment variables, including the container
-   authorization token. Sentinel tests cover access, secret, session, bearer,
-   legacy security, and container authorization token variables. These values
-   are compared in memory and are not emitted.
-3. Review also found incomplete Studio metadata for ConverseStream, regions
-   resolved from AWS profiles, and Bedrock embeddings configured independently
-   of a chat model. Those cases now have regression coverage. An availability
-   action is not offered until a chat model is configured. Role-based credential
-   chains that cannot be safely inspected remain `unknown`; explicit checks are
-   available when a region is known, while model comparison remains ineligible
-   until credential presence is confirmed.
-
-AWS documents that endpoint URL overrides can be configured globally or per
-service and that `ignore_configured_endpoint_urls` disables those configured
-overrides; it also documents the container authorization token as a credential
-provider input. See the AWS [endpoint configuration reference](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html)
-and [container credential provider reference](https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html).
-
-No M7 approval/policy behavior was changed. Provider prompts and credentials
-were not logged, no raw AWS messages were exposed, and no secret was included
-in recordings. Mock tests cannot establish IAM security, real endpoint behavior,
-or AWS-side retention controls.
-
-## Release blockers and deferred verification
-
-The M9 implementation is present, but **the acceptance milestone is not
-complete** until the following evidence is available:
-
-1. A working isolated PostgreSQL/pgvector and Redis environment; run workspace
-   Rust and coordinator/worker process acceptance against it.
-2. Browser access to the loopback Studio and Vite servers; verify provider
-   metadata/API actions, trace/debugger, workflows, simulations, replay,
-   evaluations, and workers in the real browser.
-3. Install the Bedrock extra in the intended environment and verify boto3
-   client construction from the declared minimum-version dependency.
-4. Explicit AWS authorization plus an approved model ID and region for a bounded
-   STS identity check and model invocation. Then measure real output, usage,
-   latency and costs; run embeddings/RAG only if the selected account/model and
-   vector infrastructure support them.
-5. Re-run online Python dependency audit when OSV DNS is available; resolve or
-   explicitly review existing Chroma advisories. Run hosted CI before any
-   release claim.
-
-RAG retrieval metrics, groundedness, Bedrock-backed Simulation Lab runs,
-coordinator-driven Bedrock workflows, browser API connectivity, and live AWS
-model quality/latency/cost are **not measured here**. The deterministic fake
-comparison result and fake recorded response must not be interpreted as real
-model quality or service acceptance.
+- [Exact proposal and references](M9_BEDROCK_SMOKE_PROPOSAL.md).
+- `scripts/run_m9_bedrock_smoke.py`: dry run by default, explicit execution gate,
+  one-generation guard, static default credential-source check, no endpoint
+  overrides, safe artifact directory under `target/`, strict offline replay, and
+  sanitized evidence summary. Mocked tests verify no duplicate provider call.
+- Optional `--serve-evidence` exposes the **same** successful Studio runtime on
+  loopback after an approved invocation for browser inspection. Its used-once
+  provider refuses subsequent generation requests before reaching AWS.
+- ASGI API evidence is explicitly distinct from real browser/live AWS evidence.
 
 ## Reproduction commands
 
+Run these only against task-owned databases and the approved local environment:
+
 ```powershell
-# Offline provider and Studio contracts
-.\.venv\Scripts\pytest.exe -q tests\test_bedrock_provider.py tests\test_bedrock_embeddings.py tests\test_bedrock_embedding_configuration.py tests\test_bedrock_recording_replay.py tests\test_studio_bedrock.py tests\test_studio_api.py
+# Existing Docker runner (PowerShell 7, cached local pgvector/Redis images)
+pwsh -File scripts/run_m8_local_acceptance.ps1 -WithRedis -RunPythonVectorIntegrationTests
+# Existing Redis lifecycle runner, when its guarded PostgreSQL prerequisites hold
+pwsh -File scripts/run_m62_acceptance.ps1 -Suite redis -Workflows 3 -Concurrency 2 -Output target/distributed/m9-redis-acceptance-20261028.json
 
-# Python checks
-.\.venv\Scripts\pytest.exe -q -ra
-.\.venv\Scripts\ruff.exe check .
-.\.venv\Scripts\ruff.exe format --check .
-.\.venv\Scripts\mypy.exe packages\python-sdk\src
-
-# Rust checks (full workspace tests require a disposable loopback database)
+$env:AGENTRIX_TEST_DATABASE_URL = "postgres://agentrix_acceptance@127.0.0.1:55439/agentrix_test_fullstack"
+cargo test --workspace --quiet -- --test-threads=1
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 cargo build --workspace
 
-# Frontend checks
-cd web
-npm run test -- --run
-npm run typecheck
-npm run lint
-npm run build
+# Build documented test handlers before Python durable acceptance; use stable copies
+cargo build --locked -p agentrix-coordinator -p agentrix-worker --features test-support
+New-Item -ItemType Directory -Path target/m9-stable-20261028 -Force
+Copy-Item target/debug/agentrix-coordinator.exe target/m9-stable-20261028/agentrix-coordinator.exe
+Copy-Item target/debug/agentrix-worker.exe target/m9-stable-20261028/agentrix-worker.exe
+$env:AGENTRIX_COORDINATOR_BINARY = (Resolve-Path target/m9-stable-20261028/agentrix-coordinator.exe).Path
+$env:AGENTRIX_WORKER_BINARY = (Resolve-Path target/m9-stable-20261028/agentrix-worker.exe).Path
+$env:AGENTRIX_DURABLE_TEST_DATABASE_URL = "postgres://agentrix_acceptance@127.0.0.1:55439/agentrix_test_python_e2e"
+.\.venv\Scripts\pytest.exe -q -ra
+.\.venv\Scripts\mypy.exe packages/python-sdk/src
+# Safe preparation only: does not contact AWS, even with --serve-evidence
+.\.venv\Scripts\python.exe scripts/run_m9_bedrock_smoke.py
 ```
 
-For startup and provider setup details, see [Bedrock configuration](BEDROCK_CONFIGURATION.md)
-and the existing [M8 local acceptance runner](../scripts/run_m8_local_acceptance.ps1).
+See [local startup instructions](BEDROCK_CONFIGURATION.md) for loopback ports and
+[previous full-system evidence](FULL_SYSTEM_ACCEPTANCE.md) for the prior run.
+Known Chroma advisories remain a separate release security blocker; Chroma was
+not enabled. Hosted CI was not run. M9 remains open for user-authorized live AWS
+acceptance, independent of successful local infrastructure verification.
+
+## Cleanup and retained evidence
+
+Owned coordinator, Rust/Python workers, Studio and Vite processes were stopped.
+Both Docker runners cleaned their own containers; `docker ps -a` was empty.
+Root stopped only `target/fullstack-acceptance-pg-20261028`: port 55439 then returned
+no response while the unrelated 5432 server still accepted connections. Docker
+Desktop remains available as a normal local application; no global engine reset
+or unrelated resource deletion occurred.
+
+The M6 `-Suite redis` command did not emit the requested JSON output file; test
+output is the evidence, not a nonexistent artifact. Root regression logs are in
+ignored `target/m9-rust-acceptance-final-20261028.log` and
+`target/m9-python-acceptance-final-20261028.log`. Generated database/binary files
+remain under ignored `target/`; pre-existing `.agentrix/` was not removed.

@@ -1515,3 +1515,52 @@ Provider defaults may produce different judgments across repeated calls. The
 judge remains fallible and non-ground-truth, with provider/model and usage
 provenance; deterministic retrieval metrics and citation checks remain separate.
 No repeatability or objective-groundedness claim is made for the model judgment.
+
+## ADR-045 — Remove vulnerable optional Chroma support (2026-10-28)
+
+Accepted for release hardening; supersedes ADR-031's decision to retain Chroma.
+The locked Chroma release has four unpatched advisories. Retaining its extra
+would keep vulnerable code in supported installations even though the intended
+local ephemeral client does not run the affected server paths. Remove the
+`chroma` extra and Chroma from `rag`, regenerate the lock, and retain an importable
+compatibility class that fails before importing or invoking Chroma. Callers must
+export their collections and reindex using Qdrant or pgvector; this is an explicit
+optional-integration compatibility break justified by dependency security.
+No advisory suppression or automatic data migration is introduced. The fresh
+Python lock audit is clean; the separate inactive Rust RSA lockfile advisory
+remains unresolved. Evidence: [release security findings](RELEASE_SECURITY_FINDINGS.md).
+
+## ADR-046 — Enforce the coordinator's browser-local boundary (2026-10-28)
+
+RC1 reproduced untrusted HTTP Host acceptance and cross-site body-free POST
+cancellation reachability. Binding to loopback alone does not prevent browser
+DNS rebinding or cross-site mutation attempts. Validate every supplied Host and
+absolute-URI authority as a loopback IP or localhost, rejecting duplicates,
+userinfo and malformed ports. On POST/PUT/PATCH/DELETE, reject duplicate,
+opaque or nonlocal browser Origin values before route handlers. Permit local
+HTTP(S) origins, including Vite's proxy port. Omitted Host supports HTTP/1.0 and
+in-process clients; omitted Origin preserves nonbrowser local SDK/worker/CLI
+requests. These are request-boundary checks, not user authentication or a claim
+of sandboxing; local processes remain trusted. M7 credential, policy, lease,
+fencing and effect semantics are unchanged. Tests cover hostile requests and
+existing local behavior; the real M7/browser run verifies proxy compatibility.
+
+## ADR-047 — Select Bedrock authentication without fallback (2026-10-29)
+
+Keep one Bedrock provider and one small shared SDK-auth helper for generation
+and embeddings. Explicit api_key uses the SDK bearer signer; iam supplies the
+environment IAM pair/session token to the SDK; aws_profile retains the normal
+profile/SSO/role chain with SigV4. Absent mode preserves legacy SDK selection.
+Do not infer API-key lifetime, mutate the process environment, sign requests
+manually, or change authentication after an AWS failure. Isolate only explicit
+API-key/IAM client sessions from unrelated profile selection. Bearer sessions
+use an empty SDK IAM credential resolver to avoid unrelated credential-process
+or metadata requests; the SDK's bearer token resolver/signing remains in use.
+This depends on tested botocore session components and needs regression when
+upgrading the AWS SDK. No new AWS credentials are fabricated for bearer mode.
+
+The console remains read-only and reports only an authentication enum and
+presence hints. SDK service/operation metadata gates bearer availability
+checks; unsupported operations return an actionable error rather than using IAM
+behind the user's back. Model invocation, expiry validity, entitlements and runtime
+connectivity remain unverified until separately authorized live acceptance.

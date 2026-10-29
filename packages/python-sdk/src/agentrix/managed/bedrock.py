@@ -21,6 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
 
+from agentrix.managed.bedrock_auth import BedrockAuthMode
 from agentrix.managed.errors import (
     MalformedModelResponseError,
     ManagedCallError,
@@ -358,6 +359,7 @@ class BedrockProvider:
         *,
         region_name: str | None = None,
         profile_name: str | None = None,
+        auth_mode: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 0,
         default_max_tokens: int = _DEFAULT_MAX_TOKENS,
@@ -405,6 +407,9 @@ class BedrockProvider:
         else:
             self._model_capabilities = MappingProxyType({})
 
+        from agentrix.managed.bedrock_auth import resolve_auth_mode
+
+        self._auth_mode = resolve_auth_mode(auth_mode)
         self._configured_region = region_name
         self._configured_profile = profile_name
         self._timeout_seconds = float(timeout_seconds)
@@ -415,12 +420,19 @@ class BedrockProvider:
         self._client_lock = threading.Lock()
 
     @property
+    def auth_mode(self) -> BedrockAuthMode:
+        """Safe selected authentication mode, never credentials or token lifetime."""
+        return self._auth_mode
+
+    @property
     def region_name(self) -> str | None:
         """Configured region only; no SDK credential/metadata lookup occurs."""
         return self._configured_region or _local_region(self.profile_name)
 
     @property
     def profile_name(self) -> str | None:
+        if self._auth_mode in {"api_key", "iam"}:
+            return None
         return (
             self._configured_profile
             or os.environ.get("AWS_PROFILE")
@@ -435,14 +447,29 @@ class BedrockProvider:
         credential providers whose availability cannot safely be discovered
         without resolving credentials or contacting AWS metadata services.
         """
-        access_key = bool(os.environ.get("AWS_ACCESS_KEY_ID", "").strip())
-        secret_key = bool(os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip())
+        from agentrix.managed.bedrock_auth import credential_presence
+
+        if self._auth_mode in {"api_key", "iam"}:
+            return credential_presence(self._auth_mode)
+        # A named profile is explicitly passed to boto3 in profile mode, so its
+        # credential hint must not be shadowed by unrelated environment keys.
+        named_profile = (
+            self._auth_mode == "aws_profile" and self.profile_name is not None
+        )
+        access_key = not named_profile and bool(
+            os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+        )
+        secret_key = not named_profile and bool(
+            os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+        )
         if access_key or secret_key:
             return access_key and secret_key
-        token_path = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE")
+        token_path = (
+            None if named_profile else os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE")
+        )
         if token_path:
             return Path(token_path).is_file()
-        if any(
+        if not named_profile and any(
             os.environ.get(name)
             for name in (
                 "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
@@ -724,25 +751,36 @@ class BedrockProvider:
             if existing is not None:
                 return existing
             boto3, config_class = _import_boto3()
+            from agentrix.managed.bedrock_auth import (
+                create_session,
+                signature_options,
+                validate_sdk_auth,
+            )
+
             try:
                 config = cast(Any, config_class)(
                     connect_timeout=min(self._timeout_seconds, 10.0),
                     read_timeout=self._timeout_seconds,
                     retries={"mode": "standard", "total_max_attempts": 1},
                     ignore_configured_endpoint_urls=True,
+                    **signature_options(self._auth_mode),
                 )
                 kwargs: dict[str, object] = {"config": config}
                 region = self.region_name
                 if region is not None:
                     kwargs["region_name"] = region
-                session_kwargs: dict[str, object] = {}
                 profile = self.profile_name
-                if profile is not None:
-                    session_kwargs["profile_name"] = profile
-                if region is not None:
-                    session_kwargs["region_name"] = region
-                session = cast(Any, boto3).Session(**session_kwargs)
+                session = create_session(
+                    boto3, self._auth_mode, region=region, profile=profile
+                )
                 client = session.client(service_name, **kwargs)
+                try:
+                    validate_sdk_auth(client, self._auth_mode)
+                except ProviderConfigurationError:
+                    client.close()
+                    raise
+            except ProviderConfigurationError:
+                raise
             except OptionalProviderDependencyError:
                 raise
             except Exception:
@@ -756,6 +794,11 @@ class BedrockProvider:
             return client
 
     async def _call_sdk(self, method: object, kwargs: Mapping[str, object]) -> object:
+        from agentrix.managed.bedrock_auth import validate_sdk_auth
+
+        owner = getattr(method, "__self__", None)
+        if owner is not None and hasattr(owner, "meta"):
+            validate_sdk_auth(owner, self._auth_mode, getattr(method, "__name__", None))
         if not callable(method):
             raise ProviderConfigurationError(
                 "The configured AWS client does not implement the requested operation."
@@ -1339,6 +1382,11 @@ def _classify_bedrock_error(error: Exception) -> ManagedCallError:
         "UnrecognizedClientException",
         "InvalidSignatureException",
         "ExpiredTokenException",
+        "ExpiredToken",
+        "InvalidBearerTokenException",
+        "InvalidClientTokenId",
+        "RequestExpired",
+        "UnauthorizedException",
     } or status in (401, 403):
         return ProviderAuthenticationError(provider_request_id=request_id)
     if (

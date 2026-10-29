@@ -1,0 +1,173 @@
+{
+  "schema_version": 1,
+  "dataset_id": "agentrix-semantic-retrieval",
+  "dataset_version": "1.0.0",
+  "corpus_version": "agentrix-support-policies-1.0.0",
+  "k": 3,
+  "documents": [
+    {
+      "source_id": "policy/refunds",
+      "version": "1",
+      "content": "Eligible purchases can be refunded within 30 calendar days after delivery. The refund returns to the original payment method after the returned item is received.",
+      "metadata": {"topic": "refunds", "policy_owner": "support"}
+    },
+    {
+      "source_id": "policy/subscription-cancellation",
+      "version": "1",
+      "content": "Cancel a subscription at any time from account settings. Cancellation stops the next renewal; access continues through the already-paid billing period.",
+      "metadata": {"topic": "subscriptions", "policy_owner": "billing"}
+    },
+    {
+      "source_id": "policy/exchanges",
+      "version": "1",
+      "content": "Unused items with original tags may be exchanged for another size within 14 days of delivery. Exchanges depend on the requested size being in stock.",
+      "metadata": {"topic": "exchanges", "policy_owner": "support"}
+    },
+    {
+      "source_id": "policy/damaged-delivery",
+      "version": "1",
+      "content": "Report an item damaged in transit within 48 hours of delivery and include clear photographs of the packaging and product. Support will arrange a replacement or refund.",
+      "metadata": {"topic": "damaged-delivery", "policy_owner": "support"}
+    },
+    {
+      "source_id": "policy/device-warranty",
+      "version": "1",
+      "content": "Electronic devices are covered for manufacturing defects for two years from purchase. Accidental damage, liquid exposure, and unauthorized repairs are excluded.",
+      "metadata": {"topic": "warranty", "policy_owner": "device-care"}
+    },
+    {
+      "source_id": "policy/account-deletion",
+      "version": "1",
+      "content": "An account deletion request is delayed for 30 days. Sign in during that period to cancel deletion; after the delay, the account and its personal data cannot be restored.",
+      "metadata": {"topic": "account", "policy_owner": "privacy"}
+    },
+    {
+      "source_id": "policy/data-export",
+      "version": "1",
+      "content": "Account holders can request a copy of their personal data in CSV format. The privacy team prepares the export within seven calendar days.",
+      "metadata": {"topic": "privacy", "policy_owner": "privacy"}
+    },
+    {
+      "source_id": "policy/login-lockout",
+      "version": "1",
+      "content": "After five consecutive incorrect password attempts, sign-in is temporarily locked for 15 minutes. A password reset can be started immediately from the sign-in page.",
+      "metadata": {"topic": "login", "policy_owner": "identity"}
+    },
+    {
+      "source_id": "policy/api-key-rotation",
+      "version": "1",
+      "content": "Create a replacement API key before rotating a production integration. Revoking the old key takes effect immediately and any service still using it will lose access.",
+      "metadata": {"topic": "api-keys", "policy_owner": "developer-support"}
+    },
+    {
+      "source_id": "policy/invoice-tax",
+      "version": "1",
+      "content": "Invoices are available from billing history after a payment settles. Applicable sales tax is calculated from the billing address and is shown as a separate invoice line.",
+      "metadata": {"topic": "invoices", "policy_owner": "billing"}
+    },
+    {
+      "source_id": "guide/notification-preferences",
+      "version": "1",
+      "content": "Account notification preferences control which service updates are sent by email and which are shown inside the product. Users may change these settings from the notification preferences page at any time. A change to notification preferences does not change the account password, active sessions, subscription status, invoices, or any stored personal information.\n\nSecurity notices about password resets, new sign-ins, and API key changes are always sent to the account's primary email address. These mandatory notices cannot be disabled because they help account owners detect unauthorized activity. Marketing announcements are separate from security notices and may be turned off using the unsubscribe link included in a marketing message.\n\nEmail delivery can take several minutes and can be delayed by the recipient's mail service. Users who do not see a message should check junk-mail folders, verify the primary email address, and allow the configured mail service to finish processing before asking support to resend a notice. The help center cannot guarantee delivery times for external mail providers.\n\nNotification preferences are synchronized across signed-in devices after the next settings refresh. An offline device may continue showing its previously cached choices until it reconnects. Changing an email preference does not revoke API credentials or remove access granted to another team member.",
+      "metadata": {"topic": "notifications", "policy_owner": "account-support"}
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "refund-window-paraphrase",
+      "kind": "answerable",
+      "query": "How long after my order arrives can I get my money back?",
+      "relevance": {"policy/refunds": 3},
+      "negative_sources": ["policy/invoice-tax", "policy/damaged-delivery"],
+      "expected_evidence": "30 calendar days after delivery"
+    },
+    {
+      "query_id": "subscription-stop-renewal",
+      "kind": "answerable",
+      "query": "If I turn off recurring payments today, do I lose the service right away?",
+      "relevance": {"policy/subscription-cancellation": 3},
+      "negative_sources": ["policy/account-deletion", "policy/data-export"],
+      "expected_evidence": "access continues through the already-paid billing period"
+    },
+    {
+      "query_id": "exchange-size",
+      "kind": "answerable",
+      "query": "Can I swap an unworn tagged shirt for a different fit?",
+      "relevance": {"policy/exchanges": 3},
+      "negative_sources": ["policy/damaged-delivery", "policy/refunds"],
+      "expected_evidence": "within 14 days of delivery"
+    },
+    {
+      "query_id": "damage-report",
+      "kind": "answerable",
+      "query": "The parcel arrived crushed. What do I need to send support and by when?",
+      "relevance": {"policy/damaged-delivery": 3},
+      "negative_sources": ["policy/exchanges", "policy/refunds"],
+      "expected_evidence": "within 48 hours of delivery"
+    },
+    {
+      "query_id": "warranty-coverage",
+      "kind": "answerable",
+      "query": "My laptop stopped working on its own. How long is a factory fault covered?",
+      "relevance": {"policy/device-warranty": 3},
+      "negative_sources": ["policy/damaged-delivery", "policy/api-key-rotation"],
+      "expected_evidence": "two years from purchase"
+    },
+    {
+      "query_id": "delete-cancel-window",
+      "kind": "answerable",
+      "query": "I changed my mind after asking to erase my profile. Can I undo that?",
+      "relevance": {"policy/account-deletion": 3},
+      "negative_sources": ["policy/data-export", "policy/subscription-cancellation"],
+      "expected_evidence": "sign in during that period to cancel deletion"
+    },
+    {
+      "query_id": "data-portability",
+      "kind": "answerable",
+      "query": "I need a machine-readable copy of the information you keep about me.",
+      "relevance": {"policy/data-export": 3},
+      "negative_sources": ["policy/account-deletion", "policy/invoice-tax"],
+      "expected_evidence": "CSV format"
+    },
+    {
+      "query_id": "login-brute-force-lock",
+      "kind": "answerable",
+      "query": "Too many wrong passcodes blocked my account. When can I try again?",
+      "relevance": {"policy/login-lockout": 3},
+      "negative_sources": ["policy/api-key-rotation", "policy/subscription-cancellation"],
+      "expected_evidence": "locked for 15 minutes"
+    },
+    {
+      "query_id": "key-revocation-impact",
+      "kind": "answerable",
+      "query": "Will deployed clients keep working if I invalidate a credential before updating them?",
+      "relevance": {"policy/api-key-rotation": 3},
+      "negative_sources": ["policy/login-lockout", "policy/invoice-tax"],
+      "expected_evidence": "service still using it will lose access"
+    },
+    {
+      "query_id": "ambiguous-stop-account",
+      "kind": "ambiguous",
+      "query": "How do I close my account?",
+      "relevance": {"policy/subscription-cancellation": 1, "policy/account-deletion": 1},
+      "negative_sources": ["policy/data-export", "policy/invoice-tax"],
+      "expected_evidence": "Clarify whether the user means ending a paid subscription or permanently deleting the account."
+    },
+    {
+      "query_id": "unanswerable-courier",
+      "kind": "unanswerable",
+      "query": "Does Agentrix reimburse weekend courier surcharges?",
+      "relevance": {},
+      "negative_sources": ["policy/refunds", "policy/damaged-delivery", "policy/exchanges", "policy/device-warranty", "policy/account-deletion", "policy/data-export", "policy/login-lockout", "policy/api-key-rotation", "policy/invoice-tax", "policy/subscription-cancellation", "guide/notification-preferences"],
+      "expected_evidence": "No document in this corpus establishes a weekend courier surcharge reimbursement policy."
+    },
+    {
+      "query_id": "unanswerable-international",
+      "kind": "unanswerable",
+      "query": "Can I pay my invoice using cryptocurrency?",
+      "relevance": {},
+      "negative_sources": ["policy/refunds", "policy/damaged-delivery", "policy/exchanges", "policy/device-warranty", "policy/account-deletion", "policy/data-export", "policy/login-lockout", "policy/api-key-rotation", "policy/invoice-tax", "policy/subscription-cancellation", "guide/notification-preferences"],
+      "expected_evidence": "No document in this corpus describes cryptocurrency payment support."
+    }
+  ]
+}

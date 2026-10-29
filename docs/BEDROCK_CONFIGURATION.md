@@ -6,12 +6,136 @@ Bedrock support is optional. Install it from an Agentrix checkout with:
 uv sync --locked --all-packages --extra bedrock
 ```
 
-The adapter uses boto3's normal AWS credential chain. Configure access with
+The adapter uses the official boto3 SDK and selectable authentication. Configure access with
 AWS CLI profiles, IAM Identity Center, environment credentials, web identity,
 or the runtime's IAM role. Never paste AWS credentials into scenario YAML,
 Studio JSON, source code, logs, or recordings.
 
 ## Configure a model
+
+### Local `.env` (explicit, local process only)
+
+The repository-root `.env` is ignored by Git. `.env.example` contains names
+and placeholders only. Keep existing credentials in `.env`; do not paste them
+into chat, scenario files or model configuration JSON. For IAM environment
+authentication fill `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`;
+`AWS_SESSION_TOKEN` is required for temporary credentials and otherwise empty.
+Set `AWS_DEFAULT_REGION` and **`AGENTRIX_BEDROCK_MODEL`**. There is no
+`AGENTRIX_BEDROCK_MODEL_ID` contract.
+
+The SDK does not automatically read files or search parent directories for
+credentials. Use uv's existing opt-in environment-file loader when launching
+the local Python runtime from the repository root:
+
+```powershell
+uv run --env-file .env agentrix studio serve
+```
+
+This passes file variables only to that local command and its descendants;
+existing process environment wins over file entries. Plain SDK imports,
+Rust services and Vite do not start loading `.env` because of this setup.
+Never prefix these credentials with `VITE_` or copy the file into `web/`.
+Studio defaults to loopback and live provider calls disabled. Do not add
+`--allow-live-provider-calls` or invoke Test Connection until separately
+authorized. Configuration presence is not connectivity/IAM/model acceptance.
+
+Choose a region in which the selected model or inference profile is available
+to your account. Copy the precise supported model ID or inference-profile
+identifier from that region's Bedrock configuration. This setup does not
+discover availability, select a model, check permissions, or call AWS.
+`AGENTRIX_BEDROCK_REGION` overrides `AWS_REGION`, which overrides
+`AWS_DEFAULT_REGION`; clear unused overrides if selecting via the default.
+An existing AWS profile/SSO/role remains an alternative to pasted IAM keys.
+Do not add literal template placeholder values to your real credential chain.
+
+### Separate Bedrock API-key authentication
+
+AWS also documents a bearer-token path using `AWS_BEARER_TOKEN_BEDROCK`:
+[Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html).
+It is distinct from an IAM access-key ID/secret/session-token tuple. Do not
+paste a Bedrock API key into either IAM credential field or assume it can
+authenticate STS or other AWS services. Use the applicable region for the key.
+
+The installed boto3/botocore 1.43.119 supports that SDK environment-token
+mechanism; Agentrix's optional dependency requires boto3 >=1.40. Select
+`AGENTRIX_BEDROCK_AUTH_MODE=api_key`. Studio then reports token presence only,
+never token contents, expiry, AWS validity, or short/long subtype. Short-term
+keys expire automatically; long-term keys need careful storage, rotation and
+revocation and may also have an AWS-configured expiration date. Agentrix
+neither infers lifetime from format nor refreshes keys itself. Replace an
+expired key locally and restart the runtime. No live authentication is verified
+by this configuration or the mocked acceptance tests.
+
+### Deterministic authentication modes
+
+Both `BedrockProvider(auth_mode=...)` and `BedrockEmbeddings(auth_mode=...)`
+accept the same optional mode. A constructor choice overrides the environment;
+otherwise `AGENTRIX_BEDROCK_AUTH_MODE` selects it. The mode is fixed per adapter
+instance; restart after changing it. Secrets resolve only when an SDK client
+is needed. Injected clients remain caller-owned, including their authentication.
+
+| Mode | Configuration | Selection and limits |
+|---|---|---|
+| `api_key` | `AWS_BEARER_TOKEN_BEDROCK` | Same SDK bearer signer for either key lifetime. Unrelated IAM keys/profiles/roles are not resolved for this adapter session. Runtime and supported availability operations use bearer auth; no IAM fallback. |
+| `iam` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` | Explicit SDK IAM credentials and SigV4. Include the session token for temporary credentials. Does not use a bearer token or profile in place of missing IAM keys. |
+| `aws_profile` | Optional `AWS_PROFILE`/`AGENTRIX_BEDROCK_PROFILE` | Standard AWS chain with SigV4: profiles, SSO, roles and other compatible sources. No profile is required for an attached role. SDK precedence within this chain remains unchanged. |
+| omitted/empty (`legacy`) | Existing AWS configuration | Backward-compatible unmodified SDK authentication selection. New setups should explicitly choose one of the three modes. |
+
+All modes still require an appropriate region and model/inference profile.
+Select one of these blocks in the ignored repository `.env` (placeholders
+must be replaced, and unused alternative lines should be commented):
+
+```dotenv
+# API key: either short-term OR long-term, using the same mode.
+AGENTRIX_BEDROCK_AUTH_MODE=api_key
+AWS_BEARER_TOKEN_BEDROCK=YOUR_BEDROCK_API_KEY
+AWS_DEFAULT_REGION=YOUR_REGION
+AGENTRIX_BEDROCK_MODEL=YOUR_MODEL_OR_INFERENCE_PROFILE
+```
+
+```dotenv
+# Explicit IAM credentials.
+AGENTRIX_BEDROCK_AUTH_MODE=iam
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=
+AWS_DEFAULT_REGION=YOUR_REGION
+AGENTRIX_BEDROCK_MODEL=YOUR_MODEL_OR_INFERENCE_PROFILE
+```
+
+```dotenv
+# Standard chain; uncomment AWS_PROFILE only when selecting an existing profile.
+AGENTRIX_BEDROCK_AUTH_MODE=aws_profile
+# AWS_PROFILE=YOUR_EXISTING_PROFILE
+AWS_DEFAULT_REGION=YOUR_REGION
+AGENTRIX_BEDROCK_MODEL=YOUR_MODEL_OR_INFERENCE_PROFILE
+```
+
+Conflicting credential *sources* do not silently change the selected signer:
+bearer mode uses only bearer authentication, IAM mode uses the explicit IAM
+pair, and profile/role mode follows standard chain precedence with SigV4.
+Unused environment values are not erased or mutated. Unknown modes fail with
+a sanitized configuration error. Missing IAM/API-key fields fail before SDK
+credential lookup; chain mode defers dynamic availability to AWS. Invalid or
+expired credentials fail as authentication errors without auth-method fallback
+or authentication retry. No mode implements custom signing or HTTP headers.
+
+Studio's authentication configuration is read-only. Choose through `.env` and
+restart the backend/worker that invokes Bedrock; no browser credential form,
+localStorage secret or Vite credential variable is introduced. Start each
+Python worker separately with the same explicit `uv run --env-file .env`
+prefix only when it needs these credentials. Do not forward them to the Rust
+coordinator or Vite. Test Connection uses the selected mode for availability
+metadata only and still requires the server's existing explicit live opt-in.
+Runtime invocation stays unverified until a separately authorized test.
+The existing per-invocation opt-in remains enforced for every mode.
+
+SDK-advertised bearer support is checked at the service and operation boundary.
+The tested SDK advertises it for Bedrock Runtime and Bedrock availability APIs;
+this does not establish your key's IAM permissions, region/account access or
+operation entitlement. An SDK/operation without bearer support fails explicitly
+before sending a request, rather than selecting IAM automatically. A 401/403 or
+expired key likewise never triggers an authentication-mode switch.
 
 PowerShell example using a named profile:
 

@@ -305,6 +305,9 @@ class StudioRuntime:
                     if metadata_binding is None
                     else metadata_binding.credentials_configured
                 ),
+                auth_mode=None
+                if metadata_binding is None
+                else metadata_binding.auth_mode,
                 inference_profile_configured=(
                     None
                     if metadata_binding is None
@@ -366,6 +369,7 @@ class StudioRuntime:
                 embedding_dimensions=binding.embedding_dimensions,
                 aws_region=binding.aws_region,
                 credentials_configured=binding.credentials_configured,
+                auth_mode=binding.auth_mode,
                 inference_profile_configured=binding.inference_profile_configured,
                 invocation_apis=binding.invocation_apis,
                 streaming=binding.streaming,

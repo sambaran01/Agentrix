@@ -60,102 +60,25 @@ def test_pgvector_rejects_unknown_metric_and_unbounded_query_timeout() -> None:
         )
 
 
-def test_optional_chroma_dependency_error_is_actionable(
+def test_chroma_entry_points_fail_closed_without_importing_chromadb(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_import_module = importlib.import_module
 
-    def import_or_raise(name: str, package: str | None = None):
+    def reject_chromadb(name: str, package: str | None = None):
         if name == "chromadb":
-            raise ImportError
+            pytest.fail("disabled Chroma adapter must not import chromadb")
         return real_import_module(name, package)
 
-    monkeypatch.setattr(importlib, "import_module", import_or_raise)
-    with pytest.raises(OptionalVectorDependencyError, match=r"agentrix\[chroma\]"):
+    monkeypatch.setattr(importlib, "import_module", reject_chromadb)
+    with pytest.raises(
+        OptionalVectorDependencyError, match="unpatched security advisories"
+    ):
         ChromaRetriever.from_documents(
             _documents(), embedding_provider=DeterministicFakeEmbeddings()
         )
-
-
-def test_chroma_ephemeral_collection_uses_managed_vector_contract() -> None:
-    pytest.importorskip("chromadb")
-    retriever = ChromaRetriever.from_documents(
-        _documents(),
-        embedding_provider=DeterministicFakeEmbeddings(dimension=32),
-        collection_name=f"agentrix-{uuid4().hex[:24]}",
-        distance_metric="cosine",
-    )
-    try:
-        response = asyncio.run(
-            retriever.search(
-                RetrievalRequest(
-                    query="refund policy",
-                    top_k=2,
-                    metadata_filter={"kind": "policy"},
-                )
-            )
-        )
-    finally:
-        retriever.close()
-
-    assert response.documents
-    assert all(document.metadata["kind"] == "policy" for document in response.documents)
-    assert response.documents[0].raw_score is not None
-    assert response.documents[0].score_semantics == "cosine_similarity"
-    assert response.documents[0].score_higher_is_better is True
-
-
-def test_chroma_l2_exposes_raw_squared_euclidean_distance() -> None:
-    class Collection:
-        def query(self, **kwargs: object) -> dict[str, object]:
-            del kwargs
-            return {
-                "ids": [["policy-a"]],
-                "documents": [["Refund terms"]],
-                "metadatas": [[{}]],
-                "distances": [[4.0]],
-            }
-
-    retriever = ChromaRetriever(
-        Collection(),
-        embedding_provider=DeterministicFakeEmbeddings(dimension=4),
-        distance_metric="l2",
-    )
-    response = asyncio.run(retriever.search(RetrievalRequest(query="refund", top_k=1)))
-
-    assert response.documents[0].raw_score == 4.0
-    assert response.documents[0].score is None
-    assert response.documents[0].score_semantics == "squared_euclidean_distance"
-    assert response.documents[0].score_higher_is_better is False
-
-
-def test_chroma_does_not_close_a_caller_owned_client() -> None:
-    class Collection:
-        def query(self, **kwargs: object) -> dict[str, object]:
-            del kwargs
-            return {
-                "ids": [[]],
-                "documents": [[]],
-                "metadatas": [[]],
-                "distances": [[]],
-            }
-
-    class Client:
-        closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-    client = Client()
-    retriever = ChromaRetriever(
-        Collection(),
-        embedding_provider=DeterministicFakeEmbeddings(dimension=4),
-        client=client,
-    )
-
-    retriever.close()
-
-    assert client.closed is False
+    with pytest.raises(OptionalVectorDependencyError, match="qdrant or pgvector"):
+        ChromaRetriever(object(), embedding_provider=DeterministicFakeEmbeddings())
 
 
 def test_qdrant_memory_collection_preserves_cosine_score_contract() -> None:

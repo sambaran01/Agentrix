@@ -1,5 +1,31 @@
 # Agentrix roadmap
 
+## RC1 release-candidate hardening — 2026-10-28 [LOCAL BASELINE VERIFIED; RELEASE GATES OPEN]
+
+RC1 adds no provider or UI scope. It fixes coordinator Host/DNS-rebinding and
+cross-site mutation boundaries, verifies current-source workflow/approval/browser
+and packaging paths, and prepares a bounded generation-groundedness harness.
+The final optimized binary dependency closure excludes the affected RSA crate,
+but the full lockfile audit remains red. Real local semantic retrieval is
+verified; generation is pending an approved installed runtime/model. Source/data
+redistribution, reporting-contact and retention decisions remain owner gates.
+No stable-v1 approval, hosted CI, publication, commit or push is implied. See
+[RC1 acceptance](docs/RC1_RELEASE_ACCEPTANCE.md) and [release gates](docs/RELEASE_GATES.md).
+
+## Release hardening evidence — 2026-10-28
+
+M7's fourteen local approval/policy acceptance scenarios now pass, including real
+authenticated browser decision/reload, process restart/fencing and a protected
+provider-effect cohort. Real local BGE/ONNX embeddings and pgvector retrieval
+were measured twice with identical rankings; generated-answer groundedness is
+still pending because no local generation model is installed. Chroma support
+was removed; the refreshed Python lock audit is clean. The inactive SQLx MySQL
+RSA lockfile advisory remains unresolved and the full Rust audit is red.
+Historical milestone descriptions below retain their original run evidence;
+the current dispositions are in [release hardening acceptance](docs/RELEASE_HARDENING_ACCEPTANCE.md).
+Hosted CI was explicitly excluded, live AWS remains pending, and stable-v1
+release readiness is not granted.
+
 ## Multi-provider initiative [AUTHORIZED; OFFLINE ACCEPTANCE VERIFIED; LIVE ACCEPTANCE BLOCKED]
 
 This separately scoped initiative extends the existing Python managed-provider
@@ -101,7 +127,7 @@ hosted CI is unverified and production readiness is not assessed. See
 
 See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.md), and [test strategy](docs/TESTING_STRATEGY.md).
 
-## M7 — Local authorization, policy enforcement, and durable human approval [AUTHORIZED; IMPLEMENTATION IN PROGRESS]
+## M7 — Local authorization, policy enforcement, and durable human approval [TECHNICAL ACCEPTANCE PASSED LOCALLY; RELEASE GATES SEPARATE]
 
 **Goal:** Let a developer attach a deterministic versioned policy to a workflow and require authenticated local-operator approval for explicitly sensitive registered operations. The coordinator blocks protected dispatch until PostgreSQL records a valid decision bound to the exact persisted operation. Approval and every decision remain durable and auditable across process restarts.
 
@@ -111,7 +137,7 @@ See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.
 
 **Acceptance criteria:** (1) Legacy no-policy workflows retain existing behavior. (2) Invalid/unknown policy fails closed; configured rules deterministically allow, deny, or wait for approval. (3) Unapproved, rejected, expired, stale, changed-input, cancelled, or stale-fence operations never invoke protected handlers. (4) Authenticated operator decisions use an explicitly provisioned credential, reject missing/invalid/forged identities, and are atomic/idempotent under duplicate and conflicting submissions. (5) PostgreSQL preserves request and decision history across coordinator/worker restarts; duplicate decisions do not duplicate provider effects. (6) Approval is revalidated at authoritative dispatch/start boundaries without weakening M6 leases, fencing, idempotency, or ambiguous-effect recovery. (7) Required API, frontend, Python, security-negative, real-process/browser, M6 recovery regression, and full language-specific checks pass with exact counts. (8) `docs/M7_APPROVAL_ACCEPTANCE.md` reports test/process evidence and separately states release security, hosted CI, and production readiness.
 
-**Separate gates:** M7 technical acceptance requires all mandatory local evidence. Release-security approval remains blocked until the Chroma advisories are remediated or risk acceptance is explicitly authorized. Hosted CI requires verified hosted runs. Production readiness requires a separate operational/security assessment.
+**Current evidence:** All fourteen local scenarios passed; see [M7 release acceptance](docs/RELEASE_M7_ACCEPTANCE.md) and the dated addendum in [M7 approval acceptance](docs/M7_APPROVAL_ACCEPTANCE.md). Release-security approval remains separate: Chroma was removed, but the inactive Rust RSA lockfile advisory is unresolved. Hosted CI was excluded from this initiative and remains unverified. Production readiness requires a separate operational/security assessment.
 
 ## M8 — Live integration, end-to-end verification, and release hardening [AUTHORIZED; TECHNICAL ACCEPTANCE IN PROGRESS]
 
@@ -123,9 +149,18 @@ See [detailed M1 tasks](docs/M1_IMPLEMENTATION_PLAN.md), [demo acceptance](DEMO.
 
 **Acceptance:** Every requested capability is either verified with reproducible evidence or explicitly classified blocked with the observed reason. Fixtures, mocks, simulated failures, and live measurements remain distinct. Disposable service ownership and shutdown are verified. M7 is unchanged. `docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md` records exact revision/worktree state, topology, commands/results, metrics, security findings, blockers and reproduction steps. Roadmap completion requires that report and all feasible local gates to be verified; external/paid gates remain separate.
 
-**Current gates:** Local Rust workspace tests, Clippy/build/format, the safe non-Chroma Python optional profile, provider contracts, Python/Rust/PostgreSQL process integration, pgvector plumbing, isolated Redis lifecycle acceptance, and frontend typecheck/lint/tests/build pass. Browser acceptance verified Simulation Lab SDK-artifact agreement, persisted remote Rust-worker execution/debugging, and strict replay comparison. Frontend serial test execution passes 233/233. OpenAI live calls and semantic embeddings are blocked by absent credentials; Ollama and Qdrant servers/models are unavailable. Fixed-vector and in-memory results remain fixture/plumbing evidence. `uv audit --locked` still fails on unresolved ChromaDB advisories, and hosted CI is unverified. M8 remains in progress and is not release-ready. See [M8 implementation and verification plan](docs/superpowers/plans/2026-10-27-m8-live-integration.md) and [M8 live integration acceptance](docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md).
+**Current gates:** Release hardening reran local Rust/Python/frontend checks,
+real coordinator/worker integration, M7 browser acceptance and packaging. It
+also measured actual local semantic embeddings and pgvector retrieval twice;
+these are distinct from the earlier fixed-vector and in-memory fixtures.
+Generation-groundedness and unavailable live providers remain pending; no
+live AWS request was authorized. Python audit is now clean after Chroma removal,
+but the inactive Rust RSA lockfile audit remains red. Hosted CI is unverified.
+M8 is not release-ready. See [current release hardening acceptance](docs/RELEASE_HARDENING_ACCEPTANCE.md),
+[M8 implementation and verification plan](docs/superpowers/plans/2026-10-27-m8-live-integration.md)
+and the historical [M8 live integration acceptance](docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md).
 
-## M9 — AWS Bedrock provider and integration acceptance [AUTHORIZED; IMPLEMENTATION AND MOCK VERIFICATION PASSED; FULL-STACK/LIVE ACCEPTANCE OPEN]
+## M9 — AWS Bedrock provider and integration acceptance [AUTHORIZED; LOCAL-STACK AND MOCK ACCEPTANCE VERIFIED; LIVE AWS PENDING]
 
 **Goal:** Add a capability-aware Bedrock provider through the existing managed
 model contracts, with tested Converse/ConverseStream paths, explicit
@@ -137,16 +172,43 @@ recording/replay coverage.
   endpoint URLs for SDK-owned clients.
 - [x] Verify deterministic provider, embedding, error, recording/replay, Studio
   contract, and credential-redaction behavior using mocked clients.
-- [ ] Verify the complete coordinator/worker/database stack and Studio browser
+- [x] Verify the complete coordinator/worker/database stack and Studio browser
   API against disposable local infrastructure.
 - [ ] Run bounded live AWS identity/model acceptance after explicit operator
   authorization; no account identity or model call has been made in this run.
 
-M9 implementation is locally testable, but the milestone remains open: local
-PostgreSQL initialization and loopback browser access were blocked in this
-environment, the optional boto3/Qdrant/pgvector runtime dependencies are not
-installed, and the Bedrock credentials detected locally have not been used.
+M9 local stack acceptance now includes real coordinator, Rust/Python workers,
+PostgreSQL/pgvector, Redis restart/security checks, and persisted browser/debugger
+evidence using approved local execution. Optional SDK dependencies are installed.
+The milestone remains open for live AWS acceptance: the user explicitly chose to
+keep the prepared bounded Bedrock smoke test pending; no AWS call has been made.
 See [Bedrock architecture](docs/BEDROCK_ARCHITECTURE.md),
 [configuration](docs/BEDROCK_CONFIGURATION.md), and the current
 [acceptance report](docs/BEDROCK_ACCEPTANCE.md). M8 remains defined and in
 progress above; this separate Bedrock scope does not change M7 semantics.
+
+
+## M10 Campaign A — Security, correctness and chaos [BOUNDED LOCAL EVIDENCE VERIFIED; EXPLICIT GAPS]
+
+The authorized adversarial campaign added seeded state/concurrency, API,
+recording/replay, provider-wire fault and Studio security tests. Fresh local
+Python/Rust/frontend, real M7/browser, PG restart and Redis/process fault runs
+passed. Windows symlink acceptance is blocked; finite test coverage is not a
+security certification. See [Campaign A acceptance](docs/M10_CAMPAIGN_A_ACCEPTANCE.md)
+for exact status, failed setup attempts and remaining NOT TESTED cases. The
+inactive RSA lockfile advisory and RC1 publication/generation/owner decisions
+remain open. No unrelated future M10 campaign is marked complete.
+
+## M10 Campaign B — Performance, concurrency and endurance [BOUNDED LOCAL EVIDENCE VERIFIED; EXPLICIT LIMITS]
+
+The local campaign completed concurrency trials through C100, stopped further
+escalation at the configured latency threshold, and passed 10-minute/30-minute
+soaks, controlled process/Redis/PostgreSQL recovery, real Studio/browser probes
+and final Python/Rust/frontend regression. C50 met the short-run ladder latency
+rule; sustained evidence is the separately measured C5 30-minute mix, not a
+production capacity promise. Matched worker-slot tuning improved the measured
+rate; no product durability, M7, logging, cache or SQL semantics were weakened.
+See [Campaign B acceptance](docs/M10_CAMPAIGN_B_ACCEPTANCE.md) for exact counts,
+artifact hashes, hardware limits, initial failed runs and untested scenarios.
+Existing RC1 security/publication/live-generation gates remain open. No cloud,
+hosted CI, commit or push was performed by this campaign.

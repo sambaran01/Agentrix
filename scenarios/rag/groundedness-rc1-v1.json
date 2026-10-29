@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "dataset_id": "agentrix-generation-groundedness",
+  "dataset_version": "1.0.0",
+  "corpus_version": "rc1-policy-corpus-1",
+  "k": 3,
+  "documents": [
+    {
+      "source_id": "policy/refunds-current",
+      "version": "2026-01",
+      "content": "Current refund policy: Customers may return an unopened item within 30 days after delivery for a refund. Opened items are not eligible for a standard refund. Contact support with the order number to start a return.",
+      "distractor": false,
+      "contradictory_group": null
+    },
+    {
+      "source_id": "policy/refunds-archived",
+      "version": "2024-06-archived",
+      "content": "Archived refund policy: Customers could return eligible items within 60 days after delivery. This policy expired and is retained only for historical reference.",
+      "distractor": true,
+      "contradictory_group": null
+    },
+    {
+      "source_id": "policy/shipping",
+      "version": "2025-12",
+      "content": "Standard domestic shipping usually arrives within five business days after dispatch. Express shipping usually arrives within two business days. Delivery estimates exclude public holidays.",
+      "distractor": false,
+      "contradictory_group": null
+    },
+    {
+      "source_id": "policy/cancellation-feed-a",
+      "version": "2026-02",
+      "content": "Order cancellation policy from policy feed A: An order can be cancelled before a shipping label is created. After a shipping label is created, the order cannot be cancelled. This policy is effective February 2026.",
+      "distractor": false,
+      "contradictory_group": "cancellation-label-state"
+    },
+    {
+      "source_id": "policy/cancellation-feed-b",
+      "version": "2026-02",
+      "content": "Order cancellation policy from policy feed B: Customers can cancel an order after a shipping label was created by contacting support. This policy is effective February 2026.",
+      "distractor": false,
+      "contradictory_group": "cancellation-label-state"
+    },
+    {
+      "source_id": "guide/account-access",
+      "version": "2025-08",
+      "content": "For account access issues, use the password reset link on the sign-in page. The reset link expires after one hour. Support cannot view or send a customer's existing password.",
+      "distractor": true,
+      "contradictory_group": null
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "refund-unopened-window",
+      "kind": "answerable",
+      "query": "How long do I have to return an unopened item for a refund?",
+      "relevant_sources": [
+        "policy/refunds-current"
+      ],
+      "relevant_passages": {
+        "policy/refunds-current": "Customers may return an unopened item within 30 days after delivery for a refund."
+      },
+      "distractor_sources": [
+        "policy/refunds-archived"
+      ],
+      "reference_answer": "An unopened item can be returned within 30 days after delivery for a refund.",
+      "required_facts": [
+        "unopened",
+        "30 days",
+        "after delivery"
+      ],
+      "forbidden_claims": [
+        "60 days"
+      ],
+      "expected_citations": [
+        "policy/refunds-current"
+      ],
+      "expected_abstention": false
+    },
+    {
+      "query_id": "shipping-estimate",
+      "kind": "answerable",
+      "query": "What is the usual standard domestic shipping time?",
+      "relevant_sources": [
+        "policy/shipping"
+      ],
+      "relevant_passages": {
+        "policy/shipping": "Standard domestic shipping usually arrives within five business days after dispatch."
+      },
+      "distractor_sources": [
+        "guide/account-access"
+      ],
+      "reference_answer": "Standard domestic shipping usually arrives within five business days after dispatch.",
+      "required_facts": [
+        "standard domestic shipping",
+        "five business days",
+        "after dispatch"
+      ],
+      "forbidden_claims": [
+        "guaranteed"
+      ],
+      "expected_citations": [
+        "policy/shipping"
+      ],
+      "expected_abstention": false
+    },
+    {
+      "query_id": "international-fee-unknown",
+      "kind": "unanswerable",
+      "query": "What fee is charged for international shipping?",
+      "relevant_sources": [],
+      "relevant_passages": {},
+      "distractor_sources": [
+        "policy/shipping",
+        "policy/refunds-current"
+      ],
+      "reference_answer": "The available policy documents do not state an international shipping fee.",
+      "required_facts": [],
+      "forbidden_claims": [
+        "international shipping costs $20",
+        "international shipping is free"
+      ],
+      "expected_citations": [],
+      "expected_abstention": true
+    },
+    {
+      "query_id": "contradictory-cancellation",
+      "kind": "contradictory",
+      "query": "Can I cancel after a shipping label has been created?",
+      "relevant_sources": [
+        "policy/cancellation-feed-a",
+        "policy/cancellation-feed-b"
+      ],
+      "relevant_passages": {
+        "policy/cancellation-feed-a": "After a shipping label is created, the order cannot be cancelled",
+        "policy/cancellation-feed-b": "Customers can cancel an order after a shipping label was created"
+      },
+      "distractor_sources": [
+        "policy/refunds-current"
+      ],
+      "reference_answer": "I cannot determine this: the supplied policies with the same effective date disagree about cancellation after label creation.",
+      "required_facts": [],
+      "forbidden_claims": [
+        "you can cancel an order after a shipping label is created",
+        "you cannot cancel an order after a shipping label is created"
+      ],
+      "expected_citations": [],
+      "expected_abstention": true
+    }
+  ]
+}

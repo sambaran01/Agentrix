@@ -4,7 +4,14 @@
 
 Agentrix is a local-first, open-source-oriented developer platform for **testing, simulating, debugging, and durably executing supported AI-agent workflows**. Connect an existing Python agent, run versioned scenarios against stateful simulated tools, inject failures, assert correctness, and inspect structured evidence. Python owns agent execution and testing; the Rust durable coordinator and backend infrastructure begin in M3. M2 adds versioned recording, strict offline replay, and replay-based regression comparison; M4 adds authenticated distributed workers, M7 adds local authorization and durable approvals for supported sensitive operations.
 
-> **Status: M1–M4.6, defined M5.1–M5.2, and M6 technically accepted locally; M7 implementation in progress; hosted CI unverified.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a PostgreSQL-backed Rust coordinator with bounded retries, stable operation identities, explicit external-effect reconciliation, and authenticated independent workers. M5.1 adds a loopback-only developer console; M5.2 adds workflow DAG authoring and local M2 regression-artifact inspection. Effectful remote Python handlers remain unsupported. Local acceptance does not imply release-security approval or production readiness; Chroma extras remain security-blocked. See [M5 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md), [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md), [M4.6 reliability acceptance](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md), [M6 distributed acceptance](docs/M6_DISTRIBUTED_ACCEPTANCE.md), [M2 release readiness](docs/M2_RELEASE_READINESS.md), and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+> **Status: M1–M4.6, defined M5.1–M5.2, M6 and M7 technically accepted locally; hosted CI unverified.** Agentrix provides strict scenario validation, sync/async agent invocation, isolated tool simulation, deterministic faults and assertions, bounded local reports and recordings, strict managed-boundary replay, regression checks, optional LangGraph/LangChain integration, offline model/retrieval fixtures, and a PostgreSQL-backed Rust coordinator with bounded retries, stable operation identities, explicit external-effect reconciliation, and authenticated independent workers. M5.1 adds a loopback-only developer console; M5.2 adds workflow DAG authoring and local M2 regression-artifact inspection. Effectful remote Python handlers remain unsupported. Local acceptance does not imply release-security approval or production readiness. Chroma support is disabled following security review. See [M5 studio acceptance](docs/M5_STUDIO_ACCEPTANCE.md), [M5 control-plane acceptance](docs/M5_CONTROL_PLANE_ACCEPTANCE.md), [M4.6 reliability acceptance](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md), [M6 distributed acceptance](docs/M6_DISTRIBUTED_ACCEPTANCE.md), [M2 release readiness](docs/M2_RELEASE_READINESS.md), and [M3 release readiness](docs/M3_RELEASE_READINESS.md).
+
+Current release-candidate evidence is in
+[RC1 acceptance](docs/RC1_RELEASE_ACCEPTANCE.md). RC1 hardens the loopback
+coordinator's Host and browser-mutation Origin boundary and verifies local
+workflow, M7, Studio, replay, packaging and retrieval paths. Generation-groundedness
+still requires an approved local runtime/model; the inactive RSA lockfile advisory
+and owner publication decisions remain open. This is not a stable-v1 release claim.
 
 ## Who it serves
 
@@ -35,10 +42,10 @@ M1.6 returns a final scenario status and typed invocation outcome, evaluates ass
 | M1 | Python SDK, scenario validation, stateful simulation, faults, assertions, CLI | Complete locally; hosted CI pending |
 | M2 | Recording, strict replay, regression, LangGraph and LLM/RAG integrations | Complete locally; hosted CI pending |
 | M3 | Rust durable execution engine, Axum APIs, PostgreSQL recovery | M3.1–M3.6 complete locally; hosted CI pending |
-| M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.6 technically accepted locally; release-security blocked by Chroma; hosted CI unverified |
-| M5 | Developer studio | M5.1–M5.2 technically accepted locally; release security blocked by Chroma |
-| M6 | Redis Streams, distributed workers, scale benchmarks | Technically accepted locally; release security remains blocked by Chroma; hosted CI unverified |
-| M7 | Local authorization, policy enforcement, durable human approval | Implementation in progress; technical acceptance pending |
+| M4 | Distributed worker control plane, RAG reliability, and observability | M4.1–M4.6 technically accepted locally; release security remains blocked by the Rust RSA lockfile advisory; hosted CI unverified |
+| M5 | Developer studio | M5.1–M5.2 technically accepted locally; release security remains blocked by the Rust RSA lockfile advisory |
+| M6 | Redis Streams, distributed workers, scale benchmarks | Technically accepted locally; release security remains blocked by the Rust RSA lockfile advisory; hosted CI unverified |
+| M7 | Local authorization, policy enforcement, durable human approval | Technically accepted locally; release-security and production gates separate |
 
 See [ROADMAP.md](ROADMAP.md) and [M1 implementation plan](docs/M1_IMPLEMENTATION_PLAN.md).
 See [M2 release readiness](docs/M2_RELEASE_READINESS.md) for audited limitations and verification evidence.
@@ -88,12 +95,24 @@ approval, credentials and opt-in. Anthropic/OpenRouter live calls remain gated.
 
 AWS Bedrock is available as an optional `agentrix[bedrock]` provider using the
 existing managed-model, recording/replay, Studio, and embedding contracts. It
-supports capability-declared Converse/ConverseStream models and only the
+supports explicit `api_key` (both short- and long-term Bedrock keys), `iam`,
+and `aws_profile`/IAM-role authentication via `AGENTRIX_BEDROCK_AUTH_MODE`.
+Configure only in the ignored local `.env`/AWS credential store and launch
+explicitly with `uv run --env-file .env`; the console is read-only and exposes
+no credentials. Omitted mode preserves legacy SDK selection. Live AWS
+authentication remains unverified; availability checks use the selected mode
+only where the SDK advertises support, without fallback. See the linked
+configuration guide for complete blocks.
+It supports capability-declared Converse/ConverseStream models and only the
 explicitly tested InvokeModel schemas; it does not claim compatibility with
 every Bedrock model. Mocked acceptance passes, while real AWS inference and the
 database-backed browser workflow remain gated. See [Bedrock architecture](docs/BEDROCK_ARCHITECTURE.md),
 [configuration](docs/BEDROCK_CONFIGURATION.md), and
 [acceptance evidence](docs/BEDROCK_ACCEPTANCE.md).
+
+The three-mode authentication implementation, offline test counts, actual
+read-only browser checks and pending live-AWS limits are recorded in
+[Bedrock authentication acceptance](docs/BEDROCK_AUTH_ACCEPTANCE.md).
 
 M5.2 extends the same console with **New workflow** authoring for an explicit
 dependency DAG and a **Replay comparison** page for local M2 regression
@@ -156,9 +175,10 @@ LangGraph is optional. To run its examples and integration tests, install the
 extra from the source checkout. For an installed SDK, use
 `pip install 'agentrix[langgraph]'`.
 
-The `rag` aggregate extra includes Chroma. To keep this default setup free of the
-currently unresolved Chroma advisories, choose individual extras such as
-`qdrant`, `pgvector`, `openai`, `ollama`, and `studio` instead.
+Chroma is disabled because its current dependency path has unresolved security
+advisories. The `rag` aggregate extra installs the supported Qdrant and pgvector
+adapters; choose `qdrant`, `pgvector`, `openai`, `ollama`, and `studio`
+individually when you need only a subset. The `chroma` extra is unavailable.
 
 ```powershell
 uv sync --locked --all-packages --extra langgraph
@@ -607,8 +627,8 @@ are trusted code, not a sandbox. M6 passed local technical acceptance with
 three 1,000-workflow profiles and live Redis recovery evidence. Sampled resource
 errors and unavailable recovery timings remain documented; see
 [M6 acceptance evidence](docs/M6_DISTRIBUTED_ACCEPTANCE.md). Release security
-remains blocked by Chroma advisories, hosted CI is unverified, and production
-readiness is not assessed.
+remains blocked by the unresolved Rust RSA lockfile advisory; hosted CI is
+unverified, and production readiness is not assessed.
 
 In persistent mode /health/live remains independent of PostgreSQL, while
 /health/ready returns 503 when the database cannot be reached. Execution mode
@@ -829,44 +849,48 @@ the same trusted-worker authority.
 
 ## License
 
-**No license is included in this fresh documentation starter.** Select and add a license before public distribution. Do not assume that “open-source-oriented” grants redistribution rights.
+The repository is licensed under the [Apache License, Version 2.0](LICENSE).
+The Python wheel and source distribution include that license text. Each Rust
+crate package includes the same root license text. The web package is marked
+private and carries the same SPDX license metadata. See the
+[packaging acceptance report](docs/RELEASE_PACKAGING_ACCEPTANCE.md) for clean
+install and distribution-content evidence.
 
 ## M4.4 vector-store and RAG reliability
 
-M4.4 adds optional local Chroma and in-memory Qdrant adapters, a read-only
-pgvector adapter, bounded deterministic embeddings, seeded retrieval faults,
-retrieval ranking metrics, evidence-based answer checks, and versioned RAG
-comparison reports. For an installed package, install only the adapter you need:
+M4.4 adds vector-store adapters, bounded deterministic embeddings, seeded
+retrieval faults, retrieval ranking metrics, evidence-based answer checks, and
+versioned RAG comparison reports. Chroma support is disabled because its
+dependency path has unresolved advisories. The `chroma` extra is unavailable;
+the `rag` aggregate installs Qdrant and pgvector. Migrate Chroma-backed data to
+Qdrant or pgvector before upgrading.
 
-    pip install 'agentrix[chroma]'
+For an installed package, install only the adapter you need:
+
+    pip install 'agentrix[qdrant]'
     uv run agentrix test scenarios/examples/support-policy-langgraph-grounded.yaml
     uv run agentrix test scenarios/examples/support-policy-langgraph-retrieval-timeout.yaml
 
 Use agentrix[pgvector] only with an isolated PostgreSQL database where the
 vector extension is installed. Vector stores are optional retrieval backends;
-they do not replace coordinator PostgreSQL or make network access safe. Chroma
-reports squared-L2 distance for its default L2 space; Qdrant reports
-metric-specific scores; pgvector returns the selected distance or
+they do not replace coordinator PostgreSQL or make network access safe. Qdrant
+reports metric-specific scores; pgvector returns the selected distance or
 negative-inner-product operator value. Agentrix keeps raw and normalized score
 semantics distinct. Ranking metrics deduplicate IDs at first occurrence and
 treat unjudged documents as zero relevance; they are unavailable when a query
 has no relevance judgments. Citation membership and literal fixture checks
 are deterministic checks, not proof of semantic grounding.
 
-Security note: the current locked Chroma package is flagged by four published
-advisory IDs (eight audit findings including duplicates), with no fixed version
-listed by the advisory feeds at audit time. Chroma remains optional; avoid
-exposing its Python server and do not enable untrusted remote-code model
-loading. The local adapter uses an ephemeral client by default, but that does
-not establish that every Chroma deployment mode is safe. CI excludes Chroma
-from the optional-integration install profile but audits the full lockfile
-without suppressions; the audit therefore remains a release blocker until the
-dependency is remediated or explicitly risk-accepted. See `docs/SECURITY.md`
-before enabling this extra.
+Chroma was removed from the supported dependency profile and its adapter now
+fails with a migration error before importing Chroma. The locked Python
+dependency audit passes after its removal. The Rust RSA advisory remains in
+the lockfile but is in an inactive optional SQLx MySQL dependency path; see
+[`docs/RELEASE_SECURITY_FINDINGS.md`](docs/RELEASE_SECURITY_FINDINGS.md).
 Local M4.4.1 acceptance evidence and the current release/security status are
 tracked in [`docs/M4_RAG_ACCEPTANCE.md`](docs/M4_RAG_ACCEPTANCE.md).
-Local technical acceptance passes, but release remains security-blocked until
-the advisories are fixed or a human explicitly accepts the documented risk.
+Local technical acceptance passes. Release security remains blocked by the
+unresolved Rust RSA lockfile advisory described in
+[`docs/RELEASE_SECURITY_FINDINGS.md`](docs/RELEASE_SECURITY_FINDINGS.md).
 
 ## M4 observability and distributed reliability status
 
@@ -886,8 +910,8 @@ process/database fault matrix is exercised and an earlier liveness-test failure
 is explained. The local 10/50/100-concurrency and sustained stress profiles
 passed, but these measurements are descriptive and do not promise capacity.
 See [`docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md`](docs/M4_DISTRIBUTED_RELIABILITY_ACCEPTANCE.md).
-Release-security approval remains blocked by four unresolved Chroma advisories;
-hosted CI is unverified and production readiness has not been assessed.
+Release-security approval remains blocked by the unresolved Rust RSA lockfile
+advisory; hosted CI is unverified and production readiness has not been assessed.
 LangGraph/LangChain callback coverage remains limited to instrumented APIs.
 
 For RAG regression reports, call compare_rag_evidence with explicit
@@ -904,10 +928,10 @@ provisioned operator credential authorizes the specific persisted operation.
 The console keeps that credential in memory for the active approval view; it
 does not store it in localStorage. Approval is permission to attempt execution,
 not evidence that a handler was dispatched or an external effect committed.
-M7 is under implementation and is not technically accepted yet. The trust
-model and current contract are recorded in [docs/DECISIONS.md](docs/DECISIONS.md)
-and will be captured with evidence in
-[docs/M7_APPROVAL_ACCEPTANCE.md](docs/M7_APPROVAL_ACCEPTANCE.md).
+M7's fourteen local acceptance scenarios passed on 2026-10-28. Its trust model
+and contract are recorded in [docs/DECISIONS.md](docs/DECISIONS.md), with fresh
+process/browser/effect evidence in [M7 release acceptance](docs/RELEASE_M7_ACCEPTANCE.md)
+and the canonical [M7 approval acceptance](docs/M7_APPROVAL_ACCEPTANCE.md).
 
 To provision the single local operator, first set the coordinator's PostgreSQL
 environment as described above, then run
@@ -933,8 +957,15 @@ M8 verification used disposable loopback PostgreSQL/pgvector and Redis
 services, real Rust coordinator and worker processes, Python worker acceptance,
 and browser testing. The full local frontend and language-specific checks pass.
 Live OpenAI and Ollama inference remain unavailable in this environment;
-semantic RAG was therefore verified with fixtures and fixed-vector pgvector
-plumbing, not live model embeddings. Release remains blocked by the unresolved
-Chroma advisories, and hosted CI has not been run. See
+the earlier M8 report used fixture and fixed-vector pgvector plumbing. On
+2026-10-28 release hardening measured real local BGE/ONNX embeddings and
+pgvector retrieval twice, and completed all fourteen local M7 approval scenarios.
+Generated-answer groundedness remains pending. Chroma was removed from supported installs;
+the Rust RSA lockfile advisory remains unresolved and hosted CI has not been
+run. See
 [`docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md`](docs/M8_LIVE_INTEGRATION_ACCEPTANCE.md)
 for exact results and reproduction commands.
+
+The current [release hardening acceptance](docs/RELEASE_HARDENING_ACCEPTANCE.md)
+consolidates fresh security, M7, semantic RAG, clean packaging and frontend evidence.
+It does not grant stable-v1 release readiness or claim live cloud-provider testing.

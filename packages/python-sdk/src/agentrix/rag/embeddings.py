@@ -186,6 +186,7 @@ def configured_embedding_provider(config: Mapping[str, str]) -> EmbeddingProvide
             dimension=dimension,
             region_name=config.get("AGENTRIX_BEDROCK_REGION"),
             profile_name=config.get("AGENTRIX_BEDROCK_PROFILE"),
+            auth_mode=config.get("AGENTRIX_BEDROCK_AUTH_MODE"),
         )
     from agentrix.integrations.ollama_embeddings import OllamaEmbeddings
 

@@ -1,6 +1,6 @@
 # M7 — Local Authorization, Policy Enforcement & Durable Human Approval
 
-**Status:** Implementation is complete pending the authenticated real-browser approval/reconnect scenario. M7 technical acceptance is not yet granted. Release-security approval, hosted CI, and production readiness are separate gates.
+**Status (2026-10-28):** M7 technical acceptance passed locally after the authenticated real-browser approval/reconnect scenario. See the dated addendum below and [release M7 acceptance](RELEASE_M7_ACCEPTANCE.md). Release-security approval, hosted CI, and production readiness are separate gates. Historical evidence and pending status below reflect the earlier 2026-10-26 review.
 
 ## Threat model and local operator identity
 
@@ -62,6 +62,14 @@ The feature is local and single-operator only. It does not sandbox trusted handl
 - **Hosted CI:** unverified until actual hosted runs pass.
 - **Production readiness:** not assessed; requires a separate operational and security review.
 
-## Technical acceptance
+## Technical acceptance at the 2026-10-26 review
 
 **Pending.** Mandatory backend, provider-effect, real-process restart, security-negative, and local regression evidence is green. The remaining gate is authenticated browser inspection/decision/history and reconnect against persisted approval data after the local operator provisions a credential. The console is live and coordinator-ready, but the approval authority is intentionally unconfigured. No M8 work is included.
+
+## 2026-10-28 release acceptance addendum
+
+The authenticated browser gate is now verified. A disposable local PostgreSQL 18.6/pgvector and Redis stack ran a coordinator, Rust worker, Python worker, Studio API, and Vite UI on loopback. The operator credential was provisioned through the existing CLI and kept only in process memory. The live API harness passed pending/no-attempt, authorized decision, rejection, missing/invalid/forged authority, duplicate/conflicting decision, audit, and sensitive-marker checks. An isolated real Edge browser approved a pending Python step, observed handler start/completion and audit history, then reloaded and reauthenticated to recover the persisted `APPROVED` state. Windows CUA activation timed out, so installed Playwright controlled an isolated Edge profile; no user browser profile was accessed.
+
+Fresh real-process tests passed **4/4**, including pending approval across coordinator/worker restart and stale worker-generation fencing. A fresh protected provider cohort passed with **10 approved/completed workflows, 11 provider invocations, 10 committed effects, zero duplicate committed effects, one lost acknowledgement, and one idempotent replay after coordinator restart**. All starts had matching approved authorization receipts; negative approval cases caused no additional provider calls. The M7-owned process logs had no match for the generated secret marker or versioned credential prefix. The full 14-scenario matrix, exact commands, IDs, topology, and limitations are in [release M7 acceptance](RELEASE_M7_ACCEPTANCE.md). M7 technical acceptance is **passed locally**.
+
+The earlier Chroma audit finding above is historical. The current locked Python audit resolved 100 packages, audited 98, and found zero known vulnerabilities after Chroma removal. The refreshed Cargo audit still reports the inactive optional SQLx MySQL `rsa 0.9.10` advisory `RUSTSEC-2023-0071`; the active tree has no RSA. No advisory was suppressed. The separate release-security gate remains open for the consolidated disposition. Hosted CI and production readiness remain unverified.

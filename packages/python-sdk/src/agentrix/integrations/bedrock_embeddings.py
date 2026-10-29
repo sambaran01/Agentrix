@@ -7,6 +7,13 @@ import json
 from collections.abc import Sequence
 from typing import Any, Literal, cast
 
+from agentrix.managed.bedrock_auth import (
+    create_session,
+    resolve_auth_mode,
+    signature_options,
+    validate_sdk_auth,
+)
+from agentrix.managed.errors import ProviderConfigurationError
 from agentrix.rag.embeddings import (
     MAX_EMBEDDING_RESPONSE_BYTES,
     EmbeddingContractError,
@@ -44,6 +51,7 @@ class BedrockEmbeddings(RemoteEmbeddings):
         dimension: int = 1024,
         region_name: str | None = None,
         profile_name: str | None = None,
+        auth_mode: str | None = None,
         timeout: float = 30.0,
         max_retries: int = 0,
         client: object | None = None,
@@ -77,6 +85,7 @@ class BedrockEmbeddings(RemoteEmbeddings):
             raise EmbeddingContractError("max_retries must be from 0 through 5")
         self._region_name = region_name
         self._profile_name = profile_name
+        self._auth_mode = resolve_auth_mode(auth_mode)
         self._max_retries = max_retries
         self._client: Any = client
         self._owns_client = client is None
@@ -99,6 +108,8 @@ class BedrockEmbeddings(RemoteEmbeddings):
 
     def _embed_one(self, text: str) -> tuple[float, ...]:
         client = self._get_client()
+        if hasattr(client, "meta"):
+            validate_sdk_auth(client, self._auth_mode, "invoke_model")
         try:
             response = cast(Any, client).invoke_model(
                 modelId=self.model_id,
@@ -158,9 +169,11 @@ class BedrockEmbeddings(RemoteEmbeddings):
         except ImportError:
             raise BedrockEmbeddingDependencyError() from None
         try:
-            session = cast(Any, boto3).Session(
-                profile_name=self._profile_name,
-                region_name=self._region_name,
+            session = create_session(
+                boto3,
+                self._auth_mode,
+                profile=self._profile_name,
+                region=self._region_name,
             )
             config = cast(Any, config_module).Config(
                 connect_timeout=self._timeout,
@@ -170,8 +183,17 @@ class BedrockEmbeddings(RemoteEmbeddings):
                     "mode": "standard",
                     "total_max_attempts": self._max_retries + 1,
                 },
+                **signature_options(self._auth_mode),
             )
             self._client = session.client("bedrock-runtime", config=config)
+            try:
+                validate_sdk_auth(self._client, self._auth_mode)
+            except ProviderConfigurationError:
+                self._client.close()
+                self._client = None
+                raise
+        except ProviderConfigurationError:
+            raise
         except Exception:
             raise EmbeddingProviderError("provider_error") from None
         return self._client
@@ -213,6 +235,8 @@ def _bedrock_embedding_error(error: Exception) -> EmbeddingProviderError:
         in {
             "AccessDeniedException",
             "ExpiredTokenException",
+            "ExpiredToken",
+            "InvalidBearerTokenException",
             "IncompleteSignatureException",
             "InvalidAccessKeyId",
             "InvalidClientTokenId",

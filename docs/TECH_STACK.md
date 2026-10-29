@@ -34,7 +34,7 @@
 | React Flow | Not selected | Deferred | Workflow DAG visualization remains later M5 scope |
 | Redis Streams | Worker notifications/coordination | M6 | Horizontal scaling; never source of truth |
 | Docker Compose | Local multi-service setup | M3+ | Reproducible integration environment |
-| Chroma / Qdrant / pgvector | Optional managed retrieval adapters | M4.4 | Local Chroma, in-memory Qdrant, read-only pgvector; not coordinator storage |
+| Qdrant / pgvector | Optional managed retrieval adapters | M4.4 | In-memory Qdrant, read-only pgvector; not coordinator storage; Chroma support removed during release hardening |
 | GitHub Actions | CI | M1 | Automated verification |
 
 ## Deliberately deferred
@@ -46,11 +46,13 @@ Core Python `agentrix` imports no optional agent framework or HTTP client. Use e
 ## Decisions to revisit
 Consider tonic/Prost only if measured worker-protocol requirements justify RPC; object storage for large traces; dashboard deployment mode. Record implementation decisions without changing the defined system boundaries.
 ## M4.4 optional retrieval dependencies
-The chroma extra contains the local Chroma client; qdrant contains the
-Qdrant client and supports its in-memory local mode; pgvector contains asyncpg
-for the read-only adapter and requires a caller-provisioned PostgreSQL vector
-extension. The rag extra contains the local fixture/evaluation surface and
-does not require a cloud model or vector service. None is a core dependency,
+The qdrant extra contains the Qdrant client and supports its in-memory local
+mode; pgvector contains psycopg and the pgvector Python client for the read-only
+adapter and requires a caller-provisioned PostgreSQL vector extension. The rag
+extra aggregates these two integrations. Chroma support and its extra were
+removed because no patched dependency was available; the compatibility class
+fails closed with migration guidance. See ADR-045 and
+[security findings](RELEASE_SECURITY_FINDINGS.md). None is a core dependency,
 and none replaces the Rust coordinator database.
 
 ## M4.5 observability status

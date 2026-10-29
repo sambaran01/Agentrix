@@ -20,6 +20,8 @@ pub enum ApiError {
     Internal,
     #[error("invalid request")]
     BadRequest,
+    #[error("browser origin is not permitted")]
+    LocalOriginNotAllowed,
     #[error("persistence error")]
     Persistence(PersistenceError),
     #[error("worker registry operation failed")]
@@ -44,6 +46,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let unauthorized = matches!(&self, Self::OperatorUnauthorized);
         let (status, code, message) = match self {
+            Self::LocalOriginNotAllowed => (
+                StatusCode::FORBIDDEN,
+                "origin_not_allowed",
+                "A permitted local browser origin is required.",
+            ),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,
                 "not_found",

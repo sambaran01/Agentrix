@@ -1,0 +1,53 @@
+{
+  "regression_schema_version": 1,
+  "artifact_id": "5b4d6269-c52a-4918-b7e6-d8e745407868",
+  "result": {
+    "regression_id": "5b4d6269-c52a-4918-b7e6-d8e745407868",
+    "source_recording_id": "159cf237-c678-4f6f-8117-2be534f366e9",
+    "source_run_id": "02b8c1db-47d3-4422-a65a-8c7d12511101",
+    "replay_id": null,
+    "agent_identifier": "safe-refund",
+    "status": "UNAVAILABLE",
+    "evidence": [
+      {
+        "category": "managed_interactions",
+        "status": "UNAVAILABLE",
+        "required": true,
+        "provenance": "Strict replay evaluated recording 159cf237-c678-4f6f-8117-2be534f366e9."
+      },
+      {
+        "category": "agent_output",
+        "status": "UNAVAILABLE",
+        "required": true,
+        "provenance": "Linked run report 02b8c1db-47d3-4422-a65a-8c7d12511101 and replay unavailable output availability."
+      },
+      {
+        "category": "assertions",
+        "status": "UNAVAILABLE",
+        "required": false,
+        "provenance": "Source report 02b8c1db-47d3-4422-a65a-8c7d12511101 is historical only; strict replay does not reevaluate assertions or create new effect evidence."
+      },
+      {
+        "category": "final_state",
+        "status": "UNAVAILABLE",
+        "required": false,
+        "provenance": "Source report 02b8c1db-47d3-4422-a65a-8c7d12511101 contains source state; strict replay does not reconstruct current state."
+      }
+    ],
+    "differences": [],
+    "unavailable_evidence": [
+      "managed_interactions",
+      "agent_output",
+      "assertions",
+      "final_state"
+    ],
+    "started_at": "2026-10-27T11:26:39.912101Z",
+    "ended_at": "2026-10-27T11:26:39.917075Z",
+    "diagnostics": [
+      {
+        "code": "replay_unavailable",
+        "message": "Strict replay lacks a complete, available managed-interaction capture."
+      }
+    ]
+  }
+}

@@ -43,6 +43,7 @@ class StudioProviderBinding:
     converse: bool | None = None
     converse_stream: bool | None = None
     invoke_model: bool | None = None
+    auth_mode: Literal["legacy", "api_key", "iam", "aws_profile"] | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.provider_id, "provider ID", 64)
@@ -66,6 +67,10 @@ class StudioProviderBinding:
             raise ValueError("embedding dimensions are outside supported bounds")
         if self.aws_region is not None:
             _identifier(self.aws_region, "AWS region", 64)
+        if self.auth_mode not in (None, "legacy", "api_key", "iam", "aws_profile"):
+            raise ValueError(
+                "auth_mode must be a supported Bedrock authentication mode"
+            )
         for name in (
             "credentials_configured",
             "inference_profile_configured",
@@ -313,6 +318,7 @@ def default_bedrock_provider_binding() -> StudioProviderBinding:
         requires_live_opt_in=True,
         supports_seed=capabilities.supports_seed,
         aws_region=bedrock_region,
+        auth_mode=bedrock_provider.auth_mode,
         credentials_configured=bedrock_provider.credentials_configured,
         inference_profile_configured=inference_profile_configured,
         invocation_apis=invocation_apis,

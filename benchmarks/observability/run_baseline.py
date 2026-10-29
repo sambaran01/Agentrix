@@ -95,6 +95,8 @@ class Process:
         log_path: Path,
         secrets: tuple[str, ...],
     ) -> None:
+        import psutil
+
         self.stopped = False
         self.process = subprocess.Popen(
             command,
@@ -104,12 +106,37 @@ class Process:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        try:
+            self._created_time = psutil.Process(self.process.pid).create_time()
+        except psutil.NoSuchProcess:
+            self._created_time = None
         assert self.process.stdout is not None
         self.log = SanitizedLog(self.process.stdout, log_path, secrets)
 
     def stop(self) -> None:
         if self.stopped:
             return
+        import psutil
+
+        descendants = []
+        if self.process.poll() is None:
+            try:
+                parent = psutil.Process(self.process.pid)
+                expected = getattr(self, "_created_time", parent.create_time())
+                if expected != parent.create_time():
+                    raise RuntimeError(
+                        "benchmark process identity changed before cleanup"
+                    )
+                descendants = parent.children(recursive=True)
+            except psutil.NoSuchProcess:
+                pass
+        # Launchers can return before their interpreters; stop only captured
+        # descendant identities, never all Python/worker processes by name.
+        for child in reversed(descendants):
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -117,8 +144,17 @@ class Process:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
+        _, alive = psutil.wait_procs(descendants, timeout=8)
+        for child in alive:
+            try:
+                child.kill()
+            except psutil.NoSuchProcess:
+                pass
+        _, survivors = psutil.wait_procs(alive, timeout=5)
         self.log.close()
         self.stopped = True
+        if survivors:
+            raise RuntimeError("owned benchmark descendants survived cleanup")
 
 
 def parse_args() -> argparse.Namespace:

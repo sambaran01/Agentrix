@@ -14,16 +14,16 @@
 - [x] Implement typed Python policy configuration and regression coverage.
 - [x] Add migrations and database-gated tests.
 - [x] Run M7 real-process approval, provider-effect, restart, and stale-generation scenarios using disposable PostgreSQL.
-- [ ] Run authenticated real-browser approval, decision/history, and reconnect acceptance using a locally provisioned operator credential.
+- [x] Run authenticated real-browser approval, decision/history, and reconnect acceptance using a locally provisioned operator credential. See `docs/RELEASE_M7_ACCEPTANCE.md` for the 2026-10-28 isolated Edge evidence.
 - [x] Run M6 dispatch-boundary recovery regressions.
-- [x] Run full Rust/Python/frontend verification and locked dependency audit. The audit completed and reported unresolved Chroma advisories; see the separate release-security gate below.
-- [x] Complete independent architecture/security/evidence review. The stale-fence case is now verified; authenticated browser inspection/decision/history/reconnect remains the technical evidence gap.
+- [x] Run full Rust/Python/frontend verification and locked dependency audit at the original M7 review. Current release checks and audit disposition are tracked separately in `docs/RELEASE_M7_ACCEPTANCE.md` and the consolidated release report.
+- [x] Complete independent architecture/security/evidence review. The stale-fence and authenticated browser inspection/decision/history/reconnect cases are now verified; see `docs/RELEASE_M7_ACCEPTANCE.md`.
 - [x] Publish docs/M7_APPROVAL_ACCEPTANCE.md and update roadmap status from evidence.
 
 ## Separate gates
 
-- [ ] Technical acceptance: all mandatory M7 criteria with reproducible evidence.
-- [ ] Release security: Chroma advisories remediated or explicitly risk-accepted.
+- [x] Technical acceptance: all mandatory M7 criteria with reproducible evidence. See `docs/RELEASE_M7_ACCEPTANCE.md`; release security, hosted CI, and production readiness remain separate gates.
+- [ ] Release security: the current Python audit is clean after Chroma removal; the inactive optional SQLx MySQL RSA advisory remains for consolidated disposition.
 - [ ] Hosted CI: verified hosted runs.
 - [ ] Production readiness: separate operational/security assessment.
 

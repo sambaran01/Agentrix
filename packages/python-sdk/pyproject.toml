@@ -3,6 +3,8 @@ name = "agentrix"
 version = "0.1.0"
 description = "Local-first reliability testing for AI agents."
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7", "typer>=0.12,<1"]
 
 [project.optional-dependencies]
@@ -21,11 +23,9 @@ anthropic = ["anthropic>=2.0,<3"]
 openrouter = ["openai>=3.0,<4"]
 ollama = ["httpx>=0.28,<1"]
 bedrock = ["boto3>=1.40,<2"]
-chroma = ["chromadb>=1.5,<2"]
 qdrant = ["qdrant-client>=1.19,<2"]
 pgvector = ["pgvector>=0.5,<1", "psycopg[binary]>=3.3,<4"]
 rag = [
-    "chromadb>=1.5,<2",
     "qdrant-client>=1.19,<2",
     "pgvector>=0.5,<1",
     "psycopg[binary]>=3.3,<4",

@@ -244,6 +244,9 @@ fn build_router_internal_with_redis(
         .method_not_allowed_fallback(errors::method_not_allowed)
         .with_state(state)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn(
+            crate::local_host::require_local_authority,
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<Body>| {

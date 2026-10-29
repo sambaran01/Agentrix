@@ -372,7 +372,7 @@ try {
     }
     if ($cleanupContainerId) {
         try {
-            $null = & docker rm --force $cleanupContainerId 2>&1
+            $null = & docker rm --force --volumes $cleanupContainerId 2>&1
             if ($LASTEXITCODE -ne 0) {
                 Write-Warning "Could not remove disposable Redis container $cleanupContainerId (docker exit $LASTEXITCODE)."
             }

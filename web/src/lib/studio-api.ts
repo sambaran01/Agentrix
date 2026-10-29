@@ -148,6 +148,7 @@ export interface StudioProviderSummary {
   embedding_dimensions?: number | null;
   /** Bedrock metadata only; never includes a profile name, ARN, or account ID. */
   aws_region?: string | null;
+  auth_mode?: "legacy" | "api_key" | "iam" | "aws_profile" | null;
   /** Credential-chain presence is reported separately from successful AWS access. */
   credentials_configured?: boolean | null;
   /** Inference-profile presence only; profile names and ARNs are never returned. */

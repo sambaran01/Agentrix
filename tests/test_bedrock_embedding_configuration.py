@@ -9,6 +9,20 @@ from agentrix.rag.embeddings import (
 )
 
 
+def test_configured_auth_mode_wins_over_process_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AGENTRIX_BEDROCK_AUTH_MODE", "iam")
+    provider = configured_embedding_provider(
+        {
+            "AGENTRIX_EMBEDDING_PROVIDER": "bedrock",
+            "AGENTRIX_EMBEDDING_MODEL": "amazon.titan-embed-text-v2:0",
+            "AGENTRIX_EMBEDDING_DIMENSION": "512",
+            "AGENTRIX_BEDROCK_AUTH_MODE": "api_key",
+        }
+    )
+    assert isinstance(provider, BedrockEmbeddings)
+    assert provider._auth_mode == "api_key"
+
+
 def test_explicit_configuration_selects_bedrock_embedding_profile() -> None:
     provider = configured_embedding_provider(
         {
