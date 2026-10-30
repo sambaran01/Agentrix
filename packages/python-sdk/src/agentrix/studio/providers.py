@@ -252,6 +252,34 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
             )
         )
 
+    groq_key = os.environ.get("GROQ_API_KEY")
+    groq_model = _safe_model_id(os.environ.get("AGENTRIX_GROQ_MODEL"), (groq_key,))
+    if groq_model is not None:
+        from agentrix.managed.groq import GroqProvider
+
+        model_capabilities = _configured_model_capabilities(
+            "AGENTRIX_GROQ_MODEL_CAPABILITIES",
+            groq_model,
+            GroqProvider.capabilities.conditional_capabilities,
+        )
+        groq_provider = GroqProvider(model_capabilities=model_capabilities)
+        capabilities = (
+            provider_capabilities(groq_provider, groq_model)
+            if model_capabilities
+            else GroqProvider.capabilities
+        )
+        bindings.append(
+            StudioProviderBinding(
+                provider_id="groq",
+                provider=groq_provider,
+                model_ids=(groq_model,),
+                capabilities=capabilities,
+                adapter="groq-chat-completions",
+                secret_configured=_configured_secret(groq_key),
+                supports_seed=capabilities.supports_seed,
+            )
+        )
+
     bedrock_binding = default_bedrock_provider_binding()
     if bedrock_binding.model_ids:
         bindings.append(bedrock_binding)

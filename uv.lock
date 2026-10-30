@@ -37,6 +37,9 @@ durable = [
 gemini = [
     { name = "google-genai" },
 ]
+groq = [
+    { name = "openai" },
+]
 langchain = [
     { name = "langchain-core" },
 ]
@@ -92,6 +95,7 @@ requires-dist = [
     { name = "langchain-core", marker = "extra == 'langchain'", specifier = ">=1.6,<2" },
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.6,<2" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2,<2" },
+    { name = "openai", marker = "extra == 'groq'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.0,<4" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
@@ -108,7 +112,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12,<1" },
     { name = "uvicorn", marker = "extra == 'studio'", specifier = ">=0.30,<1" },
 ]
-provides-extras = ["durable", "worker", "otel", "langchain", "langgraph", "openai", "gemini", "anthropic", "openrouter", "ollama", "bedrock", "qdrant", "pgvector", "rag", "studio"]
+provides-extras = ["durable", "worker", "otel", "langchain", "langgraph", "openai", "gemini", "anthropic", "openrouter", "groq", "ollama", "bedrock", "qdrant", "pgvector", "rag", "studio"]
 
 [[package]]
 name = "agentrix-workspace"

@@ -60,6 +60,7 @@ from agentrix.studio.contracts import (
     MAX_STUDIO_COMPARISON_CALLS,
     AgentPage,
     AssertionSummary,
+    CampaignRateLimitSummary,
     ErrorBody,
     ErrorResponse,
     GroundednessEvaluationRequest,
@@ -386,8 +387,19 @@ class StudioRuntime:
                 last_error_code=self._provider_last_test.get(
                     binding.provider_id, {}
                 ).get("last_error_code"),
+                campaign_rate_limits=self._campaign_rate_limits(binding),
             )
         return ProviderPage(items=tuple(rows[key] for key in sorted(rows)))
+
+    @staticmethod
+    def _campaign_rate_limits(binding: object) -> CampaignRateLimitSummary | None:
+        if getattr(binding, "provider_id", None) != "groq":
+            return None
+        provider = getattr(binding, "provider", None)
+        metrics = getattr(provider, "rate_limit_metrics", None)
+        if not isinstance(metrics, dict):
+            return None
+        return CampaignRateLimitSummary.model_validate(metrics)
 
     def _endpoint_status(
         self,

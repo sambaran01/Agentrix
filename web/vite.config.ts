@@ -101,6 +101,9 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
     css: true,
+    // Keep jsdom startup from saturating the local test host; the default is
+    // every reported CPU, which made time-bounded UI tests flaky on Windows.
+    maxWorkers: 4,
     clearMocks: true,
     restoreMocks: true,
   },

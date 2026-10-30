@@ -7,7 +7,7 @@ uv sync --locked --all-packages --extra gemini
 ```
 
 Installed-package equivalents are `agentrix[openai]`, `agentrix[gemini]`,
-`agentrix[anthropic]`, `agentrix[openrouter]` and `agentrix[ollama]`.
+`agentrix[anthropic]`, `agentrix[openrouter]`, `agentrix[groq]` and `agentrix[ollama]`.
 Gemini uses `google-genai`; Anthropic uses `anthropic`; OpenRouter reuses the
 `openai` SDK with its own credential and fixed endpoint. Installing an extra
 does not grant approval for paid calls. The `rag` aggregate also installs Chroma;
@@ -39,6 +39,7 @@ call. It also requires the embedding model variable to explicitly select
 | Gemini | `GEMINI_API_KEY` | `AGENTRIX_GEMINI_MODEL` | `https://generativelanguage.googleapis.com`, `v1beta` |
 | Anthropic | `ANTHROPIC_API_KEY` | `AGENTRIX_ANTHROPIC_MODEL` | `https://api.anthropic.com` |
 | OpenRouter | `OPENROUTER_API_KEY` | `AGENTRIX_OPENROUTER_MODEL` | `https://openrouter.ai/api/v1` |
+| GroqCloud | `GROQ_API_KEY` | `AGENTRIX_GROQ_MODEL` | `https://api.groq.com/openai/v1` (pinned) |
 | Ollama | None | `AGENTRIX_OLLAMA_MODEL` | `AGENTRIX_OLLAMA_ENDPOINT`, default `http://127.0.0.1:11434` |
 
 The following model IDs were checked against official provider pages on
@@ -142,3 +143,20 @@ explicit chat and embedding model selections above. Normal pytest excludes
 suite, including the standalone embedding test.
 Read [the acceptance gate](MULTI_PROVIDER_ACCEPTANCE.md) before enabling it;
 this gate does not authorize Anthropic or OpenRouter paid calls.
+
+## GroqCloud GPT-OSS Campaign C limits
+
+Campaign C's supplied dashboard snapshot for `openai/gpt-oss-120b` reports
+30 RPM, 1,000 RPD, 8,000 TPM and 200,000 TPD. Those figures are not guaranteed
+provider quotas. The Agentrix application additionally clamps this model to
+10 RPM, 100 requests/day, 4,000 TPM, 40,000 tokens/day and one concurrent
+request. It reserves estimated request tokens plus the output cap before a
+call, reconciles observed prompt/completion usage (including reasoning tokens),
+and retains the reservation when usage is unavailable. Retries default to
+zero. Rate state is shared by local processes through a persistent SQLite
+ledger; use the same `AGENTRIX_GROQ_RATE_LIMIT_DB` path and stable
+`AGENTRIX_GROQ_ACCOUNT_ID` across local workers if the API key may rotate.
+These counters are local safety budgets, not exact provider quota balances.
+Live `Retry-After`/Groq headers and provider errors can impose additional
+cooldown. The first live Campaign C batch remains capped at five requests and
+requires explicit approval for that batch.

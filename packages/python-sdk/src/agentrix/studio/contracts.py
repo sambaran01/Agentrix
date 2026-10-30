@@ -128,6 +128,23 @@ class RunResultResponse(StudioContract):
     result: RunSummary
 
 
+class CampaignRateLimitSummary(StudioContract):
+    requests_attempted: int = Field(ge=0)
+    requests_completed: int = Field(ge=0)
+    requests_failed: int = Field(ge=0)
+    requests_throttled: int = Field(ge=0)
+    estimated_tokens: dict[str, int] = Field(default_factory=dict)
+    observed_tokens: dict[str, int | None] = Field(default_factory=dict)
+    mean_latency_ms: float | None = Field(default=None, ge=0)
+    campaign_budget_consumed: dict[str, int] = Field(default_factory=dict)
+    remaining_local_campaign_budget: dict[str, int] = Field(default_factory=dict)
+    account_quota_is_estimate: bool = True
+    provider_reported_remaining: dict[str, int | None] = Field(default_factory=dict)
+    cooldown_until: float | None = None
+    daily_quota_exhausted_until: float | None = None
+    headers: dict[str, str | int | float | None] = Field(default_factory=dict)
+
+
 class ProviderSummary(StudioContract):
     provider_id: str = Field(min_length=1, max_length=64)
     adapter: str = Field(min_length=1, max_length=64)
@@ -165,6 +182,7 @@ class ProviderSummary(StudioContract):
     last_success_at: str | None = Field(default=None, max_length=64)
     last_error_at: str | None = Field(default=None, max_length=64)
     last_error_code: str | None = Field(default=None, max_length=64)
+    campaign_rate_limits: CampaignRateLimitSummary | None = None
 
 
 class ProviderPage(StudioContract):

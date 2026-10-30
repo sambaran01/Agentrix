@@ -107,6 +107,30 @@
   font-size: 0.68rem;
 }
 
+.provider-campaign-budget {
+  border-top: 1px solid var(--border);
+  padding-top: 0.65rem;
+}
+
+.provider-campaign-budget h3 {
+  margin: 0;
+  font-size: 0.78rem;
+}
+
+.provider-campaign-budget p {
+  margin: 0.2rem 0 0;
+  color: var(--muted);
+  font-size: 0.65rem;
+}
+
+.provider-campaign-budget .provider-facts {
+  margin-bottom: 0;
+}
+
+.provider-campaign-budget__headers {
+  grid-column: 1 / -1;
+}
+
 .provider-model-list {
   display: flex;
   flex-wrap: wrap;

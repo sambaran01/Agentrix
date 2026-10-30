@@ -16,6 +16,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   gemini: "Gemini",
   anthropic: "Anthropic Claude",
   openrouter: "OpenRouter",
+  groq: "GroqCloud",
   bedrock: "AWS Bedrock",
 };
 
@@ -331,6 +332,32 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
           </dd>
         </div>
       </dl>
+
+      {provider.campaign_rate_limits ? (
+        <section className="provider-campaign-budget" aria-label="Groq Campaign C rate limits">
+          <div className="provider-actions__heading">
+            <div>
+              <h3>Campaign C Groq budget</h3>
+              <p>Shared local admission estimate; this is not a provider quota balance.</p>
+            </div>
+          </div>
+          <dl className="provider-facts">
+            <div><dt>Requests attempted / completed</dt><dd>{provider.campaign_rate_limits.requests_attempted} / {provider.campaign_rate_limits.requests_completed}</dd></div>
+            <div><dt>Failed / throttled</dt><dd>{provider.campaign_rate_limits.requests_failed} / {provider.campaign_rate_limits.requests_throttled}</dd></div>
+            <div><dt>Estimated input / reserved output tokens</dt><dd>{provider.campaign_rate_limits.estimated_tokens.input ?? 0} / {provider.campaign_rate_limits.estimated_tokens.reserved_output ?? 0}</dd></div>
+            <div><dt>Observed input / output / reasoning tokens</dt><dd>{provider.campaign_rate_limits.observed_tokens.input ?? "Unknown"} / {provider.campaign_rate_limits.observed_tokens.output ?? "Unknown"} / {provider.campaign_rate_limits.observed_tokens.reasoning ?? "Unknown"}</dd></div>
+            <div><dt>Campaign requests consumed / remaining</dt><dd>{provider.campaign_rate_limits.campaign_budget_consumed.requests ?? 0} / {provider.campaign_rate_limits.remaining_local_campaign_budget.requests ?? 0}</dd></div>
+            <div><dt>Reserved tokens consumed / remaining</dt><dd>{provider.campaign_rate_limits.campaign_budget_consumed.tokens_reserved ?? 0} / {provider.campaign_rate_limits.remaining_local_campaign_budget.tokens ?? 0}</dd></div>
+            <div><dt>Last provider-reported remaining</dt><dd>{provider.campaign_rate_limits.provider_reported_remaining?.requests ?? "Unknown"} / {provider.campaign_rate_limits.provider_reported_remaining?.requests_limit ?? "Unknown"} requests; {provider.campaign_rate_limits.provider_reported_remaining?.tokens ?? "Unknown"} / {provider.campaign_rate_limits.provider_reported_remaining?.tokens_limit ?? "Unknown"} tokens</dd></div>
+            <div><dt>Mean request latency</dt><dd>{provider.campaign_rate_limits.mean_latency_ms === null ? "No completed request" : `${Math.round(provider.campaign_rate_limits.mean_latency_ms)} ms`}</dd></div>
+            <div><dt>Provider cooldown</dt><dd>{provider.campaign_rate_limits.cooldown_until === null ? "None recorded" : new Date(provider.campaign_rate_limits.cooldown_until * 1000).toLocaleString()}</dd></div>
+            <div><dt>Daily quota stop</dt><dd>{provider.campaign_rate_limits.daily_quota_exhausted_until ? `Stopped until ${new Date(provider.campaign_rate_limits.daily_quota_exhausted_until * 1000).toLocaleString()}` : "Not reported"}</dd></div>
+            {Object.keys(provider.campaign_rate_limits.headers).length > 0 ? (
+              <div className="provider-campaign-budget__headers"><dt>Last observed rate-limit headers</dt><dd><code>{Object.entries(provider.campaign_rate_limits.headers).map(([name, value]) => `${name}: ${value}`).join(" · ")}</code></dd></div>
+            ) : null}
+          </dl>
+        </section>
+      ) : null}
 
       {bedrockProvider ? <p className="provider-action-note">
         Read-only configuration. Choose api_key, iam, or aws_profile using AGENTRIX_BEDROCK_AUTH_MODE

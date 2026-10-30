@@ -389,21 +389,35 @@ def _client_with_retry_policy(client: object, *, max_retries: int) -> object:
 
 
 async def _create_chat_completion(
-    client: object, request: ModelRequest, *, timeout: float
+    client: object,
+    request: ModelRequest,
+    *,
+    timeout: float,
+    raw_response: bool = False,
+    max_completion_tokens: bool = False,
+    stream: bool | None = None,
 ) -> object:
-    create = cast(Any, client).chat.completions.create
+    completions = cast(Any, client).chat.completions
+    raw_create = getattr(
+        getattr(completions, "with_raw_response", None), "create", None
+    )
+    create = raw_create if raw_response and callable(raw_create) else completions.create
     parameters = request.parameters
     kwargs: dict[str, object] = {
         "model": request.model,
         "messages": [_openai_message_payload(message) for message in request.messages],
         "timeout": timeout,
     }
+    if stream is not None:
+        kwargs["stream"] = stream
     if parameters.temperature is not None:
         kwargs["temperature"] = parameters.temperature
     if parameters.top_p is not None:
         kwargs["top_p"] = parameters.top_p
     if parameters.max_tokens is not None:
-        kwargs["max_tokens"] = parameters.max_tokens
+        kwargs["max_completion_tokens" if max_completion_tokens else "max_tokens"] = (
+            parameters.max_tokens
+        )
     if parameters.seed is not None:
         kwargs["seed"] = parameters.seed
     if parameters.stop is not None:

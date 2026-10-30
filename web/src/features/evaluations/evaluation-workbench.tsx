@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { ErrorState, LoadingState } from "@/components/shared-states";
+import { CampaignCReport } from "@/features/evaluations/campaign-c-report";
 import { studioApi } from "@/lib/studio-api";
 import type {
   StudioComparisonRequest,
@@ -14,7 +15,7 @@ import type {
   StudioRagEvaluationResponse,
 } from "@/lib/studio-api";
 
-type WorkbenchMode = "rag" | "groundedness" | "comparison";
+type WorkbenchMode = "rag" | "groundedness" | "comparison" | "campaign-c";
 type ResultArtifact = StudioRagEvaluationResponse | StudioComparisonResponse | StudioGroundednessResponse;
 
 const MAX_DATASET_BYTES = 512 * 1024;
@@ -653,16 +654,17 @@ export function EvaluationWorkbench() {
         <div>
           <p className="page-eyebrow">Local Studio API</p>
           <h2 id="evaluation-workbench-heading">Evaluation workbench</h2>
-          <p>Run deterministic retrieval checks, request an explicitly acknowledged groundedness judgment, or compare registered models.</p>
+          <p>Run deterministic retrieval checks, inspect a Campaign C case report, request an explicitly acknowledged groundedness judgment, or compare registered models.</p>
         </div>
         <div className="evaluation-mode-switch" role="group" aria-label="Evaluation workbench mode">
           <button className="button button--quiet" type="button" aria-pressed={mode === "rag"} onClick={() => setMode("rag")}>RAG dataset evaluation</button>
           <button className="button button--quiet" type="button" aria-pressed={mode === "groundedness"} onClick={() => setMode("groundedness")}>Groundedness judge</button>
           <button className="button button--quiet" type="button" aria-pressed={mode === "comparison"} onClick={() => setMode("comparison")}>Multi-model comparison</button>
+          <button className="button button--quiet" type="button" aria-pressed={mode === "campaign-c"} onClick={() => setMode("campaign-c")}>Campaign C report</button>
         </div>
       </header>
 
-      {mode === "rag" ? <>
+      {mode === "campaign-c" ? <CampaignCReport /> : mode === "rag" ? <>
         <section className="panel" aria-labelledby="rag-workbench-heading">
           <div className="panel-body evaluation-form-body">
             <h3 id="rag-workbench-heading">Evaluate retrieval evidence</h3>

@@ -184,6 +184,41 @@ function renderPage() {
 }
 
 describe("Models & Providers page", () => {
+  it("shows Groq's shared local Campaign C budget and observed rate-limit headers", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider("groq", {
+      adapter: "groq-chat-completions",
+      model_ids: ["openai/gpt-oss-120b"],
+      configured: true,
+      campaign_rate_limits: {
+        requests_attempted: 3,
+        requests_completed: 2,
+        requests_failed: 1,
+        requests_throttled: 0,
+        estimated_tokens: { input: 500, reserved_output: 512, total: 1012 },
+        observed_tokens: { input: 450, output: 120, reasoning: 40, total: 570 },
+        mean_latency_ms: 587,
+        campaign_budget_consumed: { requests: 3, tokens_reserved: 1500 },
+        remaining_local_campaign_budget: { requests: 97, tokens: 38500 },
+        account_quota_is_estimate: true,
+        provider_reported_remaining: {
+          requests: 27,
+          tokens: 3500,
+          requests_limit: 1000,
+          tokens_limit: 8000,
+        },
+        cooldown_until: null,
+        headers: { "x-ratelimit-remaining-requests": "27" },
+      },
+    })] });
+    renderPage();
+    const card = within(await screen.findByRole("article", { name: "GroqCloud" }));
+    expect(card.getByRole("heading", { name: "Campaign C Groq budget" })).toBeInTheDocument();
+    expect(card.getByText(/not a provider quota balance/i)).toBeInTheDocument();
+    expect(card.getByText("450 / 120 / 40")).toBeInTheDocument();
+    expect(card.getByText("27 / 1000 requests; 3500 / 8000 tokens")).toBeInTheDocument();
+    expect(card.getByText(/x-ratelimit-remaining-requests: 27/)).toBeInTheDocument();
+  });
+
   beforeEach(() => vi.clearAllMocks());
 
   it("treats null Bedrock invocation API metadata as unknown", async () => {

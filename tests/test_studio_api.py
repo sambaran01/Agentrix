@@ -1249,6 +1249,59 @@ def test_provider_page_lists_multi_provider_adapters_without_probing(
     assert "router-test-secret" not in response.text
 
 
+def test_groq_provider_page_exposes_local_campaign_budget_without_provider_call(
+    tmp_path: Path,
+) -> None:
+    class _RateLimitMetricsProvider(_CountingProvider):
+        @property
+        def rate_limit_metrics(self) -> dict[str, object]:
+            return {
+                "requests_attempted": 2,
+                "requests_completed": 1,
+                "requests_failed": 1,
+                "requests_throttled": 0,
+                "estimated_tokens": {"input": 30, "reserved_output": 512, "total": 542},
+                "observed_tokens": {
+                    "input": 28,
+                    "output": 64,
+                    "reasoning": 12,
+                    "total": 92,
+                },
+                "mean_latency_ms": 321.0,
+                "campaign_budget_consumed": {"requests": 2, "tokens_reserved": 600},
+                "remaining_local_campaign_budget": {"requests": 98, "tokens": 39_400},
+                "account_quota_is_estimate": True,
+                "cooldown_until": None,
+                "headers": {"x-ratelimit-remaining-requests": "28"},
+            }
+
+    provider = _RateLimitMetricsProvider()
+    app = create_app(
+        StudioSettings(
+            scenario_directory=_scenario_dir(tmp_path),
+            providers=(
+                StudioProviderBinding(
+                    provider_id="groq",
+                    provider=provider,
+                    model_ids=("openai/gpt-oss-120b",),
+                    requires_live_opt_in=True,
+                ),
+            ),
+        )
+    )
+
+    response = _run(_request(app, "GET", "/api/v1/providers"))
+
+    assert response.status_code == 200
+    groq = next(
+        item for item in response.json()["items"] if item["provider_id"] == "groq"
+    )
+    assert groq["campaign_rate_limits"]["requests_attempted"] == 2
+    assert groq["campaign_rate_limits"]["observed_tokens"]["reasoning"] == 12
+    assert groq["campaign_rate_limits"]["account_quota_is_estimate"] is True
+    assert provider.calls == 0
+
+
 def test_provider_page_reports_explicit_model_capabilities_without_probing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

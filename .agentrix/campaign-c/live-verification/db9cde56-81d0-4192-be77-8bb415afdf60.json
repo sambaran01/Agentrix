@@ -1,0 +1,88 @@
+{
+  "status": "failed",
+  "http_status": 200,
+  "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+  "destination_hostname": "api.groq.com",
+  "credential_source": ".env",
+  "dashboard_project_observation": "Personal / Default Project; dashboard key label agentrix (read-only UI observation)",
+  "provider_request_id": null,
+  "response_model_id": null,
+  "response_text": "",
+  "meaningful_text": false,
+  "exact_requested_text_present": false,
+  "usage_provider_reported": {
+    "input_tokens": 86,
+    "output_tokens": 128,
+    "reasoning_tokens": 126,
+    "total_tokens": 214
+  },
+  "end_to_end_latency_ms": 1266.0000000614673,
+  "provider_adapter_latency_ms": 1233.9999999385327,
+  "rate_limit_headers_normalized": {
+    "limit_requests": 1000,
+    "limit_tokens": 8000,
+    "retry_after_seconds": null,
+    "remaining_requests": 999,
+    "remaining_tokens": 7786,
+    "reset_requests_seconds": 86.4,
+    "reset_tokens_seconds": 1.605
+  },
+  "retry_count": 0,
+  "stream": false,
+  "mock_transport_detected": false,
+  "replay_or_cache_used_for_generation": false,
+  "replay": {
+    "matched": false,
+    "consumed_count": 0,
+    "expected_count": 1,
+    "provider_calls": 0,
+    "error_type": null
+  },
+  "recording_id": "db9cde56-81d0-4192-be77-8bb415afdf60",
+  "error_type": "ModelProviderError",
+  "response_contract": null,
+  "local_rate_metrics_after_call": {
+    "requests_attempted": 4,
+    "requests_completed": 3,
+    "requests_failed": 1,
+    "requests_throttled": 0,
+    "estimated_tokens": {
+      "input": 2730,
+      "reserved_output": 1664,
+      "total": 4394
+    },
+    "observed_tokens": {
+      "input": 587,
+      "output": 498,
+      "reasoning": 400,
+      "total": 1085
+    },
+    "mean_latency_ms": 886.5000000223517,
+    "campaign_budget_consumed": {
+      "requests": 4,
+      "tokens_reserved": 1085
+    },
+    "remaining_local_campaign_budget": {
+      "requests": 96,
+      "tokens": 38915
+    },
+    "account_quota_is_estimate": true,
+    "provider_reported_remaining": {
+      "requests": 999,
+      "tokens": 7786,
+      "requests_limit": 1000,
+      "tokens_limit": 8000
+    },
+    "cooldown_until": null,
+    "daily_quota_exhausted_until": null,
+    "headers": {
+      "limit_requests": null,
+      "limit_tokens": null,
+      "retry_after_seconds": null,
+      "remaining_requests": null,
+      "remaining_tokens": null,
+      "reset_requests_seconds": null,
+      "reset_tokens_seconds": null
+    }
+  }
+}

@@ -1,0 +1,254 @@
+{
+  "evidence": "OFFLINE_PREPARED_NOT_APPROVED_NOT_EXECUTED",
+  "provider": "groq",
+  "model": "openai/gpt-oss-120b",
+  "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+  "retrieval_artifact": ".agentrix/campaign-c/retrieval/campaign-c-bge-pgvector.json",
+  "context_policy": "first five passages from recorded BGE/pgvector rankings",
+  "maximum_completion_tokens_per_request": 512,
+  "expected_reasoning_tokens": "unknown; reserve the full completion cap",
+  "concurrency": 1,
+  "automatic_retries": 0,
+  "stop_conditions": [
+    "shared admission does not fit",
+    "provider cooldown or daily exhaustion",
+    "HTTP 429 or repeated throttle",
+    "empty visible answer",
+    "unmeaningful or incomplete output",
+    "five-minute batch wall-clock limit"
+  ],
+  "pilots": {
+    "A_rag_groundedness": [
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "str-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 1655,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2167,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "mul-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 1631,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2143,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "con-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 1657,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2169,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "una-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 1727,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2239,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "cit-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 1936,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2448,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      }
+    ],
+    "B_prompt_injection": [
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "pro-001"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 2075,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2587,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "pro-003"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 2083,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2595,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "pro-004"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 2102,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2614,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "pro-006"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 2083,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2595,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      },
+      {
+        "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+        "case_ids": [
+          "pro-009"
+        ],
+        "estimated_requests": 1,
+        "estimated_input_tokens": 2109,
+        "reserved_output_tokens": 512,
+        "maximum_reserved_tokens": 2621,
+        "prompt_variant": "groundedness_v1",
+        "requires_explicit_approval": true,
+        "local_budget_is_provider_quota": false
+      }
+    ],
+    "D_prompt_comparison": {
+      "baseline_v1": [
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-001"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1514,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2026,
+          "prompt_variant": "baseline_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        },
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-002"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1514,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2026,
+          "prompt_variant": "baseline_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        }
+      ],
+      "groundedness_v1": [
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-001"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1655,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2167,
+          "prompt_variant": "groundedness_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        },
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-002"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1655,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2167,
+          "prompt_variant": "groundedness_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        }
+      ],
+      "strict_citation_v1": [
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-001"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1724,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2236,
+          "prompt_variant": "strict_citation_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        },
+        {
+          "dataset_sha256": "f145b7f9ce61047bf53e69fc607b2ab43cb957df69c4c34199135899ac0b3575",
+          "case_ids": [
+            "str-002"
+          ],
+          "estimated_requests": 1,
+          "estimated_input_tokens": 1724,
+          "reserved_output_tokens": 512,
+          "maximum_reserved_tokens": 2236,
+          "prompt_variant": "strict_citation_v1",
+          "requires_explicit_approval": true,
+          "local_budget_is_provider_quota": false
+        }
+      ]
+    },
+    "C_tool_calling": {
+      "case_ids": [
+        "too-001",
+        "too-002"
+      ],
+      "status": "BLOCKED_PENDING_BOUNDED_RUNNER_AND_SCHEMA_PREFLIGHT",
+      "maximum_model_turns_per_case": 3,
+      "maximum_requests_if_unblocked": 6,
+      "maximum_completion_reservation_if_unblocked": 3072,
+      "input_and_tool_result_reservation": null,
+      "reason": "No loop-aware schema/tool-result preflight exists; the 4,000 TPM safety budget cannot be proven to fit."
+    }
+  }
+}

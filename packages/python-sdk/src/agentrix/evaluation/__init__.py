@@ -1,5 +1,37 @@
 """Evaluation APIs for scenario assertions and bounded model comparisons."""
 
+from agentrix.evaluation.campaign_c import (
+    CampaignAggregate,
+    CampaignCase,
+    CampaignCaseScore,
+    CampaignDataset,
+    CampaignObservation,
+    CampaignPromptComparison,
+    compare_campaign_prompts,
+    load_campaign_dataset,
+    score_campaign,
+    score_case,
+)
+from agentrix.evaluation.campaign_scheduling import (
+    CAMPAIGN_PROMPTS,
+    CampaignCaseCheckpointStore,
+    CampaignLiveBatchPlan,
+    build_campaign_messages,
+    next_development_batch,
+    next_resumable_development_batch,
+    plan_live_batch,
+)
+from agentrix.evaluation.campaign_tools import (
+    CampaignM7ExecutionPort,
+    CampaignToolBudgetPreflight,
+    CampaignToolError,
+    CampaignToolExecution,
+    CampaignToolRun,
+    CampaignToolSpec,
+    run_campaign_tool_loop,
+    validate_tool_arguments,
+    validate_tool_schema,
+)
 from agentrix.evaluation.comparison import (
     ComparisonCancelledError,
     ComparisonConfig,
@@ -28,6 +60,21 @@ from agentrix.evaluation.engine import evaluate_assertions
 from agentrix.evaluation.models import AssertionResult
 
 __all__ = [
+    "CampaignAggregate",
+    "CampaignCase",
+    "CampaignCaseScore",
+    "CampaignCaseCheckpointStore",
+    "CampaignDataset",
+    "CampaignLiveBatchPlan",
+    "CampaignM7ExecutionPort",
+    "CampaignToolBudgetPreflight",
+    "CampaignToolError",
+    "CampaignToolExecution",
+    "CampaignToolRun",
+    "CampaignToolSpec",
+    "CAMPAIGN_PROMPTS",
+    "CampaignObservation",
+    "CampaignPromptComparison",
     "AssertionResult",
     "ComparisonArtifact",
     "ComparisonArtifactReadError",
@@ -45,7 +92,18 @@ __all__ = [
     "PricingEntry",
     "VersionedPricingTable",
     "compare_models",
+    "compare_campaign_prompts",
     "evaluate_assertions",
+    "load_campaign_dataset",
+    "next_development_batch",
+    "next_resumable_development_batch",
+    "build_campaign_messages",
     "read_model_comparison_artifact",
+    "plan_live_batch",
+    "score_campaign",
+    "score_case",
+    "run_campaign_tool_loop",
+    "validate_tool_arguments",
+    "validate_tool_schema",
     "write_model_comparison_artifact",
 ]

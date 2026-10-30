@@ -1564,3 +1564,24 @@ presence hints. SDK service/operation metadata gates bearer availability
 checks; unsupported operations return an actionable error rather than using IAM
 behind the user's back. Model invocation, expiry validity, entitlements and runtime
 connectivity remain unverified until separately authorized live acceptance.
+
+## ADR-048 — Persist Groq admission state outside worker memory (2026-10-29)
+
+Use a transaction-locked SQLite ledger in the local `.agentrix` state directory
+for Groq request/token reservations, cooldowns, observed usage, outcomes and
+latency. All local workers sharing a Groq account/model must use the same
+database path; `AGENTRIX_GROQ_ACCOUNT_ID` provides a stable non-secret identity
+when credentials rotate. A credential-derived hash is the default identity.
+Redis is not required, and counters remain explicitly local estimates rather
+than a provider quota balance. Groq GPT-OSS-120B calls use the lower Campaign C
+budgets, reserve prompt plus maximum output tokens before admission, and retain
+the reservation if token usage is unavailable. Retries stay disabled unless
+explicitly configured and pass through admission again.
+
+This keeps M10 usable without a new mandatory database dependency and shares
+state atomically across processes on one host. SQLite is not a multi-host
+coordination database: deployments whose workers run on separate hosts must
+provide one shared transactional limiter store before enabling Groq there. No
+fallback to process-local counters is allowed as proof of aggregate quotas.
+Provider headers/errors can tighten local cooldowns, but local counters never
+claim exact provider-side remaining quota.

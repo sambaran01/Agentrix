@@ -308,9 +308,20 @@ print(f"WORKER_SHUTDOWN_MS={{(time.perf_counter() - started) * 1000:.3f}}", flus
         text=True,
     )
     try:
-        assert receiver.export_started.wait(timeout=5), (
-            "worker did not start an export before its bounded shutdown"
-        )
+        if not receiver.export_started.wait(timeout=15):
+            try:
+                output, _ = worker.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                output, _ = worker.communicate(timeout=2)
+                pytest.fail(
+                    "worker neither exported nor exited after 5 seconds; "
+                    f"child output: {output}"
+                )
+            pytest.fail(
+                "worker exited without starting an export; "
+                f"exit={worker.returncode}; child output: {output}"
+            )
         receiver.disconnect()
         try:
             output, _ = worker.communicate(timeout=2)

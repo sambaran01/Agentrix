@@ -172,6 +172,22 @@ export interface StudioProviderSummary {
   last_success_at?: string | null;
   last_error_at?: string | null;
   last_error_code?: string | null;
+  campaign_rate_limits?: {
+    requests_attempted: number;
+    requests_completed: number;
+    requests_failed: number;
+    requests_throttled: number;
+    estimated_tokens: Record<string, number>;
+    observed_tokens: Record<string, number | null>;
+    mean_latency_ms: number | null;
+    campaign_budget_consumed: Record<string, number>;
+    remaining_local_campaign_budget: Record<string, number>;
+    account_quota_is_estimate: boolean;
+    provider_reported_remaining?: Record<string, number | null>;
+    cooldown_until: number | null;
+    daily_quota_exhausted_until?: number | null;
+    headers: Record<string, string | number | null>;
+  } | null;
 }
 
 export interface StudioProviderPage {

@@ -452,6 +452,21 @@
   font: 0.65rem var(--mono, ui-monospace, monospace);
 }
 
+.evaluation-case-detail {
+  display: grid;
+  gap: 0.65rem;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.evaluation-case-detail p { margin: 0; }
+.evaluation-case-detail details { border-top: 1px solid var(--line); padding-top: 0.65rem; }
+.evaluation-case-detail summary { cursor: pointer; font-weight: 600; }
+.evaluation-case-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+
 .evaluation-chart {
   display: grid;
   gap: 0.35rem;
