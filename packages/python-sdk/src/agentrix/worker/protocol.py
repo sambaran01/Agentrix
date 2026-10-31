@@ -303,6 +303,90 @@ class TaskClaimRequest(WorkerRequestModel):
     max_tasks: int = Field(ge=1, le=MAX_REMOTE_TASKS_PER_CLAIM)
 
 
+class CredentialEnvelope(WorkerResponseModel):
+    """Attempt-bound ciphertext; the decrypted secret is never on the wire."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    credential_id: CanonicalUUID
+    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    model_id: str = Field(
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$",
+    )
+    nonce_hex: str = Field(pattern=r"^[0-9a-f]{24}$")
+    # AES-GCM appends its 16-byte authentication tag to the ciphertext.
+    ciphertext_hex: str = Field(
+        min_length=34, max_length=8224, pattern=r"^(?:[0-9a-f]{2})+$"
+    )
+    associated_data: str = Field(min_length=1, max_length=512)
+
+
+class WorkerCredentialRequest(WorkerRequestModel):
+    registration_generation: int = Field(ge=1, le=2**63 - 1)
+    workflow_id: CanonicalUUID
+    step_id: CanonicalUUID
+    attempt_id: CanonicalUUID
+    fencing_token: int = Field(ge=1, le=2**63 - 1)
+    credential_id: CanonicalUUID
+    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    model_id: str = Field(
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$",
+    )
+
+
+class WorkerCredentialResponse(WorkerResponseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    credential_id: CanonicalUUID
+    provider_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
+    model_id: str = Field(
+        min_length=1,
+        max_length=200,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$",
+    )
+    nonce_hex: str = Field(pattern=r"^[0-9a-f]{24}$")
+    ciphertext_hex: str = Field(
+        min_length=34,
+        max_length=8224,
+        pattern=r"^(?:[0-9a-f]{2})+$",
+    )
+    associated_data: str = Field(min_length=1, max_length=512)
+    inference_attempt_id: CanonicalUUID
+
+    def envelope(self) -> CredentialEnvelope:
+        return CredentialEnvelope(
+            credential_id=self.credential_id,
+            provider_id=self.provider_id,
+            model_id=self.model_id,
+            nonce_hex=self.nonce_hex,
+            ciphertext_hex=self.ciphertext_hex,
+            associated_data=self.associated_data,
+        )
+
+
+class InferenceLifecycleRequest(WorkerRequestModel):
+    registration_generation: int = Field(ge=1, le=2**63 - 1)
+    workflow_id: CanonicalUUID
+    step_id: CanonicalUUID
+    attempt_id: CanonicalUUID
+    fencing_token: int = Field(ge=1, le=2**63 - 1)
+    inference_attempt_id: CanonicalUUID
+
+
+class InferenceCompletionRequest(InferenceLifecycleRequest):
+    request_id: str | None = Field(default=None, max_length=256)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    reasoning_tokens: int | None = Field(default=None, ge=0)
+    latency_ms: int = Field(ge=0, le=3_600_000)
+    finish_reason: str | None = Field(default=None, max_length=64)
+    result: JsonValue
+
+
 class TaskAssignment(WorkerResponseModel):
     protocol_version: Literal["worker-protocol/v1"]
     worker_id: CanonicalUUID

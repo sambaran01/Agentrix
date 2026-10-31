@@ -77,6 +77,14 @@ class _UnsupportedProvider:
         return ModelResponse(content="OK", provider_model_id=request.model)
 
 
+class _ModelListingProvider(_EndpointProvider):
+    capabilities = ProviderCapabilities(model_listing=True)
+
+    async def list_models(self) -> tuple[str, ...]:
+        self.probe_calls += 1
+        return ("fixture-model",)
+
+
 def _settings(tmp_path: Path, *, providers: tuple[StudioProviderBinding, ...]):
     return StudioSettings(
         scenario_directory=tmp_path / "scenarios",
@@ -253,7 +261,9 @@ def test_unsupported_custom_provider_is_reported_as_unsupported(
     assert row["endpoint_status"] == "unsupported"
 
 
-def test_health_check_is_blocked_without_live_opt_in(tmp_path: Path) -> None:
+def test_metadata_health_check_is_allowed_without_inference_opt_in(
+    tmp_path: Path,
+) -> None:
     import httpx
 
     provider = _EndpointProvider()
@@ -275,9 +285,72 @@ def test_health_check_is_blocked_without_live_opt_in(tmp_path: Path) -> None:
 
     checked = _run(request())
 
-    assert checked.status_code == 409
-    assert checked.json()["error"]["code"] == "LIVE_CALLS_DISABLED"
-    assert provider.probe_calls == 0
+    assert checked.status_code == 200
+    assert checked.json()["status"] == "available"
+    assert provider.probe_calls == 1
+    assert provider.generate_calls == 0
+    assert checked.json()["verification_level"] == "reachable"
+    assert checked.json()["error_code"] is None
+
+
+def test_health_check_reports_model_availability_without_claiming_inference(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    provider = _ModelListingProvider()
+    app = create_app(
+        StudioSettings(
+            scenario_directory=tmp_path / "scenarios",
+            providers=(_binding(provider),),
+            allow_live_provider_calls=False,
+        )
+    )
+
+    async def request() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            headers={"Origin": "http://127.0.0.1:5173"},
+        ) as client:
+            return await client.post("/api/v1/providers/fixture/health")
+
+    checked = _run(request())
+    assert checked.status_code == 200
+    assert checked.json()["verification_level"] == "model_available"
+    assert checked.json()["configured_model_available"] is True
+    assert provider.generate_calls == 0
+
+
+def test_live_inference_test_remains_gated_when_metadata_is_allowed(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    provider = _EndpointProvider()
+    app = create_app(
+        StudioSettings(
+            scenario_directory=tmp_path / "scenarios",
+            providers=(_binding(provider),),
+            allow_live_provider_calls=False,
+        )
+    )
+
+    async def request() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            headers={"Origin": "http://127.0.0.1:5173"},
+        ) as client:
+            return await client.post(
+                "/api/v1/providers/fixture/test",
+                json={"model_id": "fixture-model"},
+            )
+
+    tested = _run(request())
+    assert tested.status_code == 409
+    assert tested.json()["error"]["code"] == "LIVE_CALLS_DISABLED"
+    assert provider.generate_calls == 0
 
 
 def test_cloud_whitespace_api_key_is_reported_unconfigured(

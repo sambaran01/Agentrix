@@ -195,6 +195,16 @@ class ProviderHealthResult(StudioContract):
     installed_model_ids: tuple[str, ...] = Field(max_length=64)
     configured_model_available: bool | None
     duration_ms: float = Field(ge=0, le=300_000)
+    verification_level: Literal[
+        "configured",
+        "reachable",
+        "authenticated",
+        "model_available",
+        "inference_verified",
+    ] = "configured"
+    checked_at: str | None = Field(default=None, max_length=64)
+    error_code: str | None = Field(default=None, max_length=64)
+    provider_http_status: int | None = Field(default=None, ge=100, le=599)
     endpoint_reachable: bool | None = None
     region_available: bool | None = None
     entitlement_available: bool | None = None

@@ -37,6 +37,8 @@ pub struct WorkflowGraphCreate {
     pub(super) workflow: WorkflowCreate,
     pub(super) dependencies: Vec<(StepId, StepId)>,
     pub(super) policy: Option<WorkflowPolicy>,
+    pub(super) dataflow_version: u8,
+    pub(super) owner_credential_id: Option<Uuid>,
 }
 
 impl WorkflowGraphCreate {
@@ -65,7 +67,21 @@ impl WorkflowGraphCreate {
             workflow,
             dependencies,
             policy: None,
+            dataflow_version: 0,
+            owner_credential_id: None,
         })
+    }
+
+    /// Enables an explicit versioned data-reference contract for this run.
+    pub fn with_dataflow_version(mut self, version: u8) -> Self {
+        self.dataflow_version = version;
+        self
+    }
+
+    /// Bind this newly-created immutable run to an authenticated operator.
+    pub fn with_owner(mut self, owner_credential_id: Uuid) -> Self {
+        self.owner_credential_id = Some(owner_credential_id);
+        self
     }
 
     /// Attach an immutable validated policy snapshot to this workflow.
@@ -88,6 +104,8 @@ impl WorkflowGraphCreate {
             workflow,
             dependencies,
             policy: None,
+            dataflow_version: 0,
+            owner_credential_id: None,
         }
     }
 }

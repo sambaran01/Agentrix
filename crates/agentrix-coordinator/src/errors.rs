@@ -34,6 +34,14 @@ pub enum ApiError {
     OperatorUnauthorized,
     #[error("local operator authority is not configured")]
     OperatorAuthorityUnconfigured,
+    #[error("provider credential storage is unavailable")]
+    CredentialStoreUnavailable,
+    #[error("credential access is not authorized for this worker attempt")]
+    CredentialAccessDenied,
+    #[error("local provider session could not be created")]
+    ProviderSessionUnavailable,
+    #[error("provider session CSRF validation failed")]
+    SessionCsrfRequired,
 }
 
 impl ApiError {
@@ -95,6 +103,26 @@ impl IntoResponse for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "operator_authority_unavailable",
                 "Local operator authority is not configured.",
+            ),
+            Self::CredentialStoreUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_store_unavailable",
+                "Encrypted provider credential storage is unavailable or not configured.",
+            ),
+            Self::CredentialAccessDenied => (
+                StatusCode::FORBIDDEN,
+                "credential_access_denied",
+                "Credential access is not authorized for this worker attempt.",
+            ),
+            Self::ProviderSessionUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_session_unavailable",
+                "A local provider session could not be created.",
+            ),
+            Self::SessionCsrfRequired => (
+                StatusCode::FORBIDDEN,
+                "csrf_required",
+                "A valid local session CSRF token is required.",
             ),
         };
 
@@ -204,6 +232,8 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
         | PersistenceError::InvalidErrorCode
         | PersistenceError::InvalidRetryPolicy
         | PersistenceError::InvalidPolicy
+        | PersistenceError::InvalidDataflow
+        | PersistenceError::JsonTooDeep
         | PersistenceError::InvalidTransition => (
             StatusCode::BAD_REQUEST,
             "invalid_workflow",

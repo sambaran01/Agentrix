@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
 
 from agentrix.managed.errors import (
@@ -65,6 +65,7 @@ class GroqProvider:
         model_cache_ttl_seconds: float = 300.0,
         client: object | None = None,
         rate_limit_store: SQLiteRateLimitStore | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if (
             type(timeout_seconds) not in (int, float)
@@ -88,7 +89,10 @@ class GroqProvider:
         self._cache_ttl = float(model_cache_ttl_seconds)
         self._model_capabilities = model_capabilities
         self._client = client
+        self._before_dispatch = before_dispatch
         self._models_cache: tuple[float, tuple[str, ...]] | None = None
+        self._last_model_list_status: int | None = None
+        self._last_model_list_cache_hit = False
         self._rate_limit_store = rate_limit_store or SQLiteRateLimitStore(
             os.environ.get(
                 "AGENTRIX_GROQ_RATE_LIMIT_DB", ".agentrix/groq-rate-limits.sqlite3"
@@ -143,6 +147,25 @@ class GroqProvider:
             self._attempted += 1
             started = time.monotonic()
             raw: object | None = None
+            if self._before_dispatch is not None:
+                try:
+                    await self._before_dispatch()
+                except asyncio.CancelledError:
+                    self._rate_limit_store.finish(
+                        reservation,
+                        outcome="failed",
+                        latency_ms=(time.monotonic() - started) * 1000,
+                    )
+                    self._failed += 1
+                    raise
+                except Exception:
+                    self._rate_limit_store.finish(
+                        reservation,
+                        outcome="failed",
+                        latency_ms=(time.monotonic() - started) * 1000,
+                    )
+                    self._failed += 1
+                    raise
             try:
                 raw = await _create_chat_completion(
                     configured,
@@ -406,12 +429,25 @@ class GroqProvider:
     async def list_models(self) -> tuple[str, ...]:
         now = time.monotonic()
         if self._models_cache is not None and now < self._models_cache[0]:
+            self._last_model_list_cache_hit = True
             return self._models_cache[1]
+        self._last_model_list_cache_hit = False
+        self._last_model_list_status = None
         client = self._get_client(retries=0)
         try:
             configured = _client_with_retry_policy(client, max_retries=0)
             async with asyncio.timeout(self._timeout):
-                response = await cast(Any, configured).models.list()
+                models_resource = cast(Any, configured).models
+                raw_resource = getattr(models_resource, "with_raw_response", None)
+                if raw_resource is None:
+                    response = await models_resource.list()
+                else:
+                    raw_response = await raw_resource.list()
+                    http_response = getattr(raw_response, "http_response", None)
+                    status = getattr(http_response, "status_code", None)
+                    if type(status) is int and 100 <= status <= 599:
+                        self._last_model_list_status = status
+                    response = raw_response.parse()
             data = getattr(response, "data", None)
             if not isinstance(data, (list, tuple)):
                 raise ValueError("malformed model list")
@@ -433,6 +469,11 @@ class GroqProvider:
         if self._cache_ttl:
             self._models_cache = (time.monotonic() + self._cache_ttl, models)
         return models
+
+    @property
+    def last_model_list_status(self) -> int | None:
+        """HTTP status from the latest uncached metadata request, if known."""
+        return None if self._last_model_list_cache_hit else self._last_model_list_status
 
     async def check_endpoint(self) -> None:
         # Listing is a non-generative authenticated endpoint check.

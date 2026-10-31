@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, Request, Response, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use sha2::Digest;
 use tokio::time::timeout;
 use tower_http::trace::TraceLayer;
 use tracing::{Level, Span, field};
+use zeroize::Zeroizing;
 
 use agentrix_core::{
     RunId, StepId, WorkerId,
@@ -49,6 +50,7 @@ use crate::{
         WorkflowStateCounts,
     },
     policy::{PolicyDecision, WorkflowPolicy},
+    provider_credentials::{self, CredentialCipher, CredentialMetadata},
     redis_wake::RedisWakePublisher,
     worker_auth::WorkerCredential,
     worker_registry::{WorkerRegistry, WorkerRegistryError},
@@ -70,6 +72,7 @@ pub struct AppState {
     pub(crate) python_remote_handler_ids: Vec<String>,
     pub(crate) execution: ExecutionConfig,
     pub(crate) redis_wake: Option<RedisWakePublisher>,
+    pub(crate) provider_sessions: crate::provider_session::ProviderSessionStore,
 }
 
 pub fn build_router(config: AppConfig) -> Router {
@@ -157,13 +160,14 @@ fn build_router_internal_with_redis(
         python_remote_handler_ids: config.worker_control.python_handler_allowlist.clone(),
         execution: config.execution.clone(),
         redis_wake,
+        provider_sessions: crate::provider_session::ProviderSessionStore::new(),
     };
 
     let mut router = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/version", get(health::version))
-        .route("/v1/workflows", get(list_workflows).post(create_workflow))
+        .route("/v1/workflows", get(list_workflows))
         .route("/v1/workflow-handlers", get(list_workflow_handlers))
         .route("/v1/workflows/{id}", get(get_workflow))
         .route("/v1/workflows/{id}/graph", get(get_workflow_graph))
@@ -196,13 +200,36 @@ fn build_router_internal_with_redis(
         .route("/v1/console/workers/{id}", get(get_console_worker))
         .route("/v1/console/evaluations", get(list_console_evaluations));
 
+    router = router.route("/v1/provider-sessions", post(start_provider_session));
+
     let operator_routes = Router::new()
+        .route("/v1/workflows", post(create_workflow))
         .route("/v1/approvals", get(list_pending_approvals))
         .route("/v1/approvals/{id}", get(get_approval))
         .route("/v1/approvals/{id}/history", get(list_approval_history))
         .route("/v1/approvals/{id}/approve", post(approve_request))
         .route("/v1/approvals/{id}/reject", post(reject_request))
         .route("/v1/workflows/{id}/policy", get(get_workflow_policy))
+        .route(
+            "/v1/provider-credentials",
+            get(list_provider_credentials).post(create_provider_credential),
+        )
+        .route(
+            "/v1/provider-credentials/rotate-key",
+            post(rotate_provider_credentials),
+        )
+        .route(
+            "/v1/provider-credentials/{id}",
+            put(update_provider_credential).delete(delete_provider_credential),
+        )
+        .route(
+            "/v1/provider-credentials/{id}/verify",
+            post(verify_provider_credential),
+        )
+        .route(
+            "/v1/provider-sessions",
+            get(read_provider_session).delete(delete_provider_session),
+        )
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -220,6 +247,22 @@ fn build_router_internal_with_redis(
             .route(
                 "/v1/workers/{id}/tasks/{attempt_id}/start",
                 post(start_remote_task),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/credential",
+                post(resolve_remote_credential),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/inference/reserve",
+                post(reserve_remote_inference),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/inference/dispatched",
+                post(mark_remote_inference_dispatched),
+            )
+            .route(
+                "/v1/workers/{id}/tasks/{attempt_id}/inference/complete",
+                post(complete_remote_inference),
             )
             .route(
                 "/v1/workers/{id}/tasks/{attempt_id}/heartbeat",
@@ -276,6 +319,245 @@ fn build_router_internal_with_redis(
         )
 }
 
+#[derive(Serialize)]
+struct ProviderCredentialPage {
+    credentials: Vec<CredentialMetadata>,
+}
+
+#[derive(Serialize)]
+struct ProviderCredentialRotationResponse {
+    rotated_credentials: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateProviderCredentialRequest {
+    provider_id: String,
+    display_name: String,
+    model_id: String,
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateProviderCredentialRequest {
+    display_name: String,
+    model_id: String,
+    api_key: Option<String>,
+}
+
+async fn list_provider_credentials(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+) -> Result<Json<ProviderCredentialPage>, ApiError> {
+    let repository = credential_repository(&state)?;
+    let credentials =
+        provider_credentials::list_metadata(repository.pool(), operator.credential_id)
+            .await
+            .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    Ok(Json(ProviderCredentialPage { credentials }))
+}
+
+async fn create_provider_credential(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    payload: Result<Json<CreateProviderCredentialRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<CredentialMetadata>), ApiError> {
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let api_key = Zeroizing::new(request.api_key);
+    validate_provider_credential(
+        &request.provider_id,
+        &request.display_name,
+        &request.model_id,
+        Some(api_key.as_str()),
+    )?;
+    let cipher =
+        CredentialCipher::from_environment().map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    let repository = credential_repository(&state)?;
+    let metadata = CredentialMetadata {
+        id: uuid::Uuid::new_v4(),
+        provider_id: request.provider_id,
+        display_name: request.display_name,
+        model_id: request.model_id,
+        status: "configured".to_owned(),
+        verification_level: "configured".to_owned(),
+        last_error_code: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        last_verified_at: None,
+        has_credential: true,
+    };
+    let encrypted = cipher
+        .encrypt(
+            metadata.id,
+            operator.credential_id,
+            &metadata.provider_id,
+            api_key.as_bytes(),
+        )
+        .map_err(|_| ApiError::BadRequest)?;
+    let created = provider_credentials::create_credential(
+        repository.pool(),
+        operator.credential_id,
+        &metadata,
+        &encrypted,
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_provider_credential(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<uuid::Uuid>, PathRejection>,
+    payload: Result<Json<UpdateProviderCredentialRequest>, JsonRejection>,
+) -> Result<Json<CredentialMetadata>, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let api_key = request.api_key.map(Zeroizing::new);
+    validate_provider_credential(
+        "openai",
+        &request.display_name,
+        &request.model_id,
+        api_key.as_ref().map(|value| value.as_str()),
+    )?;
+    let repository = credential_repository(&state)?;
+    let encrypted = if let Some(api_key) = api_key {
+        let cipher = CredentialCipher::from_environment()
+            .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+        // Provider identity is fetched only through the owner-scoped row below.
+        let provider_id: Option<String> = sqlx::query_scalar(
+            "SELECT provider_id FROM provider_credentials WHERE id = $1 AND owner_credential_id = $2",
+        )
+        .bind(id)
+        .bind(operator.credential_id)
+        .fetch_optional(repository.pool())
+        .await
+        .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+        let Some(provider_id) = provider_id else {
+            return Err(ApiError::NotFound);
+        };
+        Some(
+            cipher
+                .encrypt(id, operator.credential_id, &provider_id, api_key.as_bytes())
+                .map_err(|_| ApiError::BadRequest)?,
+        )
+    } else {
+        None
+    };
+    let updated = provider_credentials::update_credential(
+        repository.pool(),
+        operator.credential_id,
+        id,
+        &request.display_name,
+        &request.model_id,
+        encrypted.as_ref(),
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?
+    .ok_or(ApiError::NotFound)?;
+    Ok(Json(updated))
+}
+
+async fn delete_provider_credential(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<uuid::Uuid>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest)?;
+    let repository = credential_repository(&state)?;
+    let deleted =
+        provider_credentials::delete_credential(repository.pool(), operator.credential_id, id)
+            .await
+            .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    if !deleted {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn verify_provider_credential(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<uuid::Uuid>, PathRejection>,
+) -> Result<Json<provider_credentials::CredentialVerification>, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest)?;
+    let cipher =
+        CredentialCipher::from_environment().map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    let repository = credential_repository(&state)?;
+    let result = provider_credentials::verify_credential(
+        repository.pool(),
+        operator.credential_id,
+        id,
+        &cipher,
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?
+    .ok_or(ApiError::NotFound)?;
+    Ok(Json(result))
+}
+
+async fn rotate_provider_credentials(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+) -> Result<Json<ProviderCredentialRotationResponse>, ApiError> {
+    let cipher =
+        CredentialCipher::from_environment().map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    let repository = credential_repository(&state)?;
+    let rotated = provider_credentials::rotate_owner_credentials(
+        repository.pool(),
+        operator.credential_id,
+        &cipher,
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    Ok(Json(ProviderCredentialRotationResponse {
+        rotated_credentials: rotated,
+    }))
+}
+
+fn credential_repository(state: &AppState) -> Result<&WorkflowRepository, ApiError> {
+    state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::CredentialStoreUnavailable)
+}
+
+fn validate_provider_credential(
+    provider_id: &str,
+    display_name: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+) -> Result<(), ApiError> {
+    if !matches!(
+        provider_id,
+        "openai" | "groq" | "anthropic" | "gemini" | "openrouter"
+    ) || !valid_credential_text(display_name, 100)
+        || !valid_model_id(model_id)
+        || api_key.is_some_and(|value| !valid_credential_text(value, 4096))
+    {
+        return Err(ApiError::BadRequest);
+    }
+    Ok(())
+}
+
+fn valid_model_id(value: &str) -> bool {
+    valid_credential_text(value, 200)
+        && !value
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+}
+
+fn valid_credential_text(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateWorkflowRequest {
@@ -283,6 +565,8 @@ struct CreateWorkflowRequest {
     input: Value,
     #[serde(default)]
     steps: Vec<CreateStepRequest>,
+    #[serde(default)]
+    dataflow_version: Option<u8>,
     #[serde(default)]
     policy: Option<WorkflowPolicy>,
 }
@@ -670,8 +954,27 @@ async fn operator_authentication(
         Ok(None) => return ApiError::OperatorAuthorityUnconfigured.into_response(),
         Err(error) => return ApiError::Persistence(error).into_response(),
     };
-    let Some(operator) = authority.authenticate(request.headers()) else {
-        return ApiError::OperatorUnauthorized.into_response();
+    let direct_operator = authority.authenticate(request.headers());
+    let session = state.provider_sessions.authenticate(request.headers());
+    let operator = match (direct_operator, session) {
+        (Some(operator), _) => operator,
+        (None, Some(session))
+            if session.operator.credential_id == authority.credential_id()
+                && session.operator.generation == authority.generation() =>
+        {
+            if is_mutating(request.method())
+                && !crate::provider_session::ProviderSessionStore::validate_csrf(
+                    request.headers(),
+                    &session,
+                )
+            {
+                return ApiError::SessionCsrfRequired.into_response();
+            }
+            let operator = session.operator;
+            request.extensions_mut().insert(session);
+            operator
+        }
+        _ => return ApiError::OperatorUnauthorized.into_response(),
     };
     request.extensions_mut().insert(operator);
     let mut response = next.run(request).await;
@@ -680,6 +983,103 @@ async fn operator_authentication(
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+fn is_mutating(method: &axum::http::Method) -> bool {
+    matches!(
+        *method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    )
+}
+
+#[derive(Serialize)]
+struct ProviderSessionResponse {
+    csrf_token: String,
+    expires_at: DateTime<Utc>,
+}
+
+async fn start_provider_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response<Body>, ApiError> {
+    let repository = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::OperatorAuthorityUnconfigured)?;
+    let operator = authenticate_operator(&headers, repository).await?;
+    let (token, csrf_token, expires_at) = state
+        .provider_sessions
+        .issue(operator)
+        .ok_or(ApiError::ProviderSessionUnavailable)?;
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/api/v1; Max-Age={}",
+        crate::provider_session::COOKIE_NAME,
+        token,
+        crate::provider_session::SESSION_TTL.as_secs()
+    );
+    let mut response = (
+        StatusCode::CREATED,
+        Json(ProviderSessionResponse {
+            csrf_token,
+            expires_at,
+        }),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_str(&cookie).map_err(|_| ApiError::Internal)?,
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn read_provider_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ProviderSessionResponse>, ApiError> {
+    let identity = state
+        .provider_sessions
+        .authenticate(&headers)
+        .ok_or(ApiError::OperatorUnauthorized)?;
+    let csrf_token = state
+        .provider_sessions
+        .csrf_for(&identity)
+        .ok_or(ApiError::OperatorUnauthorized)?;
+    Ok(Json(ProviderSessionResponse {
+        csrf_token,
+        expires_at: identity.expires_at_utc,
+    }))
+}
+
+async fn delete_provider_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response<Body>, ApiError> {
+    let identity = state
+        .provider_sessions
+        .authenticate(&headers)
+        .ok_or(ApiError::OperatorUnauthorized)?;
+    if !state.provider_sessions.revoke(&identity) {
+        return Err(ApiError::OperatorUnauthorized);
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_static(
+            "agentrix_provider_session=; HttpOnly; SameSite=Strict; Path=/api/v1; Max-Age=0",
+        ),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 async fn authenticate_operator(
@@ -852,6 +1252,241 @@ async fn start_remote_task(
         )
         .await
         .map_err(ApiError::Persistence)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveCredentialRequest {
+    registration_generation: u64,
+    workflow_id: uuid::Uuid,
+    step_id: uuid::Uuid,
+    attempt_id: uuid::Uuid,
+    fencing_token: i64,
+    credential_id: uuid::Uuid,
+    provider_id: String,
+    model_id: String,
+}
+
+async fn resolve_remote_credential(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<ResolveCredentialRequest>, JsonRejection>,
+) -> Result<Json<crate::worker_secret::CredentialEnvelope>, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    if request.attempt_id != attempt_id
+        || request.registration_generation == 0
+        || request.fencing_token <= 0
+        || request.model_id.is_empty()
+        || request.model_id.len() > 200
+        || !matches!(
+            request.provider_id.as_str(),
+            "openai" | "groq" | "anthropic" | "gemini" | "openrouter"
+        )
+    {
+        return Err(ApiError::BadRequest);
+    }
+    let binding = provider_credentials::AttemptCredential {
+        credential_id: request.credential_id,
+        workflow_id: request.workflow_id,
+        step_id: request.step_id,
+        attempt_id,
+        worker_id: worker_id.as_uuid().to_owned(),
+        registration_generation: i64::try_from(request.registration_generation)
+            .map_err(|_| ApiError::BadRequest)?,
+        fencing_token: request.fencing_token,
+        provider_id: request.provider_id.clone(),
+        model_id: request.model_id.clone(),
+    };
+    let repository = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let cipher =
+        CredentialCipher::from_environment().map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    let resolved =
+        provider_credentials::resolve_attempt_credential(repository.pool(), &cipher, &binding)
+            .await
+            .map_err(|_| ApiError::CredentialStoreUnavailable)?
+            .ok_or(ApiError::CredentialAccessDenied)?;
+    let worker_auth = state
+        .worker_auth
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?;
+    let envelope = crate::worker_secret::CredentialEnvelope::seal(
+        worker_auth.envelope_key(),
+        crate::worker_secret::EnvelopeBinding {
+            worker_id: worker_id.as_uuid().to_owned(),
+            worker_generation: request.registration_generation as i64,
+            workflow_id: request.workflow_id,
+            step_id: request.step_id,
+            attempt_id,
+            fencing_token: request.fencing_token,
+            credential_id: request.credential_id,
+            provider_id: request.provider_id,
+            model_id: request.model_id,
+            inference_attempt_id: resolved.inference_attempt_id,
+        },
+        resolved.secret,
+    )
+    .map_err(|_| ApiError::Internal)?;
+    Ok(Json(envelope))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceAttemptRequest {
+    registration_generation: u64,
+    workflow_id: uuid::Uuid,
+    step_id: uuid::Uuid,
+    attempt_id: uuid::Uuid,
+    fencing_token: i64,
+    inference_attempt_id: uuid::Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompleteInferenceRequest {
+    registration_generation: u64,
+    workflow_id: uuid::Uuid,
+    step_id: uuid::Uuid,
+    attempt_id: uuid::Uuid,
+    fencing_token: i64,
+    inference_attempt_id: uuid::Uuid,
+    request_id: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    latency_ms: i64,
+    finish_reason: Option<String>,
+    result: Value,
+}
+
+fn inference_binding(
+    worker_id: WorkerId,
+    request: &InferenceAttemptRequest,
+    path_attempt_id: uuid::Uuid,
+) -> Result<provider_credentials::InferenceTransitionBinding, ApiError> {
+    if request.attempt_id != path_attempt_id
+        || request.registration_generation == 0
+        || request.fencing_token <= 0
+    {
+        return Err(ApiError::BadRequest);
+    }
+    Ok(provider_credentials::InferenceTransitionBinding {
+        inference_attempt_id: request.inference_attempt_id,
+        workflow_id: request.workflow_id,
+        step_id: request.step_id,
+        attempt_id: path_attempt_id,
+        worker_id: worker_id.as_uuid().to_owned(),
+        registration_generation: i64::try_from(request.registration_generation)
+            .map_err(|_| ApiError::BadRequest)?,
+        fencing_token: request.fencing_token,
+    })
+}
+
+async fn reserve_remote_inference(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<InferenceAttemptRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let binding = inference_binding(worker_id, &request, attempt_id)?;
+    let pool = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?
+        .pool();
+    if !provider_credentials::transition_inference_attempt(
+        pool,
+        &binding,
+        "PREPARED",
+        "DISPATCH_RESERVED",
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?
+    {
+        return Err(ApiError::CredentialAccessDenied);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mark_remote_inference_dispatched(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<InferenceAttemptRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let binding = inference_binding(worker_id, &request, attempt_id)?;
+    let pool = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?
+        .pool();
+    if !provider_credentials::transition_inference_attempt(
+        pool,
+        &binding,
+        "DISPATCH_RESERVED",
+        "DISPATCHED",
+    )
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?
+    {
+        return Err(ApiError::CredentialAccessDenied);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn complete_remote_inference(
+    State(state): State<AppState>,
+    path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
+    payload: Result<Json<CompleteInferenceRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    ensure_remote_execution(&state)?;
+    let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    let binding = provider_credentials::InferenceTransitionBinding {
+        inference_attempt_id: request.inference_attempt_id,
+        workflow_id: request.workflow_id,
+        step_id: request.step_id,
+        attempt_id: attempt_id,
+        worker_id: worker_id.as_uuid().to_owned(),
+        registration_generation: i64::try_from(request.registration_generation)
+            .map_err(|_| ApiError::BadRequest)?,
+        fencing_token: request.fencing_token,
+    };
+    if request.attempt_id != attempt_id
+        || binding.registration_generation <= 0
+        || binding.fencing_token <= 0
+    {
+        return Err(ApiError::BadRequest);
+    }
+    let completion = provider_credentials::InferenceCompletion {
+        request_id: request.request_id,
+        input_tokens: request.input_tokens,
+        output_tokens: request.output_tokens,
+        reasoning_tokens: request.reasoning_tokens,
+        latency_ms: request.latency_ms,
+        finish_reason: request.finish_reason,
+        result: request.result,
+    };
+    let pool = state
+        .repository
+        .as_ref()
+        .ok_or(ApiError::WorkerControlDisabled)?
+        .pool();
+    if !provider_credentials::complete_inference_attempt(pool, &binding, &completion)
+        .await
+        .map_err(|_| ApiError::CredentialStoreUnavailable)?
+    {
+        return Err(ApiError::CredentialAccessDenied);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2063,7 +2698,7 @@ async fn get_workflow_graph(
 
 async fn create_workflow(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(operator): Extension<AuthenticatedOperator>,
     payload: Result<Json<CreateWorkflowRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(request) = payload.map_err(|rejection| {
@@ -2080,9 +2715,12 @@ async fn create_workflow(
         policy
             .validate()
             .map_err(|_| ApiError::Persistence(PersistenceError::InvalidPolicy))?;
-        authenticate_operator(&headers, required_repository(&state)?).await?;
     }
     let graph_mode = request.steps.iter().any(|step| step.depends_on.is_some());
+    let dataflow_version = request.dataflow_version.unwrap_or(0);
+    if dataflow_version > 1 || (dataflow_version == 1 && !graph_mode) {
+        return Err(ApiError::BadRequest);
+    }
     if graph_mode
         && request
             .steps
@@ -2141,8 +2779,10 @@ async fn create_workflow(
     let policy = request.policy;
     let policy_was_configured = policy.is_some();
     let record = if graph_mode {
-        let mut graph =
-            WorkflowGraphCreate::new(workflow, dependencies).map_err(|_| ApiError::BadRequest)?;
+        let mut graph = WorkflowGraphCreate::new(workflow, dependencies)
+            .map_err(|_| ApiError::BadRequest)?
+            .with_dataflow_version(dataflow_version)
+            .with_owner(operator.credential_id);
         if let Some(policy) = policy {
             graph = graph
                 .with_policy(policy)
@@ -2159,6 +2799,7 @@ async fn create_workflow(
         let dependencies = step_ids.windows(2).map(|pair| (pair[1], pair[0])).collect();
         let graph = WorkflowGraphCreate::new(workflow, dependencies)
             .map_err(|_| ApiError::BadRequest)?
+            .with_owner(operator.credential_id)
             .with_policy(policy)
             .map_err(|_| ApiError::Persistence(PersistenceError::InvalidPolicy))?;
         let repository = required_repository(&state)?;
@@ -2169,10 +2810,18 @@ async fn create_workflow(
         }
     } else {
         let repository = required_repository(&state)?;
+        let dependencies = workflow
+            .steps
+            .windows(2)
+            .map(|pair| (pair[1].id, pair[0].id))
+            .collect();
+        let graph = WorkflowGraphCreate::new(workflow, dependencies)
+            .map_err(|_| ApiError::BadRequest)?
+            .with_owner(operator.credential_id);
         if state.remote_execution_enabled {
-            repository.create_remote_workflow(workflow).await
+            repository.create_remote_workflow_graph(graph).await
         } else {
-            repository.create_workflow(workflow).await
+            repository.create_workflow_graph(graph).await
         }
     }
     .map_err(ApiError::Persistence)?;
@@ -3049,7 +3698,9 @@ fn route_label(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_router, decode_cursor, encode_cursor, route_label};
+    use super::{
+        build_router, decode_cursor, encode_cursor, route_label, validate_provider_credential,
+    };
     use crate::config::{AppConfig, PersistenceMode};
     use axum::{
         body::Body,
@@ -3094,6 +3745,76 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn provider_credential_routes_fail_closed_without_operator_authority() {
+        for (method, uri) in [
+            ("GET", "/v1/provider-credentials"),
+            ("POST", "/v1/provider-credentials"),
+            (
+                "PUT",
+                "/v1/provider-credentials/8e04c6ea-3c56-442b-88f0-a451a906af93",
+            ),
+            (
+                "DELETE",
+                "/v1/provider-credentials/8e04c6ea-3c56-442b-88f0-a451a906af93",
+            ),
+        ] {
+            let response = build_router(AppConfig::default())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+
+    #[test]
+    fn provider_credentials_reject_unknown_providers_and_unsafe_model_ids() {
+        assert!(
+            validate_provider_credential(
+                "openrouter",
+                "Team account",
+                "openai/gpt-oss-120b",
+                Some("synthetic-key")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_provider_credential(
+                "custom-url-provider",
+                "Team account",
+                "model-name",
+                Some("synthetic-key")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_provider_credential(
+                "openai",
+                "Team account",
+                "../external",
+                Some("synthetic-key")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_provider_credential(
+                "openai",
+                "Team account",
+                "model-name",
+                Some("synthetic-key\n")
+            )
+            .is_err()
+        );
     }
 
     #[test]

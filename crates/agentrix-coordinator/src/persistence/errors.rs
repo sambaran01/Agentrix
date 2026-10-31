@@ -36,6 +36,8 @@ pub enum PersistenceError {
     InvalidLeaseDuration,
     #[error("workflow payload exceeds the configured limit")]
     PayloadTooLarge,
+    #[error("workflow JSON exceeds the maximum nesting depth")]
+    JsonTooDeep,
     #[error("workflow has too many steps")]
     TooManySteps,
     #[error("requested state transition is invalid")]
@@ -62,6 +64,8 @@ pub enum PersistenceError {
     OperatorAuthorityMissing,
     #[error("policy data is invalid or unsupported")]
     InvalidPolicy,
+    #[error("typed workflow data bindings are invalid or unavailable")]
+    InvalidDataflow,
     #[error("persisted state contains an unsupported status")]
     CorruptState,
 }

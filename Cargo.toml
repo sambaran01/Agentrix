@@ -20,6 +20,7 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+ring = "0.17"
 sqlx = { version = "0.8.6", default-features = false, features = ["chrono", "json", "macros", "migrate", "postgres", "runtime-tokio-rustls", "uuid"] }
 subtle = "2.6"
 thiserror = "2"
@@ -31,6 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 redis = { version = "1.0.4", default-features = false, features = ["tokio-comp", "streams"] }
 uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = "1"
 opentelemetry = "0.33.0"
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["rt-tokio", "trace", "internal-logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }

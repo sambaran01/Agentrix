@@ -16,6 +16,7 @@ dependencies = [
  "opentelemetry_sdk",
  "redis",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -29,6 +30,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

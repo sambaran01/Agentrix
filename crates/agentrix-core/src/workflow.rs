@@ -235,23 +235,22 @@ fn validate_transition(
     } else {
         matches!(
             (current, requested),
-            ("PENDING", "RUNNING" | "WAITING_APPROVAL" | "CANCELLED")
-                | (
-                    "WAITING_APPROVAL",
-                    "PENDING" | "NEEDS_ATTENTION" | "CANCELLED"
-                )
-                | (
-                    "RUNNING",
-                    "COMPLETED" | "FAILED" | "CANCELLED" | "RETRY_WAIT" | "NEEDS_ATTENTION"
-                )
-                | (
-                    "RETRY_WAIT",
-                    "RUNNING" | "FAILED" | "CANCELLED" | "NEEDS_ATTENTION"
-                )
-                | (
-                    "NEEDS_ATTENTION",
-                    "COMPLETED" | "RETRY_WAIT" | "RUNNING" | "FAILED" | "CANCELLED"
-                )
+            (
+                "PENDING",
+                "RUNNING" | "WAITING_APPROVAL" | "FAILED" | "CANCELLED"
+            ) | (
+                "WAITING_APPROVAL",
+                "PENDING" | "NEEDS_ATTENTION" | "CANCELLED"
+            ) | (
+                "RUNNING",
+                "COMPLETED" | "FAILED" | "CANCELLED" | "RETRY_WAIT" | "NEEDS_ATTENTION"
+            ) | (
+                "RETRY_WAIT",
+                "RUNNING" | "FAILED" | "CANCELLED" | "NEEDS_ATTENTION"
+            ) | (
+                "NEEDS_ATTENTION",
+                "COMPLETED" | "RETRY_WAIT" | "RUNNING" | "FAILED" | "CANCELLED"
+            )
         )
     };
 

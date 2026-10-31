@@ -84,6 +84,14 @@ impl OperatorAuthority {
         }
     }
 
+    pub const fn credential_id(&self) -> Uuid {
+        self.credential_id
+    }
+
+    pub const fn generation(&self) -> i64 {
+        self.generation
+    }
+
     /// Authenticate exactly one bounded versioned Bearer credential.
     pub fn authenticate(&self, headers: &HeaderMap) -> Option<AuthenticatedOperator> {
         let mut values = headers.get_all(AUTHORIZATION).iter();

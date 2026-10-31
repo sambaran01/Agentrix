@@ -12,6 +12,17 @@ pub struct TestDatabase {
 }
 
 impl TestDatabase {
+    pub async fn provision_test_operator(&self) -> String {
+        let token = format!("agx_op_v1_{}", "1".repeat(64));
+        let verifier = agentrix_coordinator::operator_auth::verifier_for_token(&token)
+            .expect("test operator token format");
+        self.repository
+            .provision_operator_authority(Uuid::new_v4(), verifier)
+            .await
+            .expect("provision test operator authority");
+        token
+    }
+
     pub async fn new() -> Self {
         let database_url = env::var("AGENTRIX_TEST_DATABASE_URL")
             .expect("AGENTRIX_TEST_DATABASE_URL must point to an isolated agentrix_test database");

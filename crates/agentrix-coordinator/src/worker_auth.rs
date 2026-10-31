@@ -11,13 +11,22 @@ const MAX_AUTHORIZATION_BYTES: usize = MAX_TOKEN_BYTES + BEARER_PREFIX_BYTES;
 #[derive(Clone, PartialEq, Eq)]
 pub struct WorkerCredential {
     digest: [u8; 32],
+    envelope_key: [u8; 32],
 }
 
 impl WorkerCredential {
     pub fn from_token(token: &str) -> Self {
+        let mut envelope_hasher = Sha256::new();
+        envelope_hasher.update(b"agentrix:worker-envelope:v1\0");
+        envelope_hasher.update(token.as_bytes());
         Self {
             digest: Sha256::digest(token.as_bytes()).into(),
+            envelope_key: envelope_hasher.finalize().into(),
         }
+    }
+
+    pub(crate) const fn envelope_key(&self) -> &[u8; 32] {
+        &self.envelope_key
     }
 
     pub fn verify_headers(&self, headers: &HeaderMap) -> bool {

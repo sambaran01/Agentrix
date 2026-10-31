@@ -79,6 +79,32 @@ def test_model_discovery_is_bounded_cached_and_does_not_invent_capabilities() ->
     assert provider.capabilities_for_model("llama-model") is None
 
 
+def test_model_discovery_reports_only_the_uncached_http_status() -> None:
+    class RawModels:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list(self) -> object:
+            self.calls += 1
+            return SimpleNamespace(
+                http_response=SimpleNamespace(status_code=200),
+                parse=lambda: SimpleNamespace(data=[SimpleNamespace(id="llama-model")]),
+            )
+
+    models = RawModels()
+    client = SimpleNamespace(
+        with_options=lambda **_kwargs: client,
+        models=SimpleNamespace(with_raw_response=models),
+    )
+    provider = GroqProvider(client=client, model_cache_ttl_seconds=30)
+
+    assert asyncio.run(provider.list_models()) == ("llama-model",)
+    assert provider.last_model_list_status == 200
+    assert asyncio.run(provider.list_models()) == ("llama-model",)
+    assert provider.last_model_list_status is None
+    assert models.calls == 1
+
+
 @pytest.mark.parametrize(
     ("status", "expected"),
     [(401, ProviderAuthenticationError), (429, ProviderRateLimitError)],

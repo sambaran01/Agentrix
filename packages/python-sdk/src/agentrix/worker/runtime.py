@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from time import monotonic_ns
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 try:
     import httpx
@@ -26,6 +26,7 @@ from agentrix.durable.models import ErrorCategory
 from agentrix.telemetry import Telemetry, configure_telemetry
 
 from .config import WorkerConfig
+from .credentials import decrypt_credential_envelope
 from .diagnostics import DiagnosticRecorder, elapsed_milliseconds
 from .errors import (
     UnknownWorkerHandlerError,
@@ -41,6 +42,8 @@ from .protocol import (
     CoordinatorErrorEnvelope,
     DiagnosticSpanBatch,
     FailedOutcome,
+    InferenceCompletionRequest,
+    InferenceLifecycleRequest,
     LostLease,
     NoWorkAvailable,
     PythonRuntime,
@@ -54,6 +57,8 @@ from .protocol import (
     TaskResultAcknowledgement,
     TaskResultSubmission,
     WorkerCapabilities,
+    WorkerCredentialRequest,
+    WorkerCredentialResponse,
     WorkerFeature,
     WorkerHeartbeatRequest,
     WorkerHeartbeatResponse,
@@ -61,7 +66,12 @@ from .protocol import (
     WorkerRegisterRequest,
     WorkerRegistrationResponse,
 )
-from .registry import WorkerExecutionContext, WorkerRegistry
+from .registry import (
+    HandlerSafety,
+    InferenceLifecycle,
+    WorkerExecutionContext,
+    WorkerRegistry,
+)
 
 _FEATURES = (
     WorkerFeature.REGISTRATION_V1,
@@ -71,6 +81,21 @@ _FEATURES = (
     WorkerFeature.PYTHON_EXECUTION_V1,
 )
 _LOGGER = logging.getLogger("agentrix.worker")
+
+
+def validate_handler_execution_contract(
+    safety: HandlerSafety, assignment: TaskAssignment
+) -> str | None:
+    """Reject ambiguous retry/effect contracts before invoking a handler."""
+
+    policy = assignment.retry_policy.handler_safety
+    if safety is HandlerSafety.PURE:
+        if policy != "PURE":
+            return "handler_safety_mismatch"
+        return None
+    if policy != "NON_REPEATABLE":
+        return "handler_safety_mismatch"
+    return None
 
 
 class _WorkerHttpError(WorkerError):
@@ -93,7 +118,9 @@ class Worker:
         self.registry = registry
         self.config = config or WorkerConfig.from_env()
         self.config.validate()
-        if not set(registry.identifiers()).issubset(set(registry.pure_identifiers())):
+        if not set(registry.identifiers()).issubset(
+            set(registry.pure_identifiers()) | set(registry.effectful_identifiers())
+        ):
             raise WorkerConfigurationError(
                 "worker registry contains unsupported handlers"
             )
@@ -377,11 +404,13 @@ class Worker:
             telemetry=self._telemetry,
             enabled=self.config.diagnostics_enabled,
         )
-        if assignment.retry_policy.handler_safety != "PURE":
+        handler_safety = self.registry.safety_for(assignment.handler_id)
+        contract_error = validate_handler_execution_contract(handler_safety, assignment)
+        if contract_error is not None:
             diagnostics.add_attempt(
                 success=False,
                 duration_ms=0,
-                error_category="unsupported_safety",
+                error_category=contract_error,
             )
             try:
                 await self._submit_result(
@@ -389,7 +418,7 @@ class Worker:
                     assignment,
                     FailedOutcome(
                         outcome="failed",
-                        error_code="unsupported_safety",
+                        error_code=contract_error,
                         category=ErrorCategory.VALIDATION,
                     ),
                 )
@@ -398,6 +427,67 @@ class Worker:
             return
 
         cancellation = asyncio.Event()
+        provider_credential = None
+        inference_attempt_id = None
+        if handler_safety is HandlerSafety.EFFECTFUL:
+            try:
+                step_input = assignment.input
+                if not isinstance(step_input, dict):
+                    raise ValueError
+                credential_id_value = step_input.get("credential_id")
+                provider_id_value = step_input.get("provider_id")
+                model_id_value = step_input.get("model_id")
+                if (
+                    not isinstance(credential_id_value, str)
+                    or not isinstance(provider_id_value, str)
+                    or not isinstance(model_id_value, str)
+                ):
+                    raise ValueError
+                credential_id = UUID(credential_id_value)
+                if str(credential_id) != credential_id_value:
+                    raise ValueError
+                credential_request = WorkerCredentialRequest(
+                    registration_generation=assignment.registration_generation,
+                    workflow_id=assignment.workflow_id,
+                    step_id=assignment.step_id,
+                    attempt_id=assignment.attempt_id,
+                    fencing_token=assignment.fencing_token,
+                    credential_id=credential_id,
+                    provider_id=provider_id_value,
+                    model_id=model_id_value,
+                )
+                credential_response = await self._request(
+                    client,
+                    "POST",
+                    f"/v1/workers/{registration.worker_id}/tasks/{assignment.attempt_id}/credential",
+                    credential_request.model_dump(mode="json"),
+                )
+                credential_dto = WorkerCredentialResponse.model_validate(
+                    credential_response
+                )
+                inference_attempt_id = credential_dto.inference_attempt_id
+                provider_credential = decrypt_credential_envelope(
+                    credential_dto.envelope(),
+                    assignment=assignment,
+                    worker_token=self.config.auth_token,
+                )
+            except Exception:
+                diagnostics.add_attempt(
+                    success=False, duration_ms=0, error_category="credential_resolution"
+                )
+                try:
+                    await self._submit_result(
+                        client,
+                        assignment,
+                        FailedOutcome(
+                            outcome="failed",
+                            error_code="credential_resolution_failed",
+                            category=ErrorCategory.PERMANENT,
+                        ),
+                    )
+                finally:
+                    await self._submit_diagnostics(client, diagnostics)
+                return
         context = WorkerExecutionContext(
             workflow_id=assignment.workflow_id,
             step_id=assignment.step_id,
@@ -411,6 +501,13 @@ class Worker:
             has_input=assignment.has_input,
             cancellation=cancellation,
             diagnostics=diagnostics,
+            provider_credential=provider_credential,
+            inference_attempt_id=inference_attempt_id,
+            inference_lifecycle=(
+                None
+                if inference_attempt_id is None
+                else self._inference_lifecycle(client, assignment, inference_attempt_id)
+            ),
         )
         heartbeat = asyncio.create_task(
             self._step_heartbeat_loop(client, assignment, cancellation)
@@ -471,6 +568,8 @@ class Worker:
                 category=ErrorCategory.PERMANENT,
             )
         finally:
+            if provider_credential is not None:
+                provider_credential.clear()
             cancellation.set()
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
@@ -514,6 +613,86 @@ class Worker:
             _LOGGER.warning(
                 "diagnostic spans were not persisted; workflow execution is unaffected"
             )
+
+    def _inference_lifecycle(
+        self,
+        client: httpx.AsyncClient,
+        assignment: TaskAssignment,
+        inference_attempt_id: UUID,
+    ) -> InferenceLifecycle:
+        registration = self._required_registration()
+        path = (
+            f"/v1/workers/{registration.worker_id}/tasks/"
+            f"{assignment.attempt_id}/inference"
+        )
+
+        def body() -> InferenceLifecycleRequest:
+            return InferenceLifecycleRequest(
+                registration_generation=assignment.registration_generation,
+                workflow_id=assignment.workflow_id,
+                step_id=assignment.step_id,
+                attempt_id=assignment.attempt_id,
+                fencing_token=assignment.fencing_token,
+                inference_attempt_id=inference_attempt_id,
+            )
+
+        async def reserve() -> None:
+            try:
+                await self._request(
+                    client,
+                    "POST",
+                    f"{path}/reserve",
+                    body().model_dump(mode="json"),
+                    expected_status={204},
+                )
+            except WorkerError:
+                raise WorkerHandlerError("inference_admission_rejected") from None
+
+        async def mark_dispatched() -> None:
+            try:
+                await self._request(
+                    client,
+                    "POST",
+                    f"{path}/dispatched",
+                    body().model_dump(mode="json"),
+                    expected_status={204},
+                )
+            except WorkerError:
+                raise WorkerHandlerError("inference_dispatch_rejected") from None
+
+        async def complete(
+            *,
+            request_id: str | None,
+            input_tokens: int | None,
+            output_tokens: int | None,
+            reasoning_tokens: int | None,
+            latency_ms: int,
+            finish_reason: str | None,
+            result: Any,
+        ) -> None:
+            completion = InferenceCompletionRequest(
+                **body().model_dump(),
+                request_id=request_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                latency_ms=latency_ms,
+                finish_reason=finish_reason,
+                result=result,
+            )
+            await self._request(
+                client,
+                "POST",
+                f"{path}/complete",
+                completion.model_dump(mode="json"),
+                expected_status={204},
+            )
+
+        return InferenceLifecycle(
+            reserve=reserve,
+            mark_dispatched=mark_dispatched,
+            complete=complete,
+        )
 
     async def _step_heartbeat_loop(
         self,

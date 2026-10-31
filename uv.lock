@@ -79,13 +79,16 @@ studio = [
     { name = "uvicorn" },
 ]
 worker = [
+    { name = "cryptography" },
     { name = "httpx" },
+    { name = "openai" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.0,<3" },
     { name = "boto3", marker = "extra == 'bedrock'", specifier = ">=1.40,<2" },
+    { name = "cryptography", marker = "extra == 'worker'", specifier = ">=45,<51" },
     { name = "fastapi", marker = "extra == 'studio'", specifier = ">=0.115,<1" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=2.0,<3" },
     { name = "httpx", marker = "extra == 'durable'", specifier = ">=0.28,<1" },
@@ -98,6 +101,7 @@ requires-dist = [
     { name = "openai", marker = "extra == 'groq'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'openrouter'", specifier = ">=3.0,<4" },
+    { name = "openai", marker = "extra == 'worker'", specifier = ">=3.0,<4" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'otel'", specifier = ">=1.38,<2" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.38,<2" },

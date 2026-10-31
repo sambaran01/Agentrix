@@ -6,6 +6,10 @@ use agentrix_coordinator::persistence::{
 use agentrix_coordinator::{
     app::build_router_with_repository,
     config::{AppConfig, PersistenceMode},
+    provider_credentials::{
+        self, AttemptCredential, CredentialCipher, InferenceCompletion, InferenceTransitionBinding,
+    },
+    worker_auth::WorkerCredential,
 };
 use agentrix_core::{
     RunId, StepId, WorkerId,
@@ -42,6 +46,10 @@ async fn graph_api_request(
 fn graph_api_post(steps: serde_json::Value) -> Request<Body> {
     Request::post("/v1/workflows")
         .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!("Bearer agx_op_v1_{}", "1".repeat(64)),
+        )
         .body(Body::from(
             json!({"name":"api-graph", "input":{"secret":"workflow-secret"}, "steps": steps})
                 .to_string(),
@@ -57,6 +65,7 @@ async fn workflow_graph_api_preserves_legacy_chains_and_explicit_roots_in_both_e
         execution::{WorkerReadiness, reference_handlers},
     };
     let database = support::TestDatabase::migrated().await;
+    database.provision_test_operator().await;
     for remote in [false, true] {
         let config = AppConfig {
             persistence_mode: PersistenceMode::Postgres,
@@ -159,6 +168,7 @@ async fn workflow_graph_api_enforces_execution_handler_allowlists_before_persist
         execution::{WorkerReadiness, reference_handlers},
     };
     let database = support::TestDatabase::migrated().await;
+    database.provision_test_operator().await;
     let mut handlers = reference_handlers().unwrap();
     handlers
         .register(
@@ -217,6 +227,7 @@ async fn workflow_graph_api_enforces_execution_handler_allowlists_before_persist
 #[tokio::test]
 async fn workflow_graph_api_rejects_invalid_definitions_without_persisting_runs_or_events() {
     let database = support::TestDatabase::migrated().await;
+    database.provision_test_operator().await;
     let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));
     let first = StepId::new();
     let second = StepId::new();
@@ -284,6 +295,29 @@ async fn workflow_graph_api_rejects_invalid_definitions_without_persisting_runs_
             .fetch_one(database.repository.pool()).await.unwrap();
         assert_eq!(after, before);
     }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_creation_without_operator_authority_cannot_create_a_run() {
+    let database = support::TestDatabase::migrated().await;
+    let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));
+    let (status, body) = graph_api_request(
+        app,
+        Request::post("/v1/workflows")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"name":"anonymous","input":{},"steps":[]}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM workflow_runs")
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
     database.cleanup().await;
 }
 
@@ -532,6 +566,169 @@ async fn workflow_graph_preserves_explicit_roots_forward_edges_and_ordinal_read_
 }
 
 #[tokio::test]
+async fn versioned_dataflow_resolves_run_scoped_outputs_and_persists_each_attempt_input() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let source = StepId::new();
+    let consumer = StepId::new();
+    let workflow = WorkflowCreate {
+        id: run_id,
+        name: "typed-dataflow".to_owned(),
+        input: json!({"question": "What does the source say?"}),
+        steps: vec![
+            StepCreate {
+                id: source,
+                name: "retrieval".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"query": "literal"})),
+                retry_policy: RetryPolicy::default(),
+            },
+            StepCreate {
+                id: consumer,
+                name: "model".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({
+                    "question": {"$agentrix_ref": {
+                        "version": 1,
+                        "source": {"kind": "workflow_input", "path": ["question"]},
+                        "expected_type": "string"
+                    }},
+                    "evidence": {"$agentrix_ref": {
+                        "version": 1,
+                        "source": {"kind": "step_output", "step_id": source, "path": ["passages"]},
+                        "expected_type": "array"
+                    }}
+                })),
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    let graph = WorkflowGraphCreate::new(workflow, vec![(consumer, source)])
+        .unwrap()
+        .with_dataflow_version(1);
+    database
+        .repository
+        .create_workflow_graph(graph)
+        .await
+        .unwrap();
+
+    let worker = WorkerId::new();
+    let first = database
+        .repository
+        .claim_next_step(worker, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.step_id, source);
+    database
+        .repository
+        .complete_step(&first, json!({"passages": ["retrieved evidence"]}))
+        .await
+        .unwrap();
+
+    let second = database
+        .repository
+        .claim_next_step(worker, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.step_id, consumer);
+    let expected = json!({
+        "question": "What does the source say?",
+        "evidence": ["retrieved evidence"]
+    });
+    assert_eq!(second.input, Some(expected.clone()));
+    let persisted: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT resolved_input FROM workflow_step_attempts WHERE id = $1")
+            .bind(second.attempt_id)
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted, Some(expected));
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn missing_dataflow_output_fails_the_durable_run_instead_of_repolling_forever() {
+    let database = support::TestDatabase::migrated().await;
+    let run_id = RunId::new();
+    let source = StepId::new();
+    let consumer = StepId::new();
+    let workflow = WorkflowCreate {
+        id: run_id,
+        name: "missing-dataflow-value".to_owned(),
+        input: json!({}),
+        steps: vec![
+            StepCreate {
+                id: source,
+                name: "source".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"ok": true})),
+                retry_policy: RetryPolicy::default(),
+            },
+            StepCreate {
+                id: consumer,
+                name: "consumer".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"missing": {"$agentrix_ref": {
+                    "version": 1,
+                    "source": {"kind": "step_output", "step_id": source, "path": ["absent"]}
+                }}})),
+                retry_policy: RetryPolicy::default(),
+            },
+        ],
+    };
+    database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(workflow, vec![(consumer, source)])
+                .unwrap()
+                .with_dataflow_version(1),
+        )
+        .await
+        .unwrap();
+
+    let worker = WorkerId::new();
+    let first = database
+        .repository
+        .claim_next_step(worker, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .repository
+        .complete_step(&first, json!({"present": true}))
+        .await
+        .unwrap();
+    assert!(
+        database
+            .repository
+            .claim_next_step(worker, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let run_status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
+        .bind(run_id.as_uuid())
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+    let (step_status, error_code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM workflow_steps WHERE workflow_run_id = $1 AND id = $2",
+    )
+    .bind(run_id.as_uuid())
+    .bind(consumer.as_uuid())
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(run_status, "FAILED");
+    assert_eq!(step_status, "FAILED");
+    assert_eq!(error_code.as_deref(), Some("data_reference_invalid"));
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn workflow_graph_empty_edges_remain_roots_while_legacy_creation_builds_chains() {
     let database = support::TestDatabase::migrated().await;
     for remote in [false, true] {
@@ -584,6 +781,77 @@ async fn workflow_graph_empty_edges_remain_roots_while_legacy_creation_builds_ch
             assert_eq!(mode, if remote { "REMOTE" } else { "LOCAL" });
         }
     }
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn workflow_owner_is_persisted_immutably_and_legacy_runs_remain_ownerless() {
+    let database = support::TestDatabase::migrated().await;
+    let owner = uuid::Uuid::new_v4();
+    let owned_id = RunId::new();
+    let step_id = StepId::new();
+    let graph = WorkflowGraphCreate::new(
+        WorkflowCreate {
+            id: owned_id,
+            name: "owned-run".to_owned(),
+            input: json!({"question":"safe"}),
+            steps: vec![StepCreate {
+                id: step_id,
+                name: "identity".to_owned(),
+                handler_id: Some("json.identity".to_owned()),
+                input: Some(json!({"value":1})),
+                retry_policy: RetryPolicy::default(),
+            }],
+        },
+        vec![],
+    )
+    .unwrap()
+    .with_owner(owner);
+    database
+        .repository
+        .create_workflow_graph(graph)
+        .await
+        .unwrap();
+    let persisted_owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT owner_credential_id FROM workflow_runs WHERE id = $1")
+            .bind(owned_id.as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted_owner, Some(owner));
+
+    let mutation = sqlx::query("UPDATE workflow_runs SET owner_credential_id = $2 WHERE id = $1")
+        .bind(owned_id.as_uuid())
+        .bind(uuid::Uuid::new_v4())
+        .execute(database.repository.pool())
+        .await;
+    assert!(mutation.is_err(), "workflow owner must be immutable");
+    let owner_after: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT owner_credential_id FROM workflow_runs WHERE id = $1")
+            .bind(owned_id.as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+    assert_eq!(owner_after, Some(owner));
+
+    let legacy_id = RunId::new();
+    database
+        .repository
+        .create_workflow(WorkflowCreate {
+            id: legacy_id,
+            name: "legacy-ownerless".to_owned(),
+            input: json!({}),
+            steps: vec![],
+        })
+        .await
+        .unwrap();
+    let legacy_owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT owner_credential_id FROM workflow_runs WHERE id = $1")
+            .bind(legacy_id.as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+    assert_eq!(legacy_owner, None);
     database.cleanup().await;
 }
 
@@ -955,6 +1223,138 @@ async fn database_step_id_conflict_rolls_back_entire_workflow_creation() {
 }
 
 #[tokio::test]
+async fn encrypted_provider_credentials_are_owner_scoped_and_replaceable() {
+    use agentrix_coordinator::provider_credentials::{self, CredentialCipher, CredentialMetadata};
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    let database = support::TestDatabase::migrated().await;
+    let cipher = CredentialCipher::from_hex_key(&"a".repeat(64)).unwrap();
+    let owner = Uuid::new_v4();
+    let other_owner = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let secret = b"synthetic-provider-key-do-not-use";
+    let encrypted = cipher
+        .encrypt(id, owner, "openai", secret)
+        .expect("encrypts a synthetic secret");
+    let metadata = CredentialMetadata {
+        id,
+        provider_id: "openai".to_owned(),
+        display_name: "Synthetic OpenAI".to_owned(),
+        model_id: "test-model".to_owned(),
+        status: "configured".to_owned(),
+        verification_level: "configured".to_owned(),
+        last_error_code: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        last_verified_at: None,
+        has_credential: true,
+    };
+    let created = provider_credentials::create_credential(
+        database.repository.pool(),
+        owner,
+        &metadata,
+        &encrypted,
+    )
+    .await
+    .unwrap();
+    assert!(created.has_credential);
+    assert_eq!(
+        provider_credentials::list_metadata(database.repository.pool(), other_owner)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    let stored: (Vec<u8>, Vec<u8>, i16) = sqlx::query_as(
+        "SELECT ciphertext, nonce, key_version FROM provider_credentials WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert!(
+        !stored
+            .0
+            .windows(secret.len())
+            .any(|window| window == secret)
+    );
+    assert_eq!(stored.1.len(), 12);
+    assert_eq!(stored.2, 1);
+    assert!(
+        !serde_json::to_string(&created)
+            .unwrap()
+            .contains("synthetic-provider-key")
+    );
+
+    let rotating_cipher =
+        CredentialCipher::from_keyring(2, BTreeMap::from([(1, [0xaa; 32]), (2, [0xbb; 32])]))
+            .unwrap();
+    assert_eq!(
+        provider_credentials::rotate_owner_credentials(
+            database.repository.pool(),
+            owner,
+            &rotating_cipher,
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let (rotated_ciphertext, rotated_nonce, rotated_version): (Vec<u8>, Vec<u8>, i16) =
+        sqlx::query_as(
+            "SELECT ciphertext, nonce, key_version FROM provider_credentials WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(database.repository.pool())
+        .await
+        .unwrap();
+    assert_eq!(rotated_version, 2);
+    let rotated_nonce: [u8; 12] = rotated_nonce.try_into().unwrap();
+    assert_eq!(
+        rotating_cipher
+            .decrypt(
+                id,
+                owner,
+                "openai",
+                rotated_version,
+                rotated_nonce,
+                &rotated_ciphertext,
+            )
+            .unwrap(),
+        secret
+    );
+
+    let replacement = b"replacement-synthetic-provider-key";
+    let encrypted_replacement = rotating_cipher
+        .encrypt(id, owner, "openai", replacement)
+        .expect("encrypts replacement");
+    let updated = provider_credentials::update_credential(
+        database.repository.pool(),
+        owner,
+        id,
+        "Synthetic OpenAI",
+        "new-test-model",
+        Some(&encrypted_replacement),
+    )
+    .await
+    .unwrap()
+    .expect("owner can replace credential");
+    assert_eq!(updated.model_id, "new-test-model");
+    assert!(
+        !provider_credentials::delete_credential(database.repository.pool(), other_owner, id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider_credentials::delete_credential(database.repository.pool(), owner, id)
+            .await
+            .unwrap()
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn workflow_transitions_update_state_and_append_events_atomically() {
     let database = support::TestDatabase::migrated().await;
     let run_id = RunId::new();
@@ -1177,6 +1577,7 @@ async fn workflow_transition_rolls_back_when_event_append_fails() {
 #[tokio::test]
 async fn workflow_http_routes_create_and_query_without_echoing_input() {
     let database = support::TestDatabase::migrated().await;
+    database.provision_test_operator().await;
     let config = AppConfig {
         persistence_mode: PersistenceMode::Postgres,
         ..AppConfig::default()
@@ -1190,6 +1591,10 @@ async fn workflow_http_routes_create_and_query_without_echoing_input() {
                 .method("POST")
                 .uri("/v1/workflows")
                 .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer agx_op_v1_{}", "1".repeat(64)),
+                )
                 .body(Body::from(
                     r#"{"name":"http-run","input":{"api_token":"do-not-echo"},"steps":[{"name":"fetch"}]}"#,
                 ))
@@ -1202,6 +1607,20 @@ async fn workflow_http_routes_create_and_query_without_echoing_input() {
     let response_json: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
     assert!(!response_json.to_string().contains("do-not-echo"));
     let run_id = response_json["id"].as_str().unwrap();
+    let authenticated_owner = database
+        .repository
+        .operator_authority()
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let persisted_owner: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT owner_credential_id FROM workflow_runs WHERE id = $1")
+            .bind(run_id.parse::<RunId>().unwrap().as_uuid())
+            .fetch_one(database.repository.pool())
+            .await
+            .unwrap();
+    assert_eq!(persisted_owner, Some(authenticated_owner));
     let step_id = database
         .repository
         .list_steps(run_id.parse().unwrap(), 10, 0)
@@ -1299,6 +1718,10 @@ async fn workflow_http_routes_create_and_query_without_echoing_input() {
                 .method("POST")
                 .uri("/v1/workflows")
                 .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer agx_op_v1_{}", "1".repeat(64)),
+                )
                 .body(Body::from(
                     r#"{"name":"invalid","input":{},"untrusted":"never echo this"}"#,
                 ))
@@ -1525,6 +1948,7 @@ async fn workflow_metadata_survives_repository_recreation() {
 #[tokio::test]
 async fn coordinator_restart_keeps_workflow_queryable() {
     let database = support::TestDatabase::migrated().await;
+    database.provision_test_operator().await;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -1651,7 +2075,8 @@ async fn http_request(
     let mut stream = TcpStream::connect(address).await?;
     let body = body.unwrap_or("");
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer agx_op_v1_{}\r\nContent-Length: {}\r\n\r\n{body}",
+        "1".repeat(64),
         body.len()
     );
     stream.write_all(request.as_bytes()).await?;
@@ -1782,5 +2207,299 @@ async fn external_operation_http_resolution_is_versioned_and_hides_operation_key
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn attempt_credential_resolution_and_inference_completion_are_lease_bound() {
+    use agentrix_coordinator::persistence::{WorkflowCreate, WorkflowGraphCreate};
+    use agentrix_core::retry::RetryPolicy;
+    use uuid::Uuid;
+
+    let database = support::TestDatabase::migrated().await;
+    let pool = database.repository.pool();
+    let owner_id = Uuid::new_v4();
+    let other_owner_id = Uuid::new_v4();
+    let worker_id = WorkerId::new();
+    let worker_instance_id = Uuid::new_v4();
+    let worker_token = format!("{}", "w".repeat(64));
+    let worker_credential = WorkerCredential::from_token(&worker_token);
+    let handler_id = "python.agentrix.llm_model_call";
+    let worker_generation = 1_i64;
+    let fencing_token = 1_i64;
+    let workflow_id = RunId::new();
+    let step_id = StepId::new();
+    let attempt_id = Uuid::new_v4();
+    let credential_id = Uuid::new_v4();
+    let other_credential_id = Uuid::new_v4();
+    let model_id = "openai/gpt-oss-120b";
+    let api_key_canary = b"provider-canary-attempt-scope";
+    let cipher = CredentialCipher::from_hex_key(&"31".repeat(32)).unwrap();
+    let encrypted = cipher
+        .encrypt(credential_id, owner_id, "groq", api_key_canary)
+        .unwrap();
+    let other_encrypted = cipher
+        .encrypt(other_credential_id, other_owner_id, "groq", api_key_canary)
+        .unwrap();
+
+    let step_input = json!({
+        "credential_id": credential_id,
+        "provider_id": "groq",
+        "model_id": model_id,
+        "user_prompt": "Say hello."
+    });
+    let workflow = WorkflowCreate {
+        id: workflow_id,
+        name: "lease-bound-provider-test".to_owned(),
+        input: json!({"question":"hello"}),
+        steps: vec![StepCreate {
+            id: step_id,
+            name: "model".to_owned(),
+            handler_id: Some(handler_id.to_owned()),
+            input: Some(step_input.clone()),
+            retry_policy: RetryPolicy::default(),
+        }],
+    };
+    let graph = WorkflowGraphCreate::new(workflow, vec![])
+        .unwrap()
+        .with_owner(owner_id);
+    database
+        .repository
+        .create_remote_workflow_graph(graph)
+        .await
+        .unwrap();
+
+    sqlx::query("INSERT INTO provider_credentials (id, owner_credential_id, provider_id, display_name, model_id, ciphertext, nonce, key_version) VALUES ($1, $2, 'groq', 'Test model', $3, $4, $5, $6), ($7, $8, 'groq', 'Other owner model', $3, $9, $10, $11)")
+        .bind(credential_id)
+        .bind(owner_id)
+        .bind(model_id)
+        .bind(&encrypted.ciphertext)
+        .bind(encrypted.nonce.as_slice())
+        .bind(encrypted.key_version)
+        .bind(other_credential_id)
+        .bind(other_owner_id)
+        .bind(&other_encrypted.ciphertext)
+        .bind(other_encrypted.nonce.as_slice())
+        .bind(other_encrypted.key_version)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO worker_registrations (worker_id, instance_id, authentication_fingerprint, protocol_version, runtime_version, capabilities, registration_request, registration_generation, lifecycle_status, lease_expires_at, event_sequence) VALUES ($1, $2, $3, 'worker-protocol/v1', 'integration-test', $4, '{}'::jsonb, $5, 'ACTIVE', clock_timestamp() + INTERVAL '1 hour', 1)")
+        .bind(worker_id.as_uuid())
+        .bind(worker_instance_id)
+        .bind(worker_credential.fingerprint().as_slice())
+        .bind(json!({"handler_ids":[handler_id],"runtime":"python"}))
+        .bind(worker_generation)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_runs SET status = 'RUNNING', completed_at = NULL WHERE id = $1")
+        .bind(workflow_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, lease_expires_at, worker_registration_generation, resolved_input, handler_started_at) VALUES ($1, $2, $3, 1, $4, $5, 'RUNNING', clock_timestamp() + INTERVAL '10 minutes', $6, $7, clock_timestamp())")
+        .bind(attempt_id)
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(worker_id.as_uuid())
+        .bind(fencing_token)
+        .bind(worker_generation)
+        .bind(&step_input)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET status = 'RUNNING', lease_owner = $2, lease_expires_at = clock_timestamp() + INTERVAL '10 minutes', current_attempt_id = $3, fencing_token = $4, heartbeat_at = clock_timestamp() WHERE id = $1")
+        .bind(step_id.as_uuid())
+        .bind(worker_id.as_uuid())
+        .bind(attempt_id)
+        .bind(fencing_token)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let binding = AttemptCredential {
+        credential_id,
+        workflow_id: workflow_id.as_uuid().to_owned(),
+        step_id: step_id.as_uuid().to_owned(),
+        attempt_id,
+        worker_id: worker_id.as_uuid().to_owned(),
+        registration_generation: worker_generation,
+        fencing_token,
+        provider_id: "groq".to_owned(),
+        model_id: model_id.to_owned(),
+    };
+    let mut wrong = AttemptCredential {
+        credential_id: other_credential_id,
+        ..binding.clone()
+    };
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    wrong.credential_id = Uuid::new_v4();
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    wrong = AttemptCredential {
+        provider_id: "openai".to_owned(),
+        ..binding.clone()
+    };
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    wrong = binding.clone();
+    wrong.model_id = "different-model".to_owned();
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    wrong = binding.clone();
+    wrong.fencing_token += 1;
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    wrong = binding.clone();
+    wrong.worker_id = Uuid::new_v4();
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    sqlx::query("UPDATE provider_credentials SET revoked_at = clock_timestamp() WHERE id = $1")
+        .bind(credential_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &binding)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE provider_credentials SET revoked_at = NULL WHERE id = $1")
+        .bind(credential_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let tampered_ciphertext = vec![0; encrypted.ciphertext.len()];
+    sqlx::query("UPDATE provider_credentials SET ciphertext = $2 WHERE id = $1")
+        .bind(credential_id)
+        .bind(&tampered_ciphertext)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        provider_credentials::resolve_attempt_credential(pool, &cipher, &binding)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE provider_credentials SET ciphertext = $2 WHERE id = $1")
+        .bind(credential_id)
+        .bind(&encrypted.ciphertext)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let resolved = provider_credentials::resolve_attempt_credential(pool, &cipher, &binding)
+        .await
+        .unwrap()
+        .expect("current owner and lease may resolve the saved credential");
+    assert_eq!(resolved.secret.as_slice(), api_key_canary);
+    assert!(
+        !serde_json::to_string(&resolved.inference_attempt_id)
+            .unwrap()
+            .contains(std::str::from_utf8(api_key_canary).unwrap())
+    );
+    let inference = InferenceTransitionBinding {
+        inference_attempt_id: resolved.inference_attempt_id,
+        workflow_id: binding.workflow_id,
+        step_id: binding.step_id,
+        attempt_id,
+        worker_id: binding.worker_id,
+        registration_generation: worker_generation,
+        fencing_token,
+    };
+    assert!(
+        provider_credentials::transition_inference_attempt(
+            pool,
+            &inference,
+            "PREPARED",
+            "DISPATCH_RESERVED",
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !provider_credentials::transition_inference_attempt(
+            pool,
+            &inference,
+            "PREPARED",
+            "DISPATCH_RESERVED",
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        provider_credentials::transition_inference_attempt(
+            pool,
+            &inference,
+            "DISPATCH_RESERVED",
+            "DISPATCHED",
+        )
+        .await
+        .unwrap()
+    );
+    let model_output = json!({"text":"fixture response","provider_id":"groq","model_id":model_id});
+    assert!(
+        provider_credentials::complete_inference_attempt(
+            pool,
+            &inference,
+            &InferenceCompletion {
+                request_id: Some("local-fixture-request".to_owned()),
+                input_tokens: Some(8),
+                output_tokens: Some(4),
+                reasoning_tokens: Some(0),
+                latency_ms: 1,
+                finish_reason: Some("stop".to_owned()),
+                result: model_output.clone(),
+            },
+        )
+        .await
+        .unwrap()
+    );
+
+    let secret_text = std::str::from_utf8(api_key_canary).unwrap();
+    let persisted_artifacts: String = sqlx::query_scalar("SELECT concat_ws('|', w.input::TEXT, s.input::TEXT, s.output::TEXT, i.sanitized_result::TEXT, (SELECT string_agg(metadata::TEXT, '|') FROM workflow_inference_events)) FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id = w.id JOIN workflow_step_attempts a ON a.step_id = s.id JOIN workflow_inference_attempts i ON i.step_attempt_id = a.id WHERE w.id = $1")
+        .bind(workflow_id.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(!persisted_artifacts.contains(secret_text));
+    let access_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provider_credential_access_events WHERE step_attempt_id = $1",
+    )
+    .bind(attempt_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(access_events, 1);
+
     database.cleanup().await;
 }

@@ -36,6 +36,7 @@ from agentrix.evaluation.comparison_artifacts import (
 )
 from agentrix.evaluation.datasets import ModelComparisonDataset
 from agentrix.managed.errors import (
+    ManagedCallError,
     ProviderEndpointProbeError,
     endpoint_reachability_from_error,
 )
@@ -670,17 +671,12 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 "HEALTH_CHECK_UNSUPPORTED",
                 "This provider does not support an endpoint health check.",
             )
-        if (
-            binding.requires_live_opt_in
-            and not active_settings.allow_live_provider_calls
-        ):
-            raise StudioAPIError(
-                409,
-                "LIVE_CALLS_DISABLED",
-                "Live provider checks are disabled for this Studio server.",
-            )
         started = time.perf_counter()
+        checked_at = datetime.now(UTC).isoformat()
         check_succeeded = False
+        verification_level = "configured"
+        error_code: str | None = None
+        provider_http_status: int | None = None
         availability: object | None = None
         configured_model_available: bool | None = None
         installed: tuple[str, ...] = ()
@@ -693,8 +689,17 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                         cast(Callable[[], Awaitable[tuple[str, ...]]], list_models)(),
                         timeout_seconds=active_settings.operation_timeout_seconds,
                     )
+                    status = getattr(binding.provider, "last_model_list_status", None)
+                    provider_http_status = status if type(status) is int else None
                     endpoint_reachable = True
                     check_succeeded = True
+                    verification_level = (
+                        "model_available"
+                        if (not binding.model_ids or binding.model_ids[0] in installed)
+                        else "authenticated"
+                    )
+                    if verification_level == "authenticated":
+                        error_code = "model_unavailable"
                 elif use_model_availability:
                     availability = await _await_request_operation(
                         request,
@@ -723,6 +728,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                     elif all(value is True for value in availability_values):
                         configured_model_available = True
                     check_succeeded = True
+                    verification_level = "authenticated"
                 else:
                     await _await_request_operation(
                         request,
@@ -732,9 +738,11 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                     installed = ()
                     endpoint_reachable = True
                     check_succeeded = True
+                    verification_level = "reachable"
             except asyncio.CancelledError:
                 raise
             except TimeoutError:
+                error_code = "provider_timeout"
                 runtime._provider_health[provider_id] = "unavailable"
                 runtime._provider_endpoint_status[provider_id] = (
                     "not_checked" if use_model_availability else "unreachable"
@@ -748,6 +756,11 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 )
                 installed = ()
                 runtime._provider_health[provider_id] = "unavailable"
+                error_code = (
+                    "provider_unreachable"
+                    if error.endpoint_reachable is False
+                    else "provider_error"
+                )
             except Exception as error:
                 endpoint_reachable = (
                     None
@@ -756,6 +769,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 )
                 installed = ()
                 runtime._provider_health[provider_id] = "unavailable"
+                error_code = _provider_check_error_code(error, endpoint_reachable)
             if endpoint_reachable is None:
                 runtime._provider_endpoint_status[provider_id] = "not_checked"
             else:
@@ -773,6 +787,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             duration_ms=min(
                 300_000.0, max(0.0, (time.perf_counter() - started) * 1000)
             ),
+            verification_level=verification_level,
+            checked_at=checked_at,
+            error_code=error_code,
+            provider_http_status=provider_http_status,
             endpoint_reachable=endpoint_reachable,
             configured_model_available=configured_model_available
             if use_model_availability
@@ -1169,6 +1187,25 @@ async def _parse_json_body[ContractT: BaseModel](
         raise StudioAPIError(
             422, "INVALID_REQUEST", "Request body or parameters are invalid."
         ) from None
+
+
+def _provider_check_error_code(
+    error: Exception, endpoint_reachable: bool | None
+) -> str:
+    if isinstance(error, ManagedCallError):
+        return {
+            "provider_authentication": "invalid_api_key",
+            "provider_model_not_found": "model_unavailable",
+            "provider_rate_limit": "provider_rate_limited",
+            "provider_timeout": "provider_timeout",
+            "provider_connection": "provider_unreachable",
+            "provider_unavailable": "provider_unreachable",
+        }.get(error.code, "provider_error")
+    if endpoint_reachable is False:
+        return "provider_unreachable"
+    if isinstance(error, TimeoutError):
+        return "provider_timeout"
+    return "provider_error"
 
 
 def _scenario_with_faults(
