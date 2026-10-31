@@ -32,6 +32,24 @@ describe("same-origin coordinator API client", () => {
     expect(new Headers(options?.headers).has("Authorization")).toBe(false);
   });
 
+  it("creates workflows with the existing HttpOnly operator session and CSRF token", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ id: "workflow-1" }));
+
+    await api.createWorkflow({ name: "workflow", input: {}, steps: [] }, "b".repeat(64));
+
+    const [url, options] = vi.mocked(fetch).mock.calls[0] ?? [];
+    expect(url).toBe("/api/v1/workflows");
+    expect(options).toMatchObject({ method: "POST", credentials: "include", cache: "no-store" });
+    expect(new Headers(options?.headers).get("X-Agentrix-CSRF")).toBe("b".repeat(64));
+    expect(new Headers(options?.headers).has("Authorization")).toBe(false);
+  });
+
+  it("rejects malformed workflow CSRF tokens before sending the POST", async () => {
+    await expect(api.createWorkflow({ name: "workflow", input: {}, steps: [] }, "bad"))
+      .rejects.toMatchObject({ status: 403, code: "csrf_required" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("encodes identifiers before placing them in request paths", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       jsonResponse({

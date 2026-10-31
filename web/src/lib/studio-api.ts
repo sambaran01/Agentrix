@@ -200,6 +200,10 @@ export interface StudioProviderHealth {
   installed_model_ids: string[];
   configured_model_available: boolean | null;
   duration_ms: number;
+  verification_level?: "configured" | "reachable" | "authenticated" | "model_available" | "inference_verified";
+  checked_at?: string | null;
+  error_code?: string | null;
+  provider_http_status?: number | null;
   /** Optional during the endpoint-probe API rollout. */
   endpoint_reachable?: boolean | null;
   /** Bedrock model availability metadata; these values come from an explicit AWS check. */

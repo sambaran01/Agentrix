@@ -1,6 +1,11 @@
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
 const OPERATOR_API_ROUTES = [
+  { method: "POST", pattern: /^\/v1\/provider-sessions$/ },
+  { method: "POST", pattern: /^\/v1\/provider-credentials(?:\/|$)/ },
+  { method: "PUT", pattern: new RegExp(`^/v1/provider-credentials/${UUID}$`, "i") },
+  { method: "DELETE", pattern: new RegExp(`^/v1/provider-credentials/${UUID}$`, "i") },
+  { method: "POST", pattern: new RegExp(`^/v1/provider-credentials/${UUID}/verify$`, "i") },
   { method: "GET", pattern: new RegExp(`^/v1/approvals$`) },
   { method: "GET", pattern: new RegExp(`^/v1/approvals/${UUID}$`, "i") },
   { method: "GET", pattern: new RegExp(`^/v1/approvals/${UUID}/history$`, "i") },

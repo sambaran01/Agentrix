@@ -2,10 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   addDependency,
+  createDataReference,
+  getAutoPosition,
+  getNonOverlappingPosition,
   loadWorkflowGraph,
   removeDependency,
   serializeGraphSteps,
   sortGraphNodes,
+  validateDependencyGraph,
   type EditableGraphNode,
 } from "@/features/authoring/graph-model";
 import { api } from "@/lib/api";
@@ -17,6 +21,11 @@ const nodes: EditableGraphNode[] = [
 ];
 
 describe("workflow graph model", () => {
+  it("creates explicit versioned references without interpreting legacy strings", () => {
+    expect(createDataReference({ kind: "step_output", step_id: "source-1", path: ["result", "text"] }, "string"))
+      .toEqual({ $agentrix_ref: { version: 1, source: { kind: "step_output", step_id: "source-1", path: ["result", "text"] }, expected_type: "string" } });
+  });
+
   it("keeps a stable ordinal order, preserving input order for ties", () => {
     expect(sortGraphNodes([
       { ...nodes[1]!, ordinal: 0 },
@@ -75,6 +84,35 @@ describe("workflow graph model", () => {
       { step_id: "child", name: "Child", ordinal: 1 },
     ])).toThrow(/mixed dependency field presence/i);
   });
+
+  it("places new nodes in graph coordinates without overlapping existing nodes", () => {
+    const existing = [
+      { ...nodes[1]!, position: { x: 100, y: 100 } },
+      { ...nodes[2]!, position: { x: 100, y: 100 } },
+    ];
+    expect(getAutoPosition(existing, "a")).toEqual({ x: 380, y: 100 });
+    expect(getAutoPosition([], null, { x: 240, y: 180 })).toEqual({ x: 240, y: 180 });
+  });
+
+  it("moves a pointer drop to the nearest free grid position", () => {
+    const existing = [{ ...nodes[1]!, position: { x: 100, y: 100 } }];
+    expect(getNonOverlappingPosition(existing, { x: 120, y: 110 })).toEqual({ x: 120, y: 254 });
+    expect(getNonOverlappingPosition(existing, { x: 700, y: 500 })).toEqual({ x: 700, y: 500 });
+  });
+
+  it("reports imported dangling, duplicate, and cyclic dependency edges", () => {
+    expect(validateDependencyGraph([
+      { step_id: "a", name: "A", ordinal: 0, depends_on: ["b"] },
+      { step_id: "b", name: "B", ordinal: 1, depends_on: ["a", "missing"] },
+      { step_id: "c", name: "C", ordinal: 2, depends_on: [] },
+      { step_id: "c", name: "Duplicate", ordinal: 3, depends_on: [] },
+    ])).toEqual(expect.arrayContaining([
+      expect.objectContaining({ nodeId: "c", code: "duplicate_id" }),
+      expect.objectContaining({ nodeId: "b", code: "missing_dependency" }),
+      expect.objectContaining({ nodeId: "a", code: "cycle" }),
+      expect.objectContaining({ nodeId: "b", code: "cycle" }),
+    ]));
+  });
 });
 
 describe("workflow authoring API", () => {
@@ -101,10 +139,12 @@ describe("workflow authoring API", () => {
         },
       })),
     };
-    await api.createWorkflow(request);
+    await api.createWorkflow(request, "b".repeat(64));
     const [url, options] = vi.mocked(fetch).mock.calls[0] ?? [];
     expect(url).toBe("/api/v1/workflows");
-    expect(options).toMatchObject({ method: "POST", credentials: "omit", cache: "no-store" });
+    expect(options).toMatchObject({ method: "POST", credentials: "include", cache: "no-store" });
+    expect(new Headers(options?.headers).get("X-Agentrix-CSRF")).toBe("b".repeat(64));
+    expect(new Headers(options?.headers).has("Authorization")).toBe(false);
     expect(JSON.parse(String(options?.body)).steps[0]).toMatchObject({ id: "a", depends_on: [] });
   });
 

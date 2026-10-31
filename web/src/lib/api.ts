@@ -120,11 +120,18 @@ async function get<T>(
   return (await response.json()) as T;
 }
 
-async function post<T>(route: string, body: unknown): Promise<T> {
+async function post<T>(route: string, body: unknown, csrfToken?: string): Promise<T> {
+  if (csrfToken !== undefined && !/^[0-9a-f]{64}$/i.test(csrfToken)) {
+    throw new ApiRequestError(403, "csrf_required");
+  }
   const response = await fetch(`/api${route}`, {
     method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    credentials: "omit",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...(csrfToken === undefined ? {} : { "X-Agentrix-CSRF": csrfToken }),
+    },
+    credentials: csrfToken === undefined ? "omit" : "include",
     cache: "no-store",
     body: JSON.stringify(body),
   });
@@ -152,8 +159,8 @@ function offsetQuery(query: OffsetPageQuery = {}): string {
 }
 
 export const api = {
-  createWorkflow(request: WorkflowCreateRequest): Promise<WorkflowSummary> {
-    return post("/v1/workflows", request);
+  createWorkflow(request: WorkflowCreateRequest, csrfToken: string): Promise<WorkflowSummary> {
+    return post("/v1/workflows", request, csrfToken);
   },
 
   getLive(signal?: AbortSignal): Promise<HealthResponse> {

@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import type { ProxyOptions } from "vite";
 import { shouldForwardOperatorAuthorization } from "./src/security/operator-proxy.ts";
@@ -100,6 +100,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
+    exclude: [...configDefaults.exclude, "e2e/**"],
     css: true,
     // Keep jsdom startup from saturating the local test host; the default is
     // every reported CPU, which made time-bounded UI tests flaky on Windows.

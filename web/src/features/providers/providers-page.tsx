@@ -4,8 +4,9 @@ import { useState } from "react";
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
 import { StatusLabel } from "@/components/status-label";
-import { studioApi } from "@/lib/studio-api";
+import { StudioApiError, studioApi } from "@/lib/studio-api";
 import type { StudioProviderCapability, StudioProviderHealth, StudioProviderSummary } from "@/lib/studio-api";
+import { CredentialManager } from "@/features/providers/credential-manager";
 import "@/features/providers/providers.css";
 
 const ONE_TOKEN_TEST_PROMPT = "Reply with OK.";
@@ -181,12 +182,46 @@ function endpointReachability(
   return { label: "Not checked", className: "provider-endpoint--not-checked" };
 }
 
+function verificationLabel(level: StudioProviderHealth["verification_level"]): string {
+  switch (level) {
+    case "model_available": return "Authenticated · selected model available";
+    case "authenticated": return "Authenticated · selected model unavailable";
+    case "reachable": return "Endpoint reachable · authentication not verified";
+    case "inference_verified": return "Inference verified";
+    default: return "Configured · not verified";
+  }
+}
+
+function providerCheckErrorMessage(code: string | null | undefined): string {
+  code = code?.toLowerCase();
+  switch (code) {
+    case "provider_check_timeout": return "The provider check timed out. Retry when the endpoint is responsive.";
+    case "provider_timeout": return "The provider check timed out. Retry when the endpoint is responsive.";
+    case "invalid_api_key": return "The provider rejected the configured credential. Replace it and try again.";
+    case "provider_unreachable": return "The provider endpoint could not be reached. Check network access and try again.";
+    case "provider_rate_limited": return "The provider rate limited this metadata request. Wait briefly before retrying.";
+    case "model_unavailable": return "The credential authenticated, but the configured model is unavailable to this account.";
+    case "provider_error": return "The provider returned an unexpected response. No raw provider details are shown.";
+    case "live_calls_disabled": return "The server blocked metadata verification. No inference was sent; check the provider metadata policy.";
+    case "health_check_unsupported": return "This provider does not expose a supported authenticated metadata check.";
+    case "provider_not_found": return "This provider is not registered in the local Studio runtime.";
+    default: return "The coordinator could not complete the metadata check. Review the provider configuration and retry.";
+  }
+}
+
+function connectionErrorMessage(error: unknown): string {
+  return providerCheckErrorMessage(error instanceof StudioApiError ? error.code : null);
+}
+
 function ProviderHealthDetails({ result, providerId }: { result: StudioProviderHealth; providerId: string }) {
   const bedrockProvider = providerId === "bedrock";
   return (
     <section className="provider-result" aria-label={providerId === "bedrock" ? "AWS Bedrock connection check result" : "Local model health result"} role="status">
       <dl className="provider-result__facts">
         <div><dt>{bedrockProvider ? "AWS availability metadata check" : "Health check"}</dt><dd>{result.status === "available" ? (bedrockProvider ? "Completed" : "Available") : "Unavailable"}</dd></div>
+        {!bedrockProvider ? <div><dt>Verification level</dt><dd>{verificationLabel(result.verification_level)}</dd></div> : null}
+        {result.checked_at ? <div><dt>Last checked</dt><dd><time dateTime={result.checked_at}>{formatTimestamp(result.checked_at)}</time></dd></div> : null}
+        {result.error_code ? <div><dt>Result</dt><dd>{providerCheckErrorMessage(result.error_code)}</dd></div> : null}
         <div><dt>Latency</dt><dd>{result.duration_ms} ms</dd></div>
         {bedrockProvider ? (
           <>
@@ -269,7 +304,17 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
         <StatusLabel status={provider.configured ? "CONFIGURED" : "NOT_CONFIGURED"} />
       </header>
 
-      <dl className="provider-facts">
+      <div className="provider-card__primary">
+        <p><span>Model</span><code>{provider.model_ids[0] ? displayModelId(provider, provider.model_ids[0]) : "No model selected"}</code></p>
+        <p><span>Connection</span><strong className={`provider-card__connection provider-card__connection--${provider.last_success_at ? "verified" : provider.configured ? "unverified" : "empty"}`}>
+          {provider.last_success_at ? "Inference verified" : healthMutation.data ? verificationLabel(healthMutation.data.verification_level) : provider.configured ? "Configured · not verified" : "Not configured"}
+        </strong></p>
+        {provider.last_success_at ? <time dateTime={provider.last_success_at}>Last verified {formatTimestamp(provider.last_success_at)}</time> : null}
+      </div>
+
+      <details className="provider-advanced">
+        <summary>Advanced diagnostics</summary>
+        <dl className="provider-facts">
         {bedrockProvider ? <div>
           <dt>Authentication method</dt>
           <dd>{provider.auth_mode === "api_key" ? "Bedrock API key"
@@ -277,16 +322,6 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
             : provider.auth_mode === "aws_profile" ? "AWS profile / IAM role"
             : "AWS SDK default (legacy)"}</dd>
         </div> : null}
-        <div>
-          <dt>Configured models</dt>
-          <dd>
-            {provider.model_ids.length > 0 ? (
-              <ul className="provider-model-list">
-                {provider.model_ids.map((model) => <li key={model}><code>{displayModelId(provider, model)}</code></li>)}
-              </ul>
-            ) : "No model is registered"}
-          </dd>
-        </div>
         <div>
           <dt>{bedrockProvider ? "AWS credential chain" : "Credential configuration"}</dt>
           <dd>{credentialConfiguration(provider)}</dd>
@@ -331,7 +366,7 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
             {errorCode ? <span className="provider-error-code"> · {errorCode}</span> : null}
           </dd>
         </div>
-      </dl>
+        </dl>
 
       {provider.campaign_rate_limits ? (
         <section className="provider-campaign-budget" aria-label="Groq Campaign C rate limits">
@@ -358,19 +393,20 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
           </dl>
         </section>
       ) : null}
+      </details>
 
-      {bedrockProvider ? <p className="provider-action-note">
+      {bedrockProvider ? <details className="provider-advanced provider-advanced--secondary"><summary>AWS configuration notes</summary><p className="provider-action-note">
         Read-only configuration. Choose api_key, iam, or aws_profile using AGENTRIX_BEDROCK_AUTH_MODE
         in the server's local .env, then restart that runtime. Enter credentials only in the local file or AWS credential store.
         {apiKeyMode ? " Both short-term and long-term Bedrock API keys use AWS_BEARER_TOKEN_BEDROCK; their lifetime is not inferred. Supported availability operations use this same bearer authentication. Runtime invocation remains unverified until an explicitly authorized test." : null}
-      </p> : null}
+      </p></details> : null}
 
       {canCheckEndpoint ? (
         <section className="provider-actions" aria-label={`${providerName(provider.provider_id)} connection check`}>
           <div className="provider-actions__heading">
             <div>
               <h3>Connection check</h3>
-              <p>{bedrockProvider ? "Checks AWS model availability metadata for this account and region using the selected authentication mode. Runtime endpoint reachability remains not checked, and no model is invoked." : "Requests the adapter’s model listing and checks configured model availability. It does not generate a response."}</p>
+              <p>{bedrockProvider ? "Check AWS model access metadata. No model is invoked." : "Check provider metadata. No model is invoked."}</p>
             </div>
             <button
               className="button button--quiet"
@@ -385,7 +421,7 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
             </button>
           </div>
           {healthMutation.isError ? (
-            <p className="provider-action-error" role="alert">The connection check failed. Review the provider configuration and try again.</p>
+            <p className="provider-action-error" role="alert">{connectionErrorMessage(healthMutation.error)}</p>
           ) : null}
           {healthMutation.data ? <ProviderHealthDetails result={healthMutation.data} providerId={provider.provider_id} /> : null}
         </section>
@@ -488,14 +524,15 @@ function ProviderCard({ provider }: { provider: StudioProviderSummary }) {
         <p className="provider-action-note">One-token testing is unavailable because the server live-call gate is disabled.</p>
       )}
 
-      <p className="provider-card__note">
+      <details className="provider-advanced provider-advanced--secondary"><summary>Provider diagnostics and policy</summary><p className="provider-card__note">
         Comparison eligibility reflects model configuration, cloud credentials, and live-call opt-in only; it does not verify model behavior or quality. Metadata loads without contacting providers. Health checks and live tests run only when you request them; no credential value is sent to the browser.
-      </p>
+      </p></details>
     </article>
   );
 }
 
 export function ProvidersPage() {
+  const [addProviderRequested, setAddProviderRequested] = useState(false);
   const query = useQuery({
     queryKey: ["studio-providers"],
     queryFn: ({ signal }) => studioApi.listProviders(signal),
@@ -505,42 +542,37 @@ export function ProvidersPage() {
   return (
     <main className="providers-page">
       <PageHeader
-        eyebrow="Local provider registry"
+        eyebrow="Inference configuration"
         title="Models & Providers"
-        description="Inspect provider configuration, model capabilities, embeddings, and safe test history before requesting a provider check."
-        actions={
-          <button className="button button--quiet" type="button" onClick={() => void query.refetch()} disabled={query.isFetching}>
-            {query.isFetching ? "Refreshing…" : "Refresh metadata"}
-          </button>
-        }
+        description="Connect your models and manage inference."
+        actions={<div className="providers-header-actions">
+          <button className="button button--primary" type="button" onClick={() => setAddProviderRequested(true)}>+ Add Provider</button>
+          <button className="button button--quiet" type="button" onClick={() => void query.refetch()} disabled={query.isFetching}>{query.isFetching ? "Refreshing…" : "Refresh status"}</button>
+        </div>}
       />
 
       <section className="provider-safety-note" role="note" aria-label="Provider test limitations">
-        <strong>No provider test is sent automatically.</strong> Connection checks request model-list metadata when supported. A one-token invocation uses the fixed prompt “{ONE_TOKEN_TEST_PROMPT}”; it may incur provider charges, and response content is not displayed or stored.
+        <strong>No inference call is sent automatically.</strong> Provider status is based on saved configuration and successful verification. Metadata checks do not prove that a model can generate.
       </section>
 
-      {query.isPending ? (
-        <LoadingState title="Loading provider registry">Reading safe metadata from the local Studio API.</LoadingState>
-      ) : query.isError ? (
-        <ErrorState title="Provider registry is unavailable" onRetry={() => void query.refetch()}>
-          The local Studio API could not return provider metadata.
-        </ErrorState>
-      ) : query.data.items.length === 0 ? (
-        <EmptyState title="No registered provider adapters">
-          Configure a trusted provider binding on the local Studio server to list its adapter and model identifiers.
-        </EmptyState>
-      ) : (
-        <>
-          <section className="provider-summary" aria-label="Provider registry summary">
-            <div><span>Provider bindings</span><strong>{query.data.items.length}</strong></div>
-            <div><span>Configured</span><strong>{query.data.items.filter((provider) => provider.configured).length}</strong></div>
-            <div><span>Live-call gate enabled</span><strong>{query.data.items.filter((provider) => provider.live_calls_enabled).length}</strong></div>
-          </section>
-          <section className="provider-card-grid" aria-label="Available provider adapters">
+      <CredentialManager providers={query.data?.items ?? []} addRequested={addProviderRequested} onAddHandled={() => setAddProviderRequested(false)} />
+
+      <details className="provider-runtime-details">
+        <summary>Advanced provider diagnostics</summary>
+        {query.isPending ? (
+          <LoadingState title="Loading provider registry">Reading safe metadata from the local Studio API.</LoadingState>
+        ) : query.isError ? (
+          <ErrorState title="Provider registry is unavailable" onRetry={() => void query.refetch()}>
+            The local Studio API could not return provider metadata.
+          </ErrorState>
+        ) : query.data.items.length === 0 ? (
+          <EmptyState title="No registered provider adapters">No server-configured provider adapters were reported.</EmptyState>
+        ) : (
+          <section className="provider-card-grid" aria-label="Server-configured provider adapters">
             {query.data.items.map((provider) => <ProviderCard key={provider.provider_id} provider={provider} />)}
           </section>
-        </>
-      )}
+        )}
+      </details>
     </main>
   );
 }

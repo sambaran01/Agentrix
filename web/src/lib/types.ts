@@ -259,6 +259,7 @@ export interface WorkflowCreateRequest {
   name: string;
   input: Record<string, unknown>;
   steps: WorkflowCreateStep[];
+  dataflow_version?: 1;
   policy?: WorkflowPolicy;
 }
 

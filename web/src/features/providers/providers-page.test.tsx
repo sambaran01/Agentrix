@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProvidersPage } from "@/features/providers/providers-page";
 import { studioApi } from "@/lib/studio-api";
 import type { StudioProviderPage, StudioProviderSummary } from "@/lib/studio-api";
+import { providerCredentialApi } from "@/lib/provider-credentials-api";
 
 describe("Bedrock authentication configuration", () => {
   it.each([
@@ -37,8 +38,21 @@ describe("Bedrock authentication configuration", () => {
   });
 });
 
-vi.mock("@/lib/studio-api", () => ({
-  studioApi: { listProviders: vi.fn(), checkProviderHealth: vi.fn(), testProvider: vi.fn() },
+vi.mock("@/lib/studio-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/studio-api")>();
+  return {
+    ...actual,
+    studioApi: { listProviders: vi.fn(), checkProviderHealth: vi.fn(), testProvider: vi.fn() },
+  };
+});
+
+vi.mock("@/lib/provider-credentials-api", () => ({
+  ProviderCredentialApiError: class ProviderCredentialApiError extends Error {
+    constructor(readonly status: number, readonly code: string) { super(code); }
+  },
+  providerCredentialApi: {
+    currentSession: vi.fn().mockRejectedValue(new Error("not authenticated")), startSession: vi.fn(), endSession: vi.fn(), list: vi.fn().mockResolvedValue({ credentials: [] }), create: vi.fn(), update: vi.fn(), remove: vi.fn(), verify: vi.fn(),
+  },
 }));
 
 function provider(
@@ -174,16 +188,47 @@ const configuredPage: StudioProviderPage = {
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <ProvidersPage />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  const diagnostics = screen.getByText("Advanced provider diagnostics").closest("details");
+  if (diagnostics) diagnostics.open = true;
+  return view;
 }
 
 describe("Models & Providers page", () => {
+  it("keeps operator authorization out of the page and opens a separate unlock dialog", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider("groq")] });
+    vi.mocked(providerCredentialApi.currentSession).mockRejectedValue(new Error("not authenticated"));
+    renderPage();
+    const user = userEvent.setup();
+    expect(screen.queryByLabelText("Local operator credential")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "+ Add Provider" }));
+    expect(await screen.findByRole("dialog", { name: "Unlock provider management" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Local operator credential")).toBeInTheDocument();
+    expect(studioApi.testProvider).not.toHaveBeenCalled();
+  });
+
+  it("exchanges the access token for a local session before provider setup", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider("groq")] });
+    vi.mocked(providerCredentialApi.currentSession).mockRejectedValue(new Error("not authenticated"));
+    vi.mocked(providerCredentialApi.startSession).mockResolvedValue({ csrf_token: "b".repeat(64), expires_at: "2026-10-31T00:30:00Z" });
+    vi.mocked(providerCredentialApi.list).mockResolvedValue({ credentials: [] });
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "+ Add Provider" }));
+    await user.type(await screen.findByLabelText("Local operator credential"), `agx_op_v1_${"a".repeat(64)}`);
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    expect(await screen.findByRole("dialog", { name: "Add provider" })).toBeInTheDocument();
+    expect(providerCredentialApi.startSession).toHaveBeenCalledWith(`agx_op_v1_${"a".repeat(64)}`);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
   it("shows Groq's shared local Campaign C budget and observed rate-limit headers", async () => {
     vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider("groq", {
       adapter: "groq-chat-completions",
@@ -219,7 +264,11 @@ describe("Models & Providers page", () => {
     expect(card.getByText(/x-ratelimit-remaining-requests: 27/)).toBeInTheDocument();
   });
 
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(providerCredentialApi.currentSession).mockRejectedValue(new Error("not authenticated"));
+    vi.mocked(providerCredentialApi.list).mockResolvedValue({ credentials: [] });
+  });
 
   it("treats null Bedrock invocation API metadata as unknown", async () => {
     vi.mocked(studioApi.listProviders).mockResolvedValue({
@@ -283,7 +332,7 @@ describe("Models & Providers page", () => {
     expect(openrouter.getByText("Tool calls", { selector: "dt" }).parentElement).toHaveTextContent("Varies by model");
     expect(openai.getByText("System instructions", { selector: "dt" }).parentElement).toHaveTextContent("Supported");
     expect(openai.getByText(/does not verify model behavior or quality/i)).toBeInTheDocument();
-    expect(screen.getByText(/No provider test is sent automatically/i)).toBeInTheDocument();
+    expect(screen.getByText(/No inference call is sent automatically/i)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Additional provider metrics are not in the metadata response" })).not.toBeInTheDocument();
     expect(screen.queryByText("Observed usage", { selector: "dt" })).not.toBeInTheDocument();
     expect(openai.getByText("Seed support", { selector: "dt" }).parentElement).toHaveTextContent("Supported");
@@ -539,7 +588,7 @@ describe("Models & Providers page", () => {
     renderPage();
     const user = userEvent.setup();
     await screen.findByRole("heading", { name: "OpenAI" });
-    await user.click(screen.getByRole("button", { name: "Refresh metadata" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
 
     expect(studioApi.listProviders).toHaveBeenCalledTimes(2);
     expect(studioApi.checkProviderHealth).not.toHaveBeenCalled();
@@ -621,7 +670,7 @@ describe("Models & Providers page", () => {
     const ollama = within(await screen.findByRole("article", { name: "Ollama" }));
     await user.click(ollama.getByRole("button", { name: "Test connection" }));
 
-    expect(await screen.findByText(/connection check failed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/coordinator could not complete the metadata check/i)).toBeInTheDocument();
     expect(ollama.getByText("Endpoint reachability", { selector: "dt" }).parentElement).toHaveTextContent("Unreachable");
     expect(ollama.getByText("Last error", { selector: "dt" }).parentElement).toHaveTextContent("provider_connection");
     expect(document.body.textContent).not.toContain("private endpoint detail");
@@ -761,7 +810,7 @@ describe("Models & Providers page", () => {
     await screen.findByRole("heading", { name: "Ollama" });
     const ollamaCard = within(screen.getByRole("article", { name: "Ollama" }));
     await user.click(ollamaCard.getByRole("button", { name: "Test connection" }));
-    expect(await screen.findByText(/connection check failed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/coordinator could not complete the metadata check/i)).toBeInTheDocument();
 
     const openaiCard = within(screen.getByRole("article", { name: "OpenAI" }));
     await user.click(openaiCard.getByRole("button", { name: /one-token test/i }));
@@ -793,6 +842,6 @@ describe("Models & Providers page", () => {
 
     renderPage();
 
-    expect(screen.getByRole("status")).toHaveTextContent("Loading provider registry");
+    expect(screen.getByRole("heading", { name: "Loading provider registry" }).closest('[role="status"]')).toBeInTheDocument();
   });
 });
