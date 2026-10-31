@@ -1,7 +1,7 @@
 # Agentrix Deep Repository Cleanup
 
-**Audit date:** 2026-10-31  
-**Branch/revision at audit start:** `main` / `a5374f95867814f76671e5143980b68ac5b4716e`  
+**Audit date:** 2026-10-31
+**Branch/revision at audit start:** `main` / `a5374f95867814f76671e5143980b68ac5b4716e`
 **Scope:** repository files, tracked changes, ignored local state, build/test outputs, and project references.
 
 ## Outcome
