@@ -12,6 +12,8 @@ pub struct TestDatabase {
 }
 
 impl TestDatabase {
+    // Shared across integration-test crates; only PostgreSQL API tests need it.
+    #[allow(dead_code)]
     pub async fn provision_test_operator(&self) -> String {
         let token = format!("agx_op_v1_{}", "1".repeat(64));
         let verifier = agentrix_coordinator::operator_auth::verifier_for_token(&token)

@@ -2222,7 +2222,7 @@ async fn attempt_credential_resolution_and_inference_completion_are_lease_bound(
     let other_owner_id = Uuid::new_v4();
     let worker_id = WorkerId::new();
     let worker_instance_id = Uuid::new_v4();
-    let worker_token = format!("{}", "w".repeat(64));
+    let worker_token = "w".repeat(64);
     let worker_credential = WorkerCredential::from_token(&worker_token);
     let handler_id = "python.agentrix.llm_model_call";
     let worker_generation = 1_i64;

@@ -1455,7 +1455,7 @@ async fn complete_remote_inference(
         inference_attempt_id: request.inference_attempt_id,
         workflow_id: request.workflow_id,
         step_id: request.step_id,
-        attempt_id: attempt_id,
+        attempt_id,
         worker_id: worker_id.as_uuid().to_owned(),
         registration_generation: i64::try_from(request.registration_generation)
             .map_err(|_| ApiError::BadRequest)?,
