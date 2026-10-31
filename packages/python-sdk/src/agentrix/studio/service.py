@@ -674,7 +674,13 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         started = time.perf_counter()
         checked_at = datetime.now(UTC).isoformat()
         check_succeeded = False
-        verification_level = "configured"
+        verification_level: Literal[
+            "configured",
+            "reachable",
+            "authenticated",
+            "model_available",
+            "inference_verified",
+        ] = "configured"
         error_code: str | None = None
         provider_http_status: int | None = None
         availability: object | None = None

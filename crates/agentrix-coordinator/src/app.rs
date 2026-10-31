@@ -52,7 +52,7 @@ use crate::{
     policy::{PolicyDecision, WorkflowPolicy},
     provider_credentials::{self, CredentialCipher, CredentialMetadata},
     redis_wake::RedisWakePublisher,
-    worker_auth::WorkerCredential,
+    worker_auth::{AuthenticatedWorker, WorkerAuthentication},
     worker_registry::{WorkerRegistry, WorkerRegistryError},
 };
 
@@ -66,7 +66,7 @@ pub struct AppState {
     pub(crate) handlers: Option<StepHandlerRegistry>,
     pub(crate) workers: Option<WorkerReadiness>,
     pub(crate) worker_registry: Option<WorkerRegistry>,
-    pub(crate) worker_auth: Option<WorkerCredential>,
+    pub(crate) worker_auth: Option<WorkerAuthentication>,
     pub(crate) worker_page_size: i64,
     pub(crate) remote_execution_enabled: bool,
     pub(crate) python_remote_handler_ids: Vec<String>,
@@ -127,6 +127,12 @@ fn build_router_internal_with_redis(
     workers: Option<WorkerReadiness>,
     redis_wake: Option<RedisWakePublisher>,
 ) -> Router {
+    let worker_auth = config.worker_control.enabled.then(|| {
+        WorkerAuthentication::new(
+            config.worker_control.credential.clone(),
+            config.worker_control.credentials_by_worker.clone(),
+        )
+    });
     let worker_registry = if config.worker_control.enabled {
         repository.as_ref().map(|repository| {
             WorkerRegistry::new(
@@ -134,12 +140,10 @@ fn build_router_internal_with_redis(
                 config.worker_control.heartbeat_interval,
                 config.worker_control.lease_duration,
                 config.worker_control.max_metadata_bytes,
-                config
-                    .worker_control
-                    .credential
+                worker_auth
                     .as_ref()
-                    .expect("worker-control configuration requires authentication")
-                    .fingerprint(),
+                    .and_then(WorkerAuthentication::primary_fingerprint)
+                    .expect("worker-control configuration requires authentication"),
             )
         })
     } else {
@@ -154,7 +158,7 @@ fn build_router_internal_with_redis(
         handlers,
         workers,
         worker_registry,
-        worker_auth: config.worker_control.credential.clone(),
+        worker_auth,
         worker_page_size: 100,
         remote_execution_enabled: config.execution_mode == WorkflowExecutionMode::Remote,
         python_remote_handler_ids: config.worker_control.python_handler_allowlist.clone(),
@@ -916,11 +920,12 @@ struct WorkerErrorDetail {
 }
 
 async fn worker_authentication(
-    State(credential): State<WorkerCredential>,
-    request: Request<Body>,
+    State(authentication): State<WorkerAuthentication>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response<Body> {
-    if credential.verify_headers(request.headers()) {
+    if let Some(identity) = authentication.authenticate(request.headers()) {
+        request.extensions_mut().insert(identity);
         next.run(request).await
     } else {
         tracing::warn!("worker control-plane authentication rejected");
@@ -935,6 +940,28 @@ async fn worker_authentication(
             }),
         )
             .into_response()
+    }
+}
+
+fn worker_auth_fingerprint(
+    identity: &AuthenticatedWorker,
+    worker_id: WorkerId,
+) -> Result<[u8; 32], ApiError> {
+    if identity.authorizes(worker_id.as_uuid()) {
+        Ok(identity.fingerprint())
+    } else {
+        Err(ApiError::CredentialAccessDenied)
+    }
+}
+
+fn require_dedicated_worker_identity(
+    identity: &AuthenticatedWorker,
+    worker_id: WorkerId,
+) -> Result<[u8; 32], ApiError> {
+    if identity.has_dedicated_identity(worker_id.as_uuid()) {
+        Ok(identity.fingerprint())
+    } else {
+        Err(ApiError::CredentialAccessDenied)
     }
 }
 
@@ -1098,6 +1125,7 @@ async fn authenticate_operator(
 
 async fn register_worker(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     payload: Result<Json<WorkerRegisterRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WorkerRegistrationResponse>), ApiError> {
     let Json(request) = payload.map_err(|rejection| {
@@ -1111,7 +1139,12 @@ async fn register_worker(
         .worker_registry
         .as_ref()
         .ok_or(ApiError::WorkerControlDisabled)?;
-    let response = match registry.register(request).await {
+    let fingerprint = if identity.authorizes(request.worker_id.as_uuid()) {
+        identity.fingerprint()
+    } else {
+        return Err(ApiError::CredentialAccessDenied);
+    };
+    let response = match registry.register_authenticated(request, fingerprint).await {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(reason = %error, "worker registration rejected");
@@ -1123,10 +1156,12 @@ async fn register_worker(
 
 async fn worker_heartbeat(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<WorkerId>, PathRejection>,
     payload: Result<Json<WorkerHeartbeatRequest>, JsonRejection>,
 ) -> Result<Json<WorkerHeartbeatResponse>, ApiError> {
     let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    worker_auth_fingerprint(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     let registry = state
         .worker_registry
@@ -1144,17 +1179,15 @@ async fn worker_heartbeat(
 
 async fn claim_remote_task(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<WorkerId>, PathRejection>,
     payload: Result<Json<TaskClaimRequest>, JsonRejection>,
 ) -> Result<Json<TaskClaimResponse>, ApiError> {
     ensure_remote_execution(&state)?;
     let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let authentication_fingerprint = worker_auth_fingerprint(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     request.validate().map_err(|_| ApiError::BadRequest)?;
-    let registry = state
-        .worker_registry
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?;
     let repository = state
         .repository
         .as_ref()
@@ -1167,7 +1200,7 @@ async fn claim_remote_task(
         .claim_next_remote_step(
             worker_id,
             request.registration_generation,
-            registry.authentication_fingerprint(),
+            authentication_fingerprint,
             handlers.remote_pure_identifiers(),
             state.python_remote_handler_ids.clone(),
             state.execution.lease_duration,
@@ -1225,20 +1258,18 @@ async fn claim_remote_task(
 
 async fn start_remote_task(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<StepLeaseHeartbeatRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let authentication_fingerprint = worker_auth_fingerprint(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     validate_remote_heartbeat(&request)?;
     if request.attempt_id != attempt_id {
         return Err(ApiError::BadRequest);
     }
-    let registry = state
-        .worker_registry
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?;
     state
         .repository
         .as_ref()
@@ -1248,7 +1279,7 @@ async fn start_remote_task(
             request.registration_generation,
             attempt_id,
             request.fencing_token,
-            registry.authentication_fingerprint(),
+            authentication_fingerprint,
         )
         .await
         .map_err(ApiError::Persistence)?;
@@ -1270,11 +1301,13 @@ struct ResolveCredentialRequest {
 
 async fn resolve_remote_credential(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<ResolveCredentialRequest>, JsonRejection>,
 ) -> Result<Json<crate::worker_secret::CredentialEnvelope>, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    require_dedicated_worker_identity(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     if request.attempt_id != attempt_id
         || request.registration_generation == 0
@@ -1311,12 +1344,8 @@ async fn resolve_remote_credential(
             .await
             .map_err(|_| ApiError::CredentialStoreUnavailable)?
             .ok_or(ApiError::CredentialAccessDenied)?;
-    let worker_auth = state
-        .worker_auth
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?;
     let envelope = crate::worker_secret::CredentialEnvelope::seal(
-        worker_auth.envelope_key(),
+        identity.envelope_key(),
         crate::worker_secret::EnvelopeBinding {
             worker_id: worker_id.as_uuid().to_owned(),
             worker_generation: request.registration_generation as i64,
@@ -1389,11 +1418,13 @@ fn inference_binding(
 
 async fn reserve_remote_inference(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<InferenceAttemptRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    require_dedicated_worker_identity(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     let binding = inference_binding(worker_id, &request, attempt_id)?;
     let pool = state
@@ -1417,11 +1448,13 @@ async fn reserve_remote_inference(
 
 async fn mark_remote_inference_dispatched(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<InferenceAttemptRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    require_dedicated_worker_identity(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     let binding = inference_binding(worker_id, &request, attempt_id)?;
     let pool = state
@@ -1445,11 +1478,13 @@ async fn mark_remote_inference_dispatched(
 
 async fn complete_remote_inference(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<CompleteInferenceRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    require_dedicated_worker_identity(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     let binding = provider_credentials::InferenceTransitionBinding {
         inference_attempt_id: request.inference_attempt_id,
@@ -1492,11 +1527,13 @@ async fn complete_remote_inference(
 
 async fn heartbeat_remote_task(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<StepLeaseHeartbeatRequest>, JsonRejection>,
 ) -> Result<Json<StepLeaseHeartbeatResponse>, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let fingerprint = worker_auth_fingerprint(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     validate_remote_heartbeat(&request)?;
     if request.attempt_id != attempt_id {
@@ -1506,11 +1543,6 @@ async fn heartbeat_remote_task(
         .repository
         .as_ref()
         .ok_or(ApiError::WorkerControlDisabled)?;
-    let fingerprint = state
-        .worker_registry
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?
-        .authentication_fingerprint();
     match repository
         .renew_remote_lease_by_attempt(
             worker_id,
@@ -1532,11 +1564,13 @@ async fn heartbeat_remote_task(
 
 async fn submit_remote_result(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<(WorkerId, uuid::Uuid)>, PathRejection>,
     payload: Result<Json<TaskResultSubmission>, JsonRejection>,
 ) -> Result<Json<TaskResultAcknowledgement>, ApiError> {
     ensure_remote_execution(&state)?;
     let Path((worker_id, attempt_id)) = path.map_err(|_| ApiError::BadRequest)?;
+    let authentication_fingerprint = worker_auth_fingerprint(&identity, worker_id)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
     request.validate().map_err(|_| ApiError::BadRequest)?;
     if request.attempt_id != attempt_id {
@@ -1544,11 +1578,6 @@ async fn submit_remote_result(
     }
     let bytes = serde_json::to_vec(&request).map_err(|_| ApiError::BadRequest)?;
     let outcome_fingerprint: [u8; 32] = sha2::Sha256::digest(bytes).into();
-    let registry = state
-        .worker_registry
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?;
-    let authentication_fingerprint = registry.authentication_fingerprint();
     let repository = state
         .repository
         .as_ref()
@@ -1590,18 +1619,16 @@ struct DiagnosticAcknowledgement {
 
 async fn ingest_diagnostics(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<WorkerId>, PathRejection>,
     payload: Result<Json<DiagnosticSpanBatch>, JsonRejection>,
 ) -> Result<Json<DiagnosticAcknowledgement>, ApiError> {
     let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let authentication_fingerprint = worker_auth_fingerprint(&identity, worker_id)?;
     let Json(batch) = payload.map_err(|_| ApiError::BadRequest)?;
     batch.validate().map_err(|_| ApiError::BadRequest)?;
-    let registry = state
-        .worker_registry
-        .as_ref()
-        .ok_or(ApiError::WorkerControlDisabled)?;
     let stored = required_repository(&state)?
-        .record_diagnostic_spans(worker_id, registry.authentication_fingerprint(), batch)
+        .record_diagnostic_spans(worker_id, authentication_fingerprint, batch)
         .await
         .map_err(ApiError::Persistence)?;
     Ok(Json(DiagnosticAcknowledgement {
@@ -1627,9 +1654,11 @@ fn validate_remote_heartbeat(request: &StepLeaseHeartbeatRequest) -> Result<(), 
 
 async fn get_worker(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<WorkerId>, PathRejection>,
 ) -> Result<Json<WorkerRecord>, ApiError> {
     let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    worker_auth_fingerprint(&identity, worker_id)?;
     let registry = state
         .worker_registry
         .as_ref()
@@ -2546,10 +2575,12 @@ async fn list_console_evaluations(
 
 async fn list_worker_events(
     State(state): State<AppState>,
+    Extension(identity): Extension<AuthenticatedWorker>,
     path: Result<Path<WorkerId>, PathRejection>,
     query: Result<Query<WorkerPageQuery>, QueryRejection>,
 ) -> Result<Json<WorkerPage<WorkerLifecycleEvent>>, ApiError> {
     let Path(worker_id) = path.map_err(|_| ApiError::BadRequest)?;
+    worker_auth_fingerprint(&identity, worker_id)?;
     let Query(query) = query.map_err(|_| ApiError::BadRequest)?;
     let limit = query.limit.unwrap_or(50).min(state.worker_page_size);
     let offset = query.offset.unwrap_or(0);
@@ -3708,6 +3739,7 @@ mod tests {
     };
     use chrono::Utc;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     #[test]
     fn unknown_paths_are_not_reflected_in_trace_labels() {
@@ -3775,6 +3807,109 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
+    }
+
+    #[tokio::test]
+    async fn dedicated_worker_token_cannot_request_another_workers_credential() {
+        let worker_a = Uuid::new_v4();
+        let worker_b = Uuid::new_v4();
+        let tokens = serde_json::json!({
+            worker_a.to_string(): "worker-a-test-token-with-sufficient-entropy-0123456789",
+            worker_b.to_string(): "worker-b-test-token-with-sufficient-entropy-0123456789"
+        })
+        .to_string();
+        let config = AppConfig::from_pairs([
+            ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+            (
+                "AGENTRIX_DATABASE_URL",
+                "postgres://agentrix_test_admin@127.0.0.1:55432/agentrix_test_app",
+            ),
+            ("AGENTRIX_EXECUTION_MODE", "remote"),
+            ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+            ("AGENTRIX_WORKER_AUTH_TOKENS_JSON", tokens.as_str()),
+        ])
+        .unwrap();
+        let attempt_id = Uuid::new_v4();
+        let body = serde_json::json!({
+            "registration_generation": 1,
+            "workflow_id": Uuid::new_v4(),
+            "step_id": Uuid::new_v4(),
+            "attempt_id": attempt_id,
+            "fencing_token": 1,
+            "credential_id": Uuid::new_v4(),
+            "provider_id": "groq",
+            "model_id": "test-model"
+        });
+        let response = build_router(config)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{worker_b}/tasks/{attempt_id}/credential"
+                    ))
+                    .header(
+                        "authorization",
+                        "Bearer worker-a-test-token-with-sufficient-entropy-0123456789",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&response_body).contains("credential_access_denied"));
+    }
+
+    #[tokio::test]
+    async fn legacy_shared_worker_token_cannot_resolve_credentials() {
+        let config = AppConfig::from_pairs([
+            ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+            (
+                "AGENTRIX_DATABASE_URL",
+                "postgres://agentrix_test_admin@127.0.0.1:55432/agentrix_test_app",
+            ),
+            ("AGENTRIX_EXECUTION_MODE", "remote"),
+            ("AGENTRIX_WORKER_CONTROL_PLANE", "enabled"),
+            (
+                "AGENTRIX_WORKER_AUTH_TOKEN",
+                "legacy-test-group-token-with-sufficient-entropy-0123456789",
+            ),
+        ])
+        .unwrap();
+        let worker_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let body = serde_json::json!({
+            "registration_generation": 1,
+            "workflow_id": Uuid::new_v4(),
+            "step_id": Uuid::new_v4(),
+            "attempt_id": attempt_id,
+            "fencing_token": 1,
+            "credential_id": Uuid::new_v4(),
+            "provider_id": "groq",
+            "model_id": "test-model"
+        });
+        let response = build_router(config)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/v1/workers/{worker_id}/tasks/{attempt_id}/credential"
+                    ))
+                    .header(
+                        "authorization",
+                        "Bearer legacy-test-group-token-with-sufficient-entropy-0123456789",
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

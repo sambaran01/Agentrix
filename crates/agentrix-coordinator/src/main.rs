@@ -103,8 +103,16 @@ async fn main() -> anyhow::Result<()> {
                 .worker_control
                 .credential
                 .as_ref()
-                .expect("validated worker-control configuration requires authentication")
-                .fingerprint(),
+                .map(agentrix_coordinator::worker_auth::WorkerCredential::fingerprint)
+                .or_else(|| {
+                    config
+                        .worker_control
+                        .credentials_by_worker
+                        .values()
+                        .next()
+                        .map(agentrix_coordinator::worker_auth::WorkerCredential::fingerprint)
+                })
+                .expect("validated worker-control configuration requires authentication"),
         );
         expiration_scanner = Some(tokio::spawn(run_expiration_scanner(
             registry,

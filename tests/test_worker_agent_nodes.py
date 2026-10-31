@@ -7,9 +7,13 @@ from uuid import uuid4
 import pytest
 
 from agentrix.managed.models import ModelResponse, TokenUsage
-from agentrix.worker.agent_nodes import build_deterministic_agent_registry
+from agentrix.worker.agent_nodes import (
+    build_deterministic_agent_registry,
+    build_groq_byok_agent_registry,
+)
 from agentrix.worker.errors import WorkerHandlerError
-from agentrix.worker.registry import WorkerExecutionContext
+from agentrix.worker.provider_execution import LLM_HANDLER_ID
+from agentrix.worker.registry import HandlerSafety, WorkerExecutionContext
 
 
 def _context() -> WorkerExecutionContext:
@@ -86,6 +90,20 @@ def test_deterministic_agent_node_chain_runs_without_external_provider() -> None
     registry.close()
 
 
+def test_groq_byok_registry_registers_only_the_executable_four_node_chain() -> None:
+    registry = build_groq_byok_agent_registry(
+        client_factory=lambda **_: object(),
+    )
+    assert set(registry.identifiers()) == {
+        "python.agentrix.workflow_input",
+        "python.agentrix.prompt_template",
+        LLM_HANDLER_ID,
+        "python.agentrix.workflow_output",
+    }
+    assert registry.safety_for(LLM_HANDLER_ID) is HandlerSafety.EFFECTFUL
+    registry.close()
+
+
 @pytest.mark.parametrize(
     ("payload", "error_code"),
     [
@@ -141,3 +159,30 @@ def test_fixture_llm_rejects_unavailable_model_and_empty_visible_response() -> N
         )
     assert empty_response.value.error_code == "empty_model_response"
     empty_registry.close()
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"max_output_tokens": "32"},
+        {"max_output_tokens": True},
+        {"temperature": "0.5"},
+        {"temperature": True},
+    ],
+)
+def test_fixture_llm_rejects_non_numeric_generation_parameters(
+    parameters: dict[str, object],
+) -> None:
+    registry = build_deterministic_agent_registry(
+        model_id="fixture-v1", response=ModelResponse(content="fixture")
+    )
+    with pytest.raises(WorkerHandlerError) as failure:
+        asyncio.run(
+            registry.execute(
+                "python.agentrix.llm_fixture",
+                {"user_prompt": "hello", **parameters},
+                _context(),
+            )
+        )
+    assert failure.value.error_code == "invalid_model_parameters"
+    registry.close()

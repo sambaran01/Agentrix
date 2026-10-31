@@ -86,6 +86,14 @@ function createRequest(name: string, input: string, steps: DraftStep[], handlers
       };
     }),
   };
+  for (const step of request.steps) {
+    if (step.handler_id !== "python.agentrix.llm_model_call") continue;
+    const { credential_id, provider_id, model_id } = step.input;
+    if (provider_id !== "groq") throw new Error(`${step.name}: select a saved GroqCloud provider configuration.`);
+    if (typeof credential_id !== "string" || !/^[0-9a-f-]{36}$/i.test(credential_id)) throw new Error(`${step.name}: select a saved provider credential.`);
+    if (typeof model_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(model_id)) throw new Error(`${step.name}: enter a valid model identifier.`);
+    if (["api_key", "apiKey", "secret", "plaintext", "access_token"].some((key) => key in step.input)) throw new Error(`${step.name}: workflow inputs may contain only a saved credential reference, never a secret.`);
+  }
   const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
   if (bytes(request.input) + request.steps.reduce((total, step) => total + bytes(step.input), 0) > INPUT_BYTES) throw new Error("Combined workflow and step inputs must fit within 1 MiB of UTF-8 JSON.");
   if (bytes(request) > 2 * INPUT_BYTES) throw new Error("The complete workflow request must fit within 2 MiB.");
@@ -117,6 +125,26 @@ function NodeInspector({ step, steps, handlers, onChange, onConnect, onRemove, o
   const [mappingPath, setMappingPath] = useState("");
   const [mappingType, setMappingType] = useState("");
   const [mappingError, setMappingError] = useState<string | null>(null);
+  const providerCredentials = useQuery({
+    queryKey: ["provider-credentials"],
+    queryFn: () => providerCredentialApi.list(),
+    retry: false,
+    enabled: step.handler_id === "python.agentrix.llm_model_call",
+  });
+  let parsedInput: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(step.inputText);
+    if (value && typeof value === "object" && !Array.isArray(value)) parsedInput = value as Record<string, unknown>;
+  } catch { /* preserve invalid editor text; do not replace it while configuring fields */ }
+  const selectedCredentialId = typeof parsedInput.credential_id === "string" ? parsedInput.credential_id : "";
+  const selectedCredential = providerCredentials.data?.credentials.find((credential) => credential.id === selectedCredentialId);
+  function updateInputField(field: string, value: unknown) {
+    try {
+      const parsed: unknown = JSON.parse(step.inputText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      onChange({ inputText: JSON.stringify({ ...(parsed as Record<string, unknown>), [field]: value }, null, 2) });
+    } catch { /* keep malformed input untouched until the user repairs it */ }
+  }
   const directDependencies = steps.filter((node) => step.depends_on.includes(node.step_id));
   function addMapping() {
     const target = mappingTarget.trim();
@@ -148,6 +176,26 @@ function NodeInspector({ step, steps, handlers, onChange, onConnect, onRemove, o
     <div className="workflow-inspector__identity"><span className="workflow-inspector__icon">↳</span><div><strong>{friendlyHandlerName(step.handler_id)}</strong><code title={step.handler_id}>{step.handler_id}</code></div></div>
     <label className="workflow-field">Display name<input id={`name-${step.step_id}`} aria-label={`${label} name`} value={step.name} maxLength={256} onChange={(event) => onChange({ name: event.target.value })} /></label>
     <label className="workflow-field">Registered handler<select aria-label={`${label} handler`} value={step.handler_id} onChange={(event) => onChange({ handler_id: event.target.value })}>{handlers.map((id) => <option key={id} value={id}>{id}</option>)}</select></label>
+    {step.handler_id === "python.agentrix.llm_model_call" ? <section className="workflow-provider-config" aria-label="Saved provider configuration">
+      <label className="workflow-field">Saved provider<select aria-label={`${label} saved provider`} value={selectedCredentialId} onChange={(event) => {
+        const credential = providerCredentials.data?.credentials.find((item) => item.id === event.target.value);
+        if (!credential) return;
+        try {
+          const parsed: unknown = JSON.parse(step.inputText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+          onChange({ inputText: JSON.stringify({ ...(parsed as Record<string, unknown>), credential_id: credential.id, provider_id: credential.provider_id, model_id: credential.model_id }, null, 2) });
+        } catch { /* keep malformed input untouched until the user repairs it */ }
+      }}>
+        <option value="">Select a saved provider</option>
+        {(providerCredentials.data?.credentials ?? []).filter((credential) => credential.provider_id === "groq").map((credential) => <option key={credential.id} value={credential.id}>{credential.display_name} · GroqCloud</option>)}
+      </select></label>
+      {providerCredentials.isPending ? <p className="workflow-inspector__note">Loading saved provider configurations…</p> : null}
+      {providerCredentials.isError ? <p className="workflow-inspector__note" role="alert">Saved provider configurations are unavailable. Unlock provider management and retry.</p> : null}
+      {providerCredentials.data && !providerCredentials.data.credentials.some((credential) => credential.provider_id === "groq") ? <p className="workflow-inspector__note">No saved GroqCloud provider. This executable node currently supports GroqCloud only; add one in Models &amp; Providers.</p> : null}
+      <label className="workflow-field">Model identifier<input aria-label={`${label} model identifier`} value={typeof parsedInput.model_id === "string" ? parsedInput.model_id : selectedCredential?.model_id ?? ""} onChange={(event) => updateInputField("model_id", event.target.value)} placeholder="Use the model saved with the selected provider" /></label>
+      {selectedCredential && parsedInput.model_id !== selectedCredential.model_id ? <p className="workflow-inspector__note" role="alert">This credential is bound to {selectedCredential.model_id}. Update its saved model in Models &amp; Providers before using a different identifier.</p> : null}
+      <p className="workflow-inspector__note">Only the saved credential reference is stored in this workflow. The API key remains encrypted on the coordinator.</p>
+    </section> : null}
     <label className="workflow-field">Explicit input JSON<textarea aria-label={`${label} input JSON`} rows={7} spellCheck={false} value={step.inputText} onChange={(event) => onChange({ inputText: event.target.value })} /></label>
     <p className="workflow-inspector__note">Connections set execution order. Values pass only through explicit mappings from workflow input or a direct dependency.</p>
     <details className="workflow-inspector__advanced workflow-data-mapping"><summary>Map data into this node <ChevronDown size={13} /></summary>

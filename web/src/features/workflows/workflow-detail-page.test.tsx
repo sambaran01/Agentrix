@@ -9,6 +9,7 @@ import type {
   DiagnosticSpan,
   FailureExplanation,
   StepAttempt,
+  StepResultSummary,
   StepSummary,
   TimelinePage,
   TracePage,
@@ -146,6 +147,27 @@ describe("workflow detail inspection", () => {
     vi.restoreAllMocks();
     vi.spyOn(api, "getWorkflow").mockResolvedValue(workflow);
     vi.spyOn(api, "getWorkflowListItem").mockResolvedValue(listItem);
+    vi.spyOn(api, "listResults").mockResolvedValue([]);
+  });
+
+  it("displays the durable output returned by the coordinator", async () => {
+    const results: StepResultSummary[] = [{
+      step_id: "output-step",
+      status: "COMPLETED",
+      has_output: true,
+      output: { result: "Agentrix fixture response" },
+    }];
+    vi.spyOn(api, "listResults").mockResolvedValue(results);
+
+    renderPage();
+
+    const outputs = await screen.findByRole("region", { name: "Workflow outputs" });
+    expect(outputs).toHaveTextContent("Agentrix fixture response");
+    expect(api.listResults).toHaveBeenCalledWith(
+      workflowId,
+      { limit: 100, offset: 0 },
+      expect.any(AbortSignal),
+    );
   });
 
   it("shows persisted timeline evidence and keeps start-derived duration unavailable when no start event exists", async () => {
@@ -385,6 +407,7 @@ describe("persisted workflow graph inspection", () => {
     vi.restoreAllMocks();
     vi.spyOn(api, "getWorkflow").mockResolvedValue(workflow);
     vi.spyOn(api, "getWorkflowListItem").mockResolvedValue(listItem);
+    vi.spyOn(api, "listResults").mockResolvedValue([]);
     vi.spyOn(api, "getWorkflowGraph").mockResolvedValue(graph);
     vi.spyOn(api, "listSteps").mockResolvedValue([
       { ...step, id: "root-b", status: "FAILED" },

@@ -2398,7 +2398,7 @@ async fn attempt_credential_resolution_and_inference_completion_are_lease_bound(
         .await
         .unwrap();
 
-    let tampered_ciphertext = vec![0; encrypted.ciphertext.len()];
+    let tampered_ciphertext = vec![0_u8; encrypted.ciphertext.len()];
     sqlx::query("UPDATE provider_credentials SET ciphertext = $2 WHERE id = $1")
         .bind(credential_id)
         .bind(&tampered_ciphertext)

@@ -234,6 +234,13 @@ export interface WorkflowSummary {
   version: number;
 }
 
+export interface StepResultSummary {
+  step_id: string;
+  status: StepStatus;
+  has_output: boolean;
+  output: unknown | null;
+}
+
 export interface RetryPolicy {
   max_attempts: number;
   initial_delay_ms: number;

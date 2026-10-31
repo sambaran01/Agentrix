@@ -12,6 +12,7 @@ import type {
   FailureExplanation,
   HealthResponse,
   OverviewResponse,
+  StepResultSummary,
   StepAttempt,
   StepSummary,
   TimelinePage,
@@ -218,6 +219,14 @@ export const api = {
     signal?: AbortSignal,
   ): Promise<StepSummary[]> {
     return get(`/v1/workflows/${pathSegment(id)}/steps${offsetQuery(query)}`, signal);
+  },
+
+  listResults(
+    id: string,
+    query: OffsetPageQuery = {},
+    signal?: AbortSignal,
+  ): Promise<StepResultSummary[]> {
+    return get(`/v1/workflows/${pathSegment(id)}/results${offsetQuery(query)}`, signal);
   },
 
   listEvents(

@@ -1,4 +1,4 @@
-use std::{env, net::SocketAddr, str::FromStr, time::Duration};
+use std::{collections::HashMap, env, net::SocketAddr, str::FromStr, time::Duration};
 
 use crate::execution::ExecutionConfig;
 use crate::persistence::{DatabaseConfig, MigrationMode};
@@ -121,6 +121,7 @@ pub enum WorkflowExecutionMode {
 pub struct WorkerControlConfig {
     pub enabled: bool,
     pub credential: Option<WorkerCredential>,
+    pub credentials_by_worker: HashMap<uuid::Uuid, WorkerCredential>,
     pub heartbeat_interval: Duration,
     pub lease_duration: Duration,
     pub expiration_scan_interval: Duration,
@@ -133,6 +134,7 @@ impl Default for WorkerControlConfig {
         Self {
             enabled: false,
             credential: None,
+            credentials_by_worker: HashMap::new(),
             heartbeat_interval: Duration::from_secs(5),
             lease_duration: Duration::from_secs(30),
             expiration_scan_interval: Duration::from_secs(2),
@@ -266,6 +268,7 @@ impl AppConfig {
         let mut step_handler_timeout_seconds = 300;
         let mut worker_control_enabled = false;
         let mut worker_auth_token = None;
+        let mut worker_auth_tokens_json = None;
         let mut worker_heartbeat_seconds = 5;
         let mut worker_lease_seconds = 30;
         let mut worker_expiration_scan_seconds = 2;
@@ -379,6 +382,7 @@ impl AppConfig {
                     };
                 }
                 "AGENTRIX_WORKER_AUTH_TOKEN" => worker_auth_token = Some(value),
+                "AGENTRIX_WORKER_AUTH_TOKENS_JSON" => worker_auth_tokens_json = Some(value),
                 "AGENTRIX_WORKER_HEARTBEAT_SECS" => {
                     worker_heartbeat_seconds =
                         parse_bounded_integer(&value, "AGENTRIX_WORKER_HEARTBEAT_SECS", 1, 199)?;
@@ -423,6 +427,12 @@ impl AppConfig {
             shutdown_timeout: config.shutdown_timeout,
         };
 
+        if worker_auth_token.is_some() && worker_auth_tokens_json.is_some() {
+            return Err(ConfigError::invalid(
+                "AGENTRIX_WORKER_AUTH_TOKENS_JSON",
+                "configure either the legacy shared token or per-worker tokens, not both",
+            ));
+        }
         let credential = match (worker_control_enabled, worker_auth_token) {
             (false, None) => None,
             (false, Some(_)) => {
@@ -431,6 +441,7 @@ impl AppConfig {
                     "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
                 ));
             }
+            (true, None) if worker_auth_tokens_json.is_some() => None,
             (true, None) => {
                 return Err(ConfigError::invalid(
                     "AGENTRIX_WORKER_AUTH_TOKEN",
@@ -452,9 +463,21 @@ impl AppConfig {
                 Some(WorkerCredential::from_token(&token))
             }
         };
+        let credentials_by_worker = match (worker_control_enabled, worker_auth_tokens_json) {
+            (false, None) => HashMap::new(),
+            (false, Some(_)) => {
+                return Err(ConfigError::invalid(
+                    "AGENTRIX_WORKER_AUTH_TOKENS_JSON",
+                    "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
+                ));
+            }
+            (true, None) => HashMap::new(),
+            (true, Some(raw)) => parse_worker_auth_tokens(&raw)?,
+        };
         config.worker_control = WorkerControlConfig {
             enabled: worker_control_enabled,
             credential,
+            credentials_by_worker,
             heartbeat_interval: Duration::from_secs(worker_heartbeat_seconds),
             lease_duration: Duration::from_secs(worker_lease_seconds),
             expiration_scan_interval: Duration::from_secs(worker_expiration_scan_seconds),
@@ -601,16 +624,20 @@ impl AppConfig {
                     "enabled only when AGENTRIX_PERSISTENCE_MODE=postgres",
                 ));
             }
-            if self.worker_control.credential.is_none() {
+            if self.worker_control.credential.is_none()
+                && self.worker_control.credentials_by_worker.is_empty()
+            {
                 return Err(ConfigError::invalid(
-                    "AGENTRIX_WORKER_AUTH_TOKEN",
-                    "a high-entropy token of at least 32 bytes",
+                    "AGENTRIX_WORKER_AUTH_TOKENS_JSON",
+                    "a high-entropy shared token or a map of worker IDs to unique tokens",
                 ));
             }
-        } else if self.worker_control.credential.is_some() {
+        } else if self.worker_control.credential.is_some()
+            || !self.worker_control.credentials_by_worker.is_empty()
+        {
             return Err(ConfigError::invalid(
                 "AGENTRIX_WORKER_AUTH_TOKEN",
-                "unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
+                "worker credentials must be unset unless AGENTRIX_WORKER_CONTROL_PLANE=enabled",
             ));
         }
         let python_handlers = &self.worker_control.python_handler_allowlist;
@@ -719,6 +746,43 @@ fn parse_bounded_integer(
         return Err(ConfigError::invalid(variable, "a valid bounded integer"));
     }
     Ok(parsed)
+}
+
+fn parse_worker_auth_tokens(
+    raw: &str,
+) -> Result<HashMap<uuid::Uuid, WorkerCredential>, ConfigError> {
+    let invalid = || {
+        ConfigError::invalid(
+            "AGENTRIX_WORKER_AUTH_TOKENS_JSON",
+            "a JSON object mapping canonical worker UUIDs to unique high-entropy tokens",
+        )
+    };
+    let entries: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(raw).map_err(|_| invalid())?;
+    if entries.is_empty() || entries.len() > 128 {
+        return Err(invalid());
+    }
+    let mut credentials = HashMap::with_capacity(entries.len());
+    let mut fingerprints = std::collections::HashSet::with_capacity(entries.len());
+    for (worker_id, token) in entries {
+        let id = uuid::Uuid::parse_str(&worker_id).map_err(|_| invalid())?;
+        if id.to_string() != worker_id
+            || token.len() < 32
+            || token.len() > 4_096
+            || !token.is_ascii()
+            || token
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(invalid());
+        }
+        let credential = WorkerCredential::from_token(&token);
+        if !fingerprints.insert(credential.fingerprint()) {
+            return Err(invalid());
+        }
+        credentials.insert(id, credential);
+    }
+    Ok(credentials)
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

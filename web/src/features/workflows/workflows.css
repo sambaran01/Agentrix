@@ -1085,3 +1085,28 @@
     animation: none;
   }
 }
+.wf-output {
+  margin-top: 0.75rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border-subtle, #29343d);
+  border-radius: 0.6rem;
+  background: var(--surface-raised, #11181e);
+}
+
+.wf-output h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.85rem;
+}
+
+.wf-output code {
+  color: var(--text-muted, #9aa8b2);
+  font-size: 0.72rem;
+}
+
+.wf-output pre {
+  max-height: 22rem;
+  overflow: auto;
+  margin: 0.6rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

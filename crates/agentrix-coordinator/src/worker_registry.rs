@@ -64,7 +64,16 @@ impl WorkerRegistry {
 
     pub async fn register(
         &self,
+        request: WorkerRegisterRequest,
+    ) -> Result<WorkerRegistrationResponse, WorkerRegistryError> {
+        self.register_authenticated(request, self.authentication_fingerprint)
+            .await
+    }
+
+    pub async fn register_authenticated(
+        &self,
         mut request: WorkerRegisterRequest,
+        authentication_fingerprint: [u8; 32],
     ) -> Result<WorkerRegistrationResponse, WorkerRegistryError> {
         request
             .validate()
@@ -88,7 +97,7 @@ impl WorkerRegistry {
             .execute(&mut *transaction)
             .await?;
         let existing = sqlx::query(
-            "SELECT instance_id, protocol_version, runtime_version, capabilities, registration_request, registration_generation, heartbeat_sequence, lifecycle_status, registered_at, last_heartbeat_at, lease_expires_at, metadata, event_sequence FROM worker_registrations WHERE worker_id = $1 FOR UPDATE",
+            "SELECT instance_id, authentication_fingerprint, protocol_version, runtime_version, capabilities, registration_request, registration_generation, heartbeat_sequence, lifecycle_status, registered_at, last_heartbeat_at, lease_expires_at, metadata, event_sequence FROM worker_registrations WHERE worker_id = $1 FOR UPDATE",
         )
         .bind(worker_id)
         .fetch_optional(&mut *transaction)
@@ -108,6 +117,10 @@ impl WorkerRegistry {
             if old_instance == instance_id {
                 if old_request != request_value {
                     return Err(WorkerRegistryError::RegistrationPayloadConflict);
+                }
+                let old_fingerprint: Vec<u8> = row.try_get("authentication_fingerprint")?;
+                if old_fingerprint.as_slice() != authentication_fingerprint.as_slice() {
+                    return Err(WorkerRegistryError::RegistrationConflict);
                 }
                 if lease_is_live
                     && !matches!(
@@ -200,7 +213,7 @@ impl WorkerRegistry {
         )
         .bind(worker_id)
         .bind(instance_id)
-        .bind(self.authentication_fingerprint.as_slice())
+        .bind(authentication_fingerprint.as_slice())
         .bind(WORKER_PROTOCOL_V1)
         .bind(&request.runtime_version)
         .bind(capabilities)

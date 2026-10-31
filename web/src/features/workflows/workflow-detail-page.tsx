@@ -271,6 +271,16 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
       query.state.data && ACTIVE_STATES.has(query.state.data.status) ? 5_000 : false,
     retry: false,
   });
+  const resultsQuery = useQuery({
+    queryKey: ["workflow-results", workflowId],
+    queryFn: ({ signal }) => api.listResults(workflowId, { limit: 100, offset: 0 }, signal),
+    enabled: workflowId.length > 0,
+    refetchInterval: (query) =>
+      query.state.data?.some((result) => result.status === "PENDING" || result.status === "RUNNING")
+        ? 5_000
+        : false,
+    retry: false,
+  });
   const stepsQuery = useQuery({
     queryKey: ["workflow-steps", workflowId, stepsOffset],
     queryFn: ({ signal }) => api.listSteps(workflowId, { limit: PAGE_SIZE, offset: stepsOffset }, signal),
@@ -397,6 +407,29 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
         <SummaryValue label="Attempts" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.attempt_count)} />
         <SummaryValue label="Retries" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.retry_count)} />
         <SummaryValue label="Last updated" value={formatTimestamp(workflow.updated_at)} />
+      </section>
+
+      <section className="wf-detail__panel" aria-label="Workflow outputs">
+        <div className="wf-section-heading">
+          <h2>Execution outputs</h2>
+          <p>Persisted step results returned by the coordinator.</p>
+        </div>
+        {resultsQuery.isPending ? <p role="status">Loading persisted workflow outputs…</p> : null}
+        {resultsQuery.isError ? (
+          <ErrorState title="Workflow outputs are unavailable" onRetry={() => void resultsQuery.refetch()}>
+            The coordinator could not return persisted step results.
+          </ErrorState>
+        ) : null}
+        {resultsQuery.data && resultsQuery.data.filter((result) => result.has_output).length === 0 ? (
+          <EmptyState title="No persisted outputs">Completed step outputs are not available for this workflow.</EmptyState>
+        ) : null}
+        {resultsQuery.data?.filter((result) => result.has_output).map((result, index) => (
+          <article className="wf-output" key={result.step_id} aria-label={`Step result ${index + 1}`}>
+            <h3>Step result {index + 1}</h3>
+            <code>{result.step_id}</code>
+            <pre>{JSON.stringify(result.output, null, 2)}</pre>
+          </article>
+        ))}
       </section>
 
       <nav className="wf-detail__tabs" aria-label="Workflow inspection sections">

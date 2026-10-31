@@ -72,6 +72,41 @@ describe("workflow authoring", () => {
     expect(api.listWorkflowHandlers).toHaveBeenCalledWith({ limit: 50, offset: 0 }, expect.any(AbortSignal));
   });
 
+  it("selects saved Groq metadata without putting a provider secret in workflow input", async () => {
+    vi.spyOn(api, "listWorkflowHandlers").mockResolvedValue({ items: [
+      "python.agentrix.llm_model_call",
+      "python.agentrix.workflow_input",
+      "python.agentrix.prompt_template",
+      "python.agentrix.workflow_output",
+    ], limit: 50, offset: 0 });
+    vi.spyOn(providerCredentialApi, "list").mockResolvedValue({ credentials: [{
+      id: "70f49af7-338d-4fef-a0a4-54a5b727a1de",
+      provider_id: "groq",
+      display_name: "Local acceptance provider",
+      model_id: "local-agentrix-test-v1",
+      status: "configured",
+      verification_level: "configured",
+      last_error_code: null,
+      created_at: "2026-10-31T00:00:00Z",
+      updated_at: "2026-10-31T00:00:00Z",
+      last_verified_at: null,
+      has_credential: true,
+    }] });
+    renderPage();
+    await addStep();
+    await screen.findByRole("option", { name: "Local acceptance provider · GroqCloud" });
+    await userEvent.selectOptions(screen.getByLabelText("Step 1 saved provider"), "70f49af7-338d-4fef-a0a4-54a5b727a1de");
+    expect(screen.getByLabelText("Step 1 model identifier")).toHaveValue("local-agentrix-test-v1");
+    const input = screen.getByLabelText("Step 1 input JSON");
+    const value = JSON.parse((input as HTMLTextAreaElement).value) as Record<string, unknown>;
+    expect(value).toMatchObject({
+      credential_id: "70f49af7-338d-4fef-a0a4-54a5b727a1de",
+      provider_id: "groq",
+      model_id: "local-agentrix-test-v1",
+    });
+    expect(JSON.stringify(value)).not.toContain("api_key");
+  });
+
   it("shows coordinator errors with an explicit read retry", async () => {
     vi.mocked(api.listWorkflowHandlers).mockRejectedValueOnce(new Error("unreachable"));
     renderPage();
