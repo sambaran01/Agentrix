@@ -258,6 +258,11 @@ pub struct AmbiguousInferenceAttempt {
     pub version: i64,
     pub recovery_decision: Option<Value>,
     pub dispatch_may_have_occurred: bool,
+    pub replacement_attempt_id: Option<Uuid>,
+    pub replacement_attempt_status: Option<String>,
+    pub replacement_attempt_request_id: Option<String>,
+    pub replacement_attempt_updated_at: Option<DateTime<Utc>>,
+    pub replacement_attempt_error_code: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -866,6 +866,19 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved}");
     assert_eq!(resolved["attempt"]["status"], "OUTCOME_UNKNOWN");
+    assert_eq!(
+        resolved["attempt"]["replacement_attempt_id"],
+        json!(retry_inference_id)
+    );
+    assert_eq!(
+        resolved["attempt"]["replacement_attempt_status"],
+        "SUCCEEDED"
+    );
+    assert_eq!(
+        resolved["attempt"]["replacement_attempt_request_id"],
+        "local-provider-request-retry"
+    );
+    assert!(resolved["attempt"]["replacement_attempt_updated_at"].is_string());
     assert_eq!(resolved["audit"].as_array().unwrap().len(), 3);
     assert_eq!(
         resolved["audit"][2]["event_type"],

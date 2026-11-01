@@ -266,6 +266,11 @@ export interface AmbiguousInferenceAttempt {
     reason: string;
   } | null;
   dispatch_may_have_occurred: boolean;
+  replacement_attempt_id?: string | null;
+  replacement_attempt_status?: string | null;
+  replacement_attempt_request_id?: string | null;
+  replacement_attempt_updated_at?: string | null;
+  replacement_attempt_error_code?: string | null;
   created_at: string;
   updated_at: string;
 }

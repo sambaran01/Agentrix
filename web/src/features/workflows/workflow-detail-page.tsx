@@ -280,6 +280,8 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
   const ambiguousQuery = useQuery({
     queryKey: ["ambiguous-inference-attempts"],
     queryFn: ({ signal }) => api.listAmbiguousInferenceAttempts(signal),
+    refetchInterval: () =>
+      workflowQuery.data && ACTIVE_STATES.has(workflowQuery.data.status) ? 5_000 : false,
     retry: false,
   });
   const recoveryQuery = useQuery({
@@ -484,6 +486,14 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
             <h3>{item.status} · {item.provider_id} / {item.model_id}</h3>
             <p>Step {item.step_name} · Request ID {item.request_id ?? "unknown"} · Dispatch may have occurred: {item.dispatch_may_have_occurred ? "yes" : "no"}</p>
             <p>Recovery revision {item.version}</p>
+            {item.replacement_attempt_id ? (
+              <p role="status">
+                Authorized replacement attempt {item.replacement_attempt_status ?? "status unavailable"}
+                {item.replacement_attempt_request_id ? ` · Request ID ${item.replacement_attempt_request_id}` : ""}
+                {item.replacement_attempt_error_code ? ` · Error ${item.replacement_attempt_error_code}` : ""}
+                {item.replacement_attempt_updated_at ? ` · Updated ${formatTimestamp(item.replacement_attempt_updated_at)}` : ""}
+              </p>
+            ) : null}
             <button className="wf-link-button" type="button" onClick={() => setSelectedRecoveryId(item.id)}>View audit history</button>
             {selectedRecoveryId === item.id && recoveryQuery.data ? (
               <div aria-label="Recovery audit history">
@@ -497,7 +507,7 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
               </div>
             ) : null}
             {item.status === "OUTCOME_UNKNOWN" && item.recovery_decision?.action === "authorize_retry" ? (
-              <p role="status">A new attempt was authorized. The original request remains marked unknown; review the attempt history for the replacement attempt.</p>
+              <p role="status">A fresh provider request was authorized. The original request remains marked unknown. Replacement status appears here after a worker consumes the authorization and refreshes while the workflow is active.</p>
             ) : item.status === "OUTCOME_UNKNOWN" ? (
               <div>
                 <label>Decision reason <input value={recoveryReason} onChange={(event) => setRecoveryReason(event.target.value)} /></label>

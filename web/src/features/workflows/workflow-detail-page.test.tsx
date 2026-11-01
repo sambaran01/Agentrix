@@ -193,6 +193,11 @@ describe("workflow detail inspection", () => {
       version: 2,
       recovery_decision: null,
       dispatch_may_have_occurred: true,
+      replacement_attempt_id: "retry-inference-1",
+      replacement_attempt_status: "DISPATCH_RESERVED",
+      replacement_attempt_request_id: null,
+      replacement_attempt_updated_at: "2026-11-01T10:02:00Z",
+      replacement_attempt_error_code: null,
       created_at: "2026-11-01T10:00:00Z",
       updated_at: "2026-11-01T10:00:00Z",
     };
@@ -212,6 +217,8 @@ describe("workflow detail inspection", () => {
     const recovery = await screen.findByRole("region", { name: "Inference recovery" });
     expect(recovery).toHaveTextContent("OUTCOME_UNKNOWN");
     expect(recovery).toHaveTextContent("Dispatch may have occurred: yes");
+    expect(recovery).toHaveTextContent("Authorized replacement attempt DISPATCH_RESERVED");
+    expect(recovery).toHaveTextContent(/Updated .*UTC/);
     await user.click(within(recovery).getByRole("button", { name: "View audit history" }));
 
     expect(await within(recovery).findByText("Action: authorize_retry")).toBeInTheDocument();

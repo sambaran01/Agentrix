@@ -55,7 +55,7 @@ test("M11.2.2 finalizes an authorized retry through Studio without changing the 
   const alreadyAuthorized = recoveryRecord.audit?.some((event) => event.event_type === "recovery_authorized") ?? false;
   await recovery.getByRole("button", { name: "View audit history" }).click();
   if (alreadyAuthorized) {
-    await expect(recovery).toContainText("A new attempt was authorized.");
+    await expect(recovery).toContainText("A fresh provider request was authorized.");
     await expect(recovery.getByRole("button", { name: "Authorize new provider attempt" })).toHaveCount(0);
   }
   const reason = "Explicit operator approval for a new local fixture request after reviewing the preserved ambiguous attempt.";
