@@ -101,11 +101,12 @@ async function get<T>(
   route: string,
   signal?: AbortSignal,
   allowNotReady = false,
+  includeSession = false,
 ): Promise<T> {
   const response = await fetch(`/api${route}`, {
     method: "GET",
     headers: { Accept: "application/json" },
-    credentials: "omit",
+    credentials: includeSession ? "include" : "omit",
     cache: "no-store",
     signal,
   });
@@ -202,15 +203,15 @@ export const api = {
   },
 
   getStrictReplay(id: string, signal?: AbortSignal): Promise<StrictReplayResponse> {
-    return get(`/v1/workflows/${pathSegment(id)}/replay`, signal);
+    return get(`/v1/workflows/${pathSegment(id)}/replay`, signal, false, true);
   },
 
   listAmbiguousInferenceAttempts(signal?: AbortSignal): Promise<{ items: AmbiguousInferenceAttempt[] }> {
-    return get("/v1/inference-attempts/ambiguous", signal);
+    return get("/v1/inference-attempts/ambiguous", signal, false, true);
   },
 
   getInferenceRecovery(id: string, signal?: AbortSignal): Promise<InferenceRecoveryDetail> {
-    return get(`/v1/inference-attempts/${pathSegment(id)}/recovery`, signal);
+    return get(`/v1/inference-attempts/${pathSegment(id)}/recovery`, signal, false, true);
   },
 
   recoverInferenceAttempt(

@@ -44,6 +44,23 @@ describe("same-origin coordinator API client", () => {
     expect(new Headers(options?.headers).has("Authorization")).toBe(false);
   });
 
+  it("uses the existing HttpOnly session for protected replay and recovery reads", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ replay: {}, workflow: {} }))
+      .mockResolvedValueOnce(jsonResponse({ items: [] }))
+      .mockResolvedValueOnce(jsonResponse({ attempt: {}, audit: [] }));
+
+    await api.getStrictReplay("run-1");
+    await api.listAmbiguousInferenceAttempts();
+    await api.getInferenceRecovery("attempt-1");
+
+    expect(vi.mocked(fetch).mock.calls.map(([url, options]) => [url, options?.credentials])).toEqual([
+      ["/api/v1/workflows/run-1/replay", "include"],
+      ["/api/v1/inference-attempts/ambiguous", "include"],
+      ["/api/v1/inference-attempts/attempt-1/recovery", "include"],
+    ]);
+  });
+
   it("rejects malformed workflow CSRF tokens before sending the POST", async () => {
     await expect(api.createWorkflow({ name: "workflow", input: {}, steps: [] }, "bad"))
       .rejects.toMatchObject({ status: 403, code: "csrf_required" });

@@ -177,6 +177,47 @@ describe("workflow detail inspection", () => {
     expect(screen.queryByText("No ambiguous inference attempts are recorded for this workflow.")).not.toBeInTheDocument();
   });
 
+  it("shows the audited recovery action and reason to the operator", async () => {
+    const attempt = {
+      id: "inference-1",
+      workflow_id: workflowId,
+      workflow_name: workflow.name,
+      step_id: "step-llm",
+      step_name: "Model call",
+      status: "OUTCOME_UNKNOWN",
+      provider_id: "groq",
+      model_id: "agentrix-local-openai-v1",
+      request_id: null,
+      dispatched_at: null,
+      error_code: "provider_connection",
+      version: 2,
+      recovery_decision: null,
+      dispatch_may_have_occurred: true,
+      created_at: "2026-11-01T10:00:00Z",
+      updated_at: "2026-11-01T10:00:00Z",
+    };
+    vi.spyOn(api, "listAmbiguousInferenceAttempts").mockResolvedValue({ items: [attempt] });
+    vi.spyOn(api, "getInferenceRecovery").mockResolvedValue({
+      attempt,
+      audit: [{
+        event_type: "recovery_authorized",
+        actor: "local_operator",
+        metadata: { action: "authorize_retry", reason: "Verified loopback crash test" },
+        occurred_at: "2026-11-01T10:01:00Z",
+      }],
+    });
+    const user = userEvent.setup();
+
+    renderPage();
+    const recovery = await screen.findByRole("region", { name: "Inference recovery" });
+    expect(recovery).toHaveTextContent("OUTCOME_UNKNOWN");
+    expect(recovery).toHaveTextContent("Dispatch may have occurred: yes");
+    await user.click(within(recovery).getByRole("button", { name: "View audit history" }));
+
+    expect(await within(recovery).findByText("Action: authorize_retry")).toBeInTheDocument();
+    expect(within(recovery).getByText("Reason: Verified loopback crash test")).toBeInTheDocument();
+  });
+
   it("displays the durable output returned by the coordinator", async () => {
     const results: StepResultSummary[] = [{
       step_id: "output-step",

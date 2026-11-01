@@ -32,6 +32,15 @@ const ACTIVE_STATES = new Set(["PENDING", "RUNNING", "NEEDS_ATTENTION"]);
 
 type DetailTab = "timeline" | "graph" | "steps" | "trace" | "diagnostics" | "explanation";
 
+function recoveryAuditDetails(metadata: unknown): string[] {
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return [];
+  const record = metadata as Record<string, unknown>;
+  return [
+    ...(typeof record.action === "string" ? [`Action: ${record.action}`] : []),
+    ...(typeof record.reason === "string" ? [`Reason: ${record.reason}`] : []),
+  ];
+}
+
 const TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
   { id: "timeline", label: "Timeline" },
   { id: "graph", label: "Execution graph" },
@@ -479,7 +488,12 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
             {selectedRecoveryId === item.id && recoveryQuery.data ? (
               <div aria-label="Recovery audit history">
                 <h4>Audit history</h4>
-                {recoveryQuery.data.audit.map((event, index) => <p key={`${event.event_type}-${index}`}>{event.event_type} · {event.actor} · {formatTimestamp(event.occurred_at)}</p>)}
+                {recoveryQuery.data.audit.map((event, index) => (
+                  <div key={`${event.event_type}-${index}`}>
+                    <p>{event.event_type} · {event.actor} · {formatTimestamp(event.occurred_at)}</p>
+                    {recoveryAuditDetails(event.metadata).map((detail) => <p key={detail}>{detail}</p>)}
+                  </div>
+                ))}
               </div>
             ) : null}
             {item.status === "OUTCOME_UNKNOWN" ? (
