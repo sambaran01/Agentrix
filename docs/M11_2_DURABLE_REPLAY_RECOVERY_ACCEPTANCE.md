@@ -156,7 +156,7 @@ The stale-process blocker above was resolved during this acceptance run. The ori
 | Frontend ESLint | Passed |
 | Frontend production build | Passed |
 | `git diff --check` | Passed before this report update; rerun before checkpoint |
-| Python pytest | Not completed. `uv run pytest -q` could not replace the entry point held by the running Studio API. Direct pytest first hit sandbox temp-directory permission errors (22 passed, first setup error); a rerun with a repository-local temp directory made partial progress but was interrupted without a final summary. `ruff check .` passed; `mypy packages/python-sdk/src` passed. |
+| Python pytest | Passed in approved local execution context with paid/live provider opt-ins set to `0`: **1,252 passed, 16 skipped, 9 deselected**. Command: `python -m pytest -q -o faulthandler_timeout=60 --basetemp=target/pytest-m112-full`. An earlier restricted-runner attempt stalled in Windows asyncio socket-pair setup; the isolated test and full suite passed after switching execution context. `ruff check .` and `mypy packages/python-sdk/src` passed. |
 
 ### Services and remaining gates
 
