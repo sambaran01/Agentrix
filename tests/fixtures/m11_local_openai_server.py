@@ -5,8 +5,13 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import socket
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+_REQUEST_LOCK = threading.Lock()
+_DROPPED_FIRST_REQUEST = False
 
 
 class ProviderHandler(BaseHTTPRequestHandler):
@@ -32,23 +37,52 @@ class ProviderHandler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size))
         model = request.get("model")
-        if model != os.environ.get("AGENTRIX_TEST_MODEL_ID"):
-            self.send_response(404)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"error":{"message":"model unavailable"}}')
-            return
-
         counter_path = Path(os.environ["AGENTRIX_TEST_PROVIDER_COUNTER"])
-        try:
-            count = int(counter_path.read_text(encoding="ascii"))
-        except FileNotFoundError:
-            count = 0
-        count += 1
-        counter_path.write_text(str(count), encoding="ascii")
+        request_id: str
+        global _DROPPED_FIRST_REQUEST
+        with _REQUEST_LOCK:
+            try:
+                count = int(counter_path.read_text(encoding="ascii"))
+            except FileNotFoundError:
+                count = 0
+            count += 1
+            counter_path.write_text(str(count), encoding="ascii")
+            request_id = f"local-provider-request-{count}"
+            request_log = os.environ.get("AGENTRIX_TEST_PROVIDER_REQUEST_LOG")
+            if request_log:
+                with Path(request_log).open("a", encoding="utf-8") as stream:
+                    stream.write(
+                        json.dumps(
+                            {
+                                "count": count,
+                                "request_id": request_id,
+                                "model": model,
+                                "path": self.path,
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    )
+            if model != os.environ.get("AGENTRIX_TEST_MODEL_ID"):
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"model unavailable"}}')
+                return
+            fault_mode = os.environ.get("AGENTRIX_TEST_PROVIDER_FAULT", "")
+            drop_response = fault_mode == "drop_first" and not _DROPPED_FIRST_REQUEST
+            if drop_response:
+                _DROPPED_FIRST_REQUEST = True
+        if drop_response:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
         body = json.dumps(
             {
-                "id": f"local-provider-request-{count}",
+                "id": request_id,
                 "object": "chat.completion",
                 "created": 1,
                 "model": model,
@@ -75,7 +109,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
         ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("x-request-id", f"local-provider-request-{count}")
+        self.send_header("x-request-id", request_id)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

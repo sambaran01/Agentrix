@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const operatorCredential = process.env.AGENTRIX_TEST_OPERATOR_CREDENTIAL;
@@ -7,6 +7,9 @@ const syntheticProviderKey = process.env.AGENTRIX_TEST_PROVIDER_KEY;
 const evidenceDirectory = resolve(process.cwd(), "../target/m11-final-acceptance-private/evidence");
 const modelId = "agentrix-local-openai-v1";
 const executionText = "Agentrix coordinates and observes AI workflow execution.";
+const expectAmbiguousRecovery = process.env.AGENTRIX_TEST_EXPECT_AMBIGUOUS === "1";
+const providerCounterPath = resolve(process.cwd(), "../target/m11-final-acceptance-private/provider-request-count.txt");
+const providerRequestLogPath = resolve(process.cwd(), "../target/m11-final-acceptance-private/m112-provider-requests.jsonl");
 
 // Provider setup submits a synthetic secret; do not persist network bodies in a trace.
 test.use({ trace: "off", video: "off", screenshot: "off" });
@@ -149,20 +152,59 @@ test("M11 final encrypted BYOK workflow uses the local managed provider path", a
   await expect(page.locator(".workflow-validation-ok")).toContainText("Workflow is valid against the coordinator contract.");
   await page.screenshot({ path: resolve(evidenceDirectory, "m11-byok-validated.png"), fullPage: true });
 
+  const providerCountBefore = Number((await readFile(providerCounterPath, "utf8")).trim());
+  const providerLogBefore = await readFile(providerRequestLogPath, "utf8");
   const createResponsePromise = page.waitForResponse((response) =>
     new URL(response.url()).pathname.endsWith("/v1/workflows") && response.request().method() === "POST",
   );
   await page.getByRole("button", { name: "Create workflow", exact: true }).click();
   expect((await createResponsePromise).ok()).toBeTruthy();
-  await expect(page.getByText("COMPLETED", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText, { timeout: 30_000 });
+  await page.waitForURL((url) => /^\/workflows\/[0-9a-f-]{36}$/i.test(url.pathname), { timeout: 10_000 });
   const runId = decodeURIComponent(page.url().match(/\/workflows\/([^/?#]+)/)?.[1] ?? "");
   expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
-  await page.screenshot({ path: resolve(evidenceDirectory, "m11-byok-completed.png"), fullPage: true });
+  if (expectAmbiguousRecovery) {
+    await expect(page.getByText("NEEDS ATTENTION", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    await page.goto(`/workflows/${runId}`);
+    const recovery = page.getByRole("region", { name: "Inference recovery" });
+    await expect(recovery).toContainText("OUTCOME_UNKNOWN", { timeout: 30_000 });
+    await expect(recovery).toContainText("Dispatch may have occurred: yes");
+    await page.screenshot({ path: resolve(evidenceDirectory, "m112-ambiguous-recovery.png"), fullPage: true });
+
+    await recovery.getByLabel("Decision reason").fill(
+      "Provider accepted the local request but dropped its response; retry authorized against the deterministic test endpoint.",
+    );
+    let confirmationMessage = "";
+    page.once("dialog", async (confirmation) => {
+      confirmationMessage = confirmation.message();
+      await confirmation.accept();
+    });
+    const recoveryResponsePromise = page.waitForResponse((response) =>
+      new URL(response.url()).pathname.endsWith("/recovery") && response.request().method() === "POST",
+    );
+    await recovery.getByRole("button", { name: "Authorize new provider attempt" }).click();
+    expect(confirmationMessage).toContain("Authorize a fresh provider request?");
+    const recoveryResponse = await recoveryResponsePromise;
+    expect(recoveryResponse.status()).toBe(200);
+    await recovery.getByRole("button", { name: "View audit history" }).click();
+    await expect(recovery).toContainText("Action: authorize_retry");
+    await expect(recovery).toContainText("Reason: Provider accepted the local request but dropped its response; retry authorized against the deterministic test endpoint.");
+    await expect(page.locator(".wf-detail__state")).toContainText("COMPLETED", { timeout: 30_000 });
+    await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText, { timeout: 30_000 });
+    await page.screenshot({ path: resolve(evidenceDirectory, "m112-recovered-completed.png"), fullPage: true });
+  } else {
+    await expect(page.getByText("COMPLETED", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText, { timeout: 30_000 });
+    await page.screenshot({ path: resolve(evidenceDirectory, "m11-byok-completed.png"), fullPage: true });
+  }
 
   await page.reload();
   await expect(page.getByText(workflowName, { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText);
+  const providerCountAfter = Number((await readFile(providerCounterPath, "utf8")).trim());
+  expect(providerCountAfter).toBe(providerCountBefore + (expectAmbiguousRecovery ? 2 : 1));
+  const providerLogAfter = await readFile(providerRequestLogPath, "utf8");
+  expect(providerLogAfter.trimEnd().split("\n").length - providerLogBefore.trimEnd().split("\n").length)
+    .toBe(expectAmbiguousRecovery ? 2 : 1);
   await Promise.all(secretResponseChecks);
   const browserStorage = await page.evaluate(() => JSON.stringify({
     local: Object.fromEntries(Object.entries(localStorage)),

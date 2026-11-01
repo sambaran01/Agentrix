@@ -3,11 +3,16 @@ import { readFile, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const operatorCredential = process.env.AGENTRIX_TEST_OPERATOR_CREDENTIAL;
-const originalExecutionId = "ccaa03c5-0d03-4b4a-89e1-1aaf2ce87f2b";
+const originalExecutionId = process.env.AGENTRIX_M112_ORIGINAL_EXECUTION_ID
+  ?? "ccaa03c5-0d03-4b4a-89e1-1aaf2ce87f2b";
 const expectedOutput = "Agentrix coordinates and observes AI workflow execution.";
 const providerCounterPath = resolve(
   process.cwd(),
   "../target/m11-final-acceptance-private/provider-request-count.txt",
+);
+const providerRequestLogPath = resolve(
+  process.cwd(),
+  "../target/m11-final-acceptance-private/m112-provider-requests.jsonl",
 );
 const evidenceDirectory = resolve(
   process.cwd(),
@@ -22,6 +27,7 @@ test("M11.2 strict replay restores a BYOK execution without another provider req
   test.skip(!operatorCredential, "Requires the private local operator credential.");
 
   const providerCountBefore = (await readFile(providerCounterPath, "utf8")).trim();
+  const providerLogBefore = await readFile(providerRequestLogPath, "utf8");
   expect(providerCountBefore).toMatch(/^\d+$/);
   await mkdir(evidenceDirectory, { recursive: true });
 
@@ -32,7 +38,7 @@ test("M11.2 strict replay restores a BYOK execution without another provider req
   await expect(page.getByRole("dialog", { name: "Unlock provider management" })).toBeHidden();
 
   await page.goto(`/workflows/${originalExecutionId}`);
-  await expect(page.getByRole("heading", { name: "M11 encrypted BYOK 1793465713034" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /M11 encrypted BYOK/ })).toBeVisible();
   await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(expectedOutput);
 
   const replayResponsePromise = page.waitForResponse((response) => {
@@ -61,6 +67,7 @@ test("M11.2 strict replay restores a BYOK execution without another provider req
 
   const providerCountAfter = (await readFile(providerCounterPath, "utf8")).trim();
   expect(providerCountAfter).toBe(providerCountBefore);
+  expect(await readFile(providerRequestLogPath, "utf8")).toBe(providerLogBefore);
   console.log(`M11_2_ORIGINAL_EXECUTION_ID=${originalExecutionId}`);
   console.log(`M11_2_REPLAY_EXECUTION_ID=${replayId}`);
   console.log(`M11_2_PROVIDER_REQUEST_COUNT=${providerCountAfter}`);
