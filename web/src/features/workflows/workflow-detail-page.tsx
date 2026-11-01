@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   EmptyState,
@@ -9,6 +9,7 @@ import {
 } from "@/components/shared-states";
 import { StatusLabel } from "@/components/status-label";
 import { ApiRequestError, api } from "@/lib/api";
+import { providerCredentialApi } from "@/lib/provider-credentials-api";
 import {
   durationBetween,
   formatCount,
@@ -236,6 +237,10 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
     ? { attemptId: selectedAttemptId, stepId: selectedStepId }
     : null;
   const [selectedTimelineKey, setSelectedTimelineKey] = useState<string | null>(null);
+  const [selectedRecoveryId, setSelectedRecoveryId] = useState<string | null>(null);
+  const [recoveryReason, setRecoveryReason] = useState("");
+  const [recoveryEvidence, setRecoveryEvidence] = useState("");
+  const queryClient = useQueryClient();
 
   function selectTab(nextTab: DetailTab) {
     const nextParams = new URLSearchParams(searchParams);
@@ -262,6 +267,47 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
     refetchInterval: (query) =>
       query.state.data && ACTIVE_STATES.has(query.state.data.status) ? 5_000 : false,
     retry: false,
+  });
+  const ambiguousQuery = useQuery({
+    queryKey: ["ambiguous-inference-attempts"],
+    queryFn: ({ signal }) => api.listAmbiguousInferenceAttempts(signal),
+    retry: false,
+  });
+  const recoveryQuery = useQuery({
+    queryKey: ["inference-recovery", selectedRecoveryId],
+    queryFn: ({ signal }) => api.getInferenceRecovery(selectedRecoveryId!, signal),
+    enabled: Boolean(selectedRecoveryId),
+    retry: false,
+  });
+  const replayMutation = useMutation({
+    mutationFn: async () => {
+      const session = await providerCredentialApi.currentSession();
+      return api.createStrictReplay(workflowId, session.csrf_token);
+    },
+    onSuccess: async ({ workflow: replay }) => {
+      await queryClient.invalidateQueries({ queryKey: ["workflow", replay.id] });
+      await queryClient.invalidateQueries({ queryKey: ["workflow-results", replay.id] });
+    },
+  });
+  const recoveryMutation = useMutation({
+    mutationFn: async ({ id, version, action, reason, evidence }: {
+      id: string; version: number; action: string; reason: string; evidence?: string;
+    }) => {
+      const session = await providerCredentialApi.currentSession();
+      return api.recoverInferenceAttempt(id, session.csrf_token, {
+        expected_version: version,
+        action,
+        reason,
+        ...(evidence ? { evidence_reference: evidence } : {}),
+      });
+    },
+    onSuccess: async (detail) => {
+      setRecoveryReason("");
+      setRecoveryEvidence("");
+      await queryClient.invalidateQueries({ queryKey: ["ambiguous-inference-attempts"] });
+      await queryClient.invalidateQueries({ queryKey: ["inference-recovery", detail.attempt.id] });
+      await queryClient.invalidateQueries({ queryKey: ["workflow", workflowId] });
+    },
   });
   const listItemQuery = useQuery({
     queryKey: ["workflow-list-item", workflowId],
@@ -383,17 +429,22 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
           <button
             className="wf-button wf-button--quiet"
             type="button"
-            disabled
-            aria-describedby="workflow-rerun-unavailable"
+            disabled={workflow.status !== "COMPLETED" || replayMutation.isPending}
+            onClick={() => replayMutation.mutate()}
           >
-            Rerun unavailable
+            {replayMutation.isPending ? "Creating strict replay…" : "Strict replay (recorded outputs)"}
           </button>
           <Link className="wf-button wf-button--quiet" to="/workflows">Back to workflows</Link>
         </div>
       </header>
-      <p className="wf-unsupported-action" id="workflow-rerun-unavailable">
-        The current coordinator API does not expose a workflow rerun operation.
-      </p>
+      {replayMutation.data ? (
+        <p role="status" className="wf-unsupported-action">
+          Strict replay {replayMutation.data.workflow.id} restored persisted outputs from {replayMutation.data.replay.original_workflow_id}. No provider call is made by this replay path.
+        </p>
+      ) : null}
+      {replayMutation.isError ? (
+        <p role="alert" className="wf-unsupported-action">Strict replay was rejected. The coordinator requires a complete, authorized recording.</p>
+      ) : null}
 
       <section className="wf-summary" aria-label="Workflow summary">
         <SummaryValue label="Created" value={formatTimestamp(workflow.created_at)} />
@@ -407,6 +458,48 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
         <SummaryValue label="Attempts" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.attempt_count)} />
         <SummaryValue label="Retries" value={listItemQuery.isError ? "Unavailable" : formatCount(listItem?.retry_count)} />
         <SummaryValue label="Last updated" value={formatTimestamp(workflow.updated_at)} />
+      </section>
+
+      <section className="wf-detail__panel" aria-label="Inference recovery">
+        <div className="wf-section-heading">
+          <h2>Inference recovery</h2>
+          <p>Ambiguous provider attempts require an audited operator decision. Retrying may make another provider request.</p>
+        </div>
+        {ambiguousQuery.isPending ? <p role="status">Checking for ambiguous inference attempts…</p> : null}
+        {ambiguousQuery.isError ? <p role="alert">Recovery status is unavailable from the coordinator.</p> : null}
+        {(ambiguousQuery.data?.items ?? []).filter((item) => item.workflow_id === workflowId).length === 0 && !ambiguousQuery.isPending && !ambiguousQuery.isError
+          ? <p>No ambiguous inference attempts are recorded for this workflow.</p>
+          : null}
+        {(ambiguousQuery.data?.items ?? []).filter((item) => item.workflow_id === workflowId).map((item) => (
+          <article className="wf-output" key={item.id}>
+            <h3>{item.status} · {item.provider_id} / {item.model_id}</h3>
+            <p>Step {item.step_name} · Request ID {item.request_id ?? "unknown"} · Dispatch may have occurred: {item.dispatch_may_have_occurred ? "yes" : "no"}</p>
+            <p>Recovery revision {item.version}</p>
+            <button className="wf-link-button" type="button" onClick={() => setSelectedRecoveryId(item.id)}>View audit history</button>
+            {selectedRecoveryId === item.id && recoveryQuery.data ? (
+              <div aria-label="Recovery audit history">
+                <h4>Audit history</h4>
+                {recoveryQuery.data.audit.map((event, index) => <p key={`${event.event_type}-${index}`}>{event.event_type} · {event.actor} · {formatTimestamp(event.occurred_at)}</p>)}
+              </div>
+            ) : null}
+            {item.status === "OUTCOME_UNKNOWN" ? (
+              <div>
+                <label>Decision reason <input value={recoveryReason} onChange={(event) => setRecoveryReason(event.target.value)} /></label>
+                <label>Evidence reference for confirmed no-effect <input value={recoveryEvidence} onChange={(event) => setRecoveryEvidence(event.target.value)} /></label>
+                <div className="wf-detail__actions">
+                  <button type="button" className="wf-button wf-button--quiet" disabled={recoveryReason.trim().length < 8 || recoveryMutation.isPending} onClick={() => recoveryMutation.mutate({ id: item.id, version: item.version, action: "acknowledge_unknown", reason: recoveryReason.trim() })}>Acknowledge unknown</button>
+                  <button type="button" className="wf-button wf-button--quiet" disabled={recoveryReason.trim().length < 8 || recoveryEvidence.trim().length < 4 || recoveryMutation.isPending} onClick={() => {
+                    if (window.confirm("Confirm that independent evidence proves the provider did not perform this request?")) recoveryMutation.mutate({ id: item.id, version: item.version, action: "confirm_failed_no_effect", reason: recoveryReason.trim(), evidence: recoveryEvidence.trim() });
+                  }}>Confirm no effect</button>
+                  <button type="button" className="wf-button" disabled={recoveryReason.trim().length < 8 || recoveryMutation.isPending} onClick={() => {
+                    if (window.confirm("Authorize a fresh provider request? The earlier request may already have been processed and this can cause duplicate charges or side effects.")) recoveryMutation.mutate({ id: item.id, version: item.version, action: "authorize_retry", reason: recoveryReason.trim() });
+                  }}>Authorize new provider attempt</button>
+                </div>
+              </div>
+            ) : null}
+          </article>
+        ))}
+        {recoveryMutation.isError ? <p role="alert">The recovery decision was rejected. Refresh the attempt and verify its version and authorization.</p> : null}
       </section>
 
       <section className="wf-detail__panel" aria-label="Workflow outputs">

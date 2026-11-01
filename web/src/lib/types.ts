@@ -234,6 +234,49 @@ export interface WorkflowSummary {
   version: number;
 }
 
+export interface StrictReplayRecord {
+  replay_workflow_id: string;
+  original_workflow_id: string;
+  recording_sha256: string;
+  created_at: string;
+}
+
+export interface StrictReplayResponse {
+  replay: StrictReplayRecord;
+  workflow: WorkflowSummary;
+}
+
+export interface AmbiguousInferenceAttempt {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  step_id: string;
+  step_name: string;
+  status: string;
+  provider_id: string;
+  model_id: string;
+  request_id: string | null;
+  dispatched_at: string | null;
+  error_code: string | null;
+  version: number;
+  recovery_decision: unknown | null;
+  dispatch_may_have_occurred: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InferenceRecoveryAuditEvent {
+  event_type: string;
+  actor: string;
+  metadata: unknown;
+  occurred_at: string;
+}
+
+export interface InferenceRecoveryDetail {
+  attempt: AmbiguousInferenceAttempt;
+  audit: InferenceRecoveryAuditEvent[];
+}
+
 export interface StepResultSummary {
   step_id: string;
   status: StepStatus;

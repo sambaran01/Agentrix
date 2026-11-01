@@ -274,6 +274,11 @@ fn persistence_response(error: PersistenceError) -> (StatusCode, &'static str, &
             "version_conflict",
             "The workflow state changed; reload it and retry with the current version.",
         ),
+        PersistenceError::ReplayNotEligible => (
+            StatusCode::CONFLICT,
+            "replay_not_eligible",
+            "The completed workflow does not contain a complete, valid recording for strict replay.",
+        ),
         PersistenceError::ExternalOperationNotFound => (
             StatusCode::NOT_FOUND,
             "not_found",

@@ -299,6 +299,436 @@ async fn workflow_graph_api_rejects_invalid_definitions_without_persisting_runs_
 }
 
 #[tokio::test]
+async fn strict_replay_restores_completed_owner_bound_outputs_and_rejects_incomplete_runs() {
+    let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
+    let owner_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT credential_id FROM local_operator_authority WHERE singleton = TRUE",
+    )
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    let ids = [StepId::new(), StepId::new()];
+    let graph = WorkflowGraphCreate::new(
+        WorkflowCreate {
+            id: RunId::new(),
+            name: "strict replay source".to_owned(),
+            input: json!({"question":"What is Agentrix?"}),
+            steps: vec![
+                StepCreate {
+                    id: ids[0],
+                    name: "model response".to_owned(),
+                    handler_id: Some("python.agentrix.llm_model_call".to_owned()),
+                    input: Some(json!({"credential_id":uuid::Uuid::new_v4(),"provider_id":"groq","model_id":"agentrix-local-openai-v1","user_prompt":"What is Agentrix?"})),
+                    retry_policy: RetryPolicy::default(),
+                },
+                StepCreate {
+                    id: ids[1],
+                    name: "answer".to_owned(),
+                    handler_id: Some("python.agentrix.workflow_output".to_owned()),
+                    input: Some(json!({"value":"Agentrix is local-first."})),
+                    retry_policy: RetryPolicy::default(),
+                },
+            ],
+        },
+        vec![(ids[1], ids[0])],
+    )
+    .unwrap()
+    .with_dataflow_version(0)
+    .with_owner(owner_id);
+    let original = database
+        .repository
+        .create_workflow_graph(graph)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_runs SET status = 'COMPLETED', output = NULL, completed_at = clock_timestamp() WHERE id = $1")
+        .bind(original.id.as_uuid())
+        .execute(database.repository.pool()).await.unwrap();
+    for (step_id, output) in [
+        (
+            ids[0],
+            json!({"text":"Agentrix local result.","provider_id":"groq","model_id":"agentrix-local-openai-v1","input_tokens":10,"output_tokens":4}),
+        ),
+        (ids[1], json!({"result":"Agentrix is local-first."})),
+    ] {
+        sqlx::query("UPDATE workflow_steps SET status = 'COMPLETED', output = $3, completed_at = clock_timestamp() WHERE workflow_run_id = $1 AND id = $2")
+            .bind(original.id.as_uuid()).bind(step_id.as_uuid()).bind(output)
+            .execute(database.repository.pool()).await.unwrap();
+    }
+
+    let model_attempt_id = uuid::Uuid::new_v4();
+    let model_worker_id = uuid::Uuid::new_v4();
+    let model_credential_id = uuid::Uuid::new_v4();
+    let model_resolved_input = json!({"provider_id":"groq","model_id":"agentrix-local-openai-v1","user_prompt":"What is Agentrix?"});
+    sqlx::query("INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, lease_expires_at, completed_at, resolved_input) VALUES ($1,$2,$3,1,$4,1,'SUCCEEDED',clock_timestamp(),clock_timestamp(),$5)")
+        .bind(model_attempt_id)
+        .bind(original.id.as_uuid())
+        .bind(ids[0].as_uuid())
+        .bind(model_worker_id)
+        .bind(&model_resolved_input)
+        .execute(database.repository.pool()).await.unwrap();
+    let model_output = json!({"text":"Agentrix local result.","provider_id":"groq","model_id":"agentrix-local-openai-v1","input_tokens":10,"output_tokens":4});
+    sqlx::query("INSERT INTO workflow_inference_attempts (workflow_run_id, step_id, step_attempt_id, owner_credential_id, credential_id, provider_id, model_id, status, worker_id, worker_registration_generation, fencing_token, request_id, input_tokens, output_tokens, latency_ms, sanitized_result, finish_reason, dispatched_at, completed_at) VALUES ($1,$2,$3,$4,$5,'groq','agentrix-local-openai-v1','SUCCEEDED',$6,1,1,'replay-fixture-request',10,4,2,$7,'stop',clock_timestamp(),clock_timestamp())")
+        .bind(original.id.as_uuid())
+        .bind(ids[0].as_uuid())
+        .bind(model_attempt_id)
+        .bind(owner_id)
+        .bind(model_credential_id)
+        .bind(model_worker_id)
+        .bind(&model_output)
+        .execute(database.repository.pool()).await.unwrap();
+    let output_attempt_id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, lease_expires_at, completed_at, resolved_input) VALUES ($1,$2,$3,1,$4,1,'SUCCEEDED',clock_timestamp(),clock_timestamp(),$5)")
+        .bind(output_attempt_id)
+        .bind(original.id.as_uuid())
+        .bind(ids[1].as_uuid())
+        .bind(model_worker_id)
+        .bind(json!({"value":"Agentrix is local-first."}))
+        .execute(database.repository.pool()).await.unwrap();
+
+    let app = build_router_with_repository(
+        AppConfig {
+            persistence_mode: PersistenceMode::Postgres,
+            ..AppConfig::default()
+        },
+        Some(database.repository.clone()),
+    );
+    let replay_request = || {
+        Request::post(format!("/v1/workflows/{}/replay", original.id))
+            .header("authorization", format!("Bearer {operator_token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, body) = graph_api_request(app.clone(), replay_request()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let replay_id: RunId = body["replay"]["replay_workflow_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(body["replay"]["original_workflow_id"], json!(original.id));
+    assert_eq!(body["workflow"]["status"], "COMPLETED");
+    assert_eq!(
+        body["replay"]["recording_sha256"].as_str().unwrap().len(),
+        64
+    );
+    let replay_output: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT output FROM workflow_runs WHERE id = $1 AND owner_credential_id = $2",
+    )
+    .bind(replay_id.as_uuid())
+    .bind(owner_id)
+    .fetch_optional(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_output,
+        Some(json!({"result":"Agentrix is local-first."}))
+    );
+    let replay_inference_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workflow_inference_attempts WHERE workflow_run_id = $1",
+    )
+    .bind(replay_id.as_uuid())
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_inference_count, 0,
+        "strict replay must restore the recorded model output without creating a provider attempt"
+    );
+    let replay_manifest: serde_json::Value = sqlx::query_scalar(
+        "SELECT recording_manifest FROM workflow_replay_records WHERE replay_workflow_id = $1 AND owner_credential_id = $2",
+    )
+    .bind(replay_id.as_uuid())
+    .bind(owner_id)
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        replay_manifest["steps"][0]["resolved_input"],
+        model_resolved_input
+    );
+    assert_eq!(
+        replay_manifest["steps"][0]["inference"][2],
+        "replay-fixture-request"
+    );
+    let replay_graph = database
+        .repository
+        .get_workflow_graph(replay_id)
+        .await
+        .unwrap();
+    assert_eq!(replay_graph.len(), 2);
+    assert_eq!(replay_graph[1].depends_on, vec![replay_graph[0].id]);
+    let audit = database
+        .repository
+        .get_strict_replay(replay_id, owner_id)
+        .await
+        .unwrap();
+    assert_eq!(audit.original_workflow_id, original.id);
+    assert!(
+        database
+            .repository
+            .get_strict_replay(replay_id, uuid::Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE workflow_steps SET output = '{\"tampered\":true}'::jsonb WHERE workflow_run_id = $1 AND id = $2")
+        .bind(replay_id.as_uuid())
+        .bind(replay_graph[0].id.as_uuid())
+        .execute(database.repository.pool()).await.unwrap();
+    assert!(matches!(
+        database
+            .repository
+            .get_strict_replay(replay_id, owner_id)
+            .await,
+        Err(PersistenceError::ReplayNotEligible)
+    ));
+    sqlx::query("UPDATE workflow_steps SET output = $3 WHERE workflow_run_id = $1 AND id = $2")
+        .bind(replay_id.as_uuid())
+        .bind(replay_graph[0].id.as_uuid())
+        .bind(&model_output)
+        .execute(database.repository.pool())
+        .await
+        .unwrap();
+
+    let incomplete = database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                WorkflowCreate {
+                    id: RunId::new(),
+                    name: "incomplete source".to_owned(),
+                    input: json!({}),
+                    steps: vec![StepCreate {
+                        id: StepId::new(),
+                        name: "pending".to_owned(),
+                        handler_id: Some("json.identity".to_owned()),
+                        input: Some(json!({})),
+                        retry_policy: RetryPolicy::default(),
+                    }],
+                },
+                vec![],
+            )
+            .unwrap()
+            .with_owner(owner_id),
+        )
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::post(format!("/v1/workflows/{}/replay", incomplete.id))
+                .header("authorization", format!("Bearer {operator_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let replay_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workflow_replay_records WHERE original_workflow_id = $1",
+    )
+    .bind(incomplete.id.as_uuid())
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    assert_eq!(replay_count, 0);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
+    let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
+    let owner_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT credential_id FROM local_operator_authority WHERE singleton = TRUE",
+    )
+    .fetch_one(database.repository.pool())
+    .await
+    .unwrap();
+    let workflow_id = RunId::new();
+    let step_id = StepId::new();
+    let attempt_id = uuid::Uuid::new_v4();
+    let inference_id = uuid::Uuid::new_v4();
+    let worker_id = uuid::Uuid::new_v4();
+    let credential_id = uuid::Uuid::new_v4();
+    let workflow = database
+        .repository
+        .create_workflow_graph(
+            WorkflowGraphCreate::new(
+                WorkflowCreate {
+                    id: workflow_id,
+                    name: "ambiguous inference recovery".to_owned(),
+                    input: json!({"question":"test"}),
+                    steps: vec![StepCreate {
+                        id: step_id,
+                        name: "model call".to_owned(),
+                        handler_id: Some("python.agentrix.llm_model_call".to_owned()),
+                        input: Some(json!({"credential_id":credential_id,"provider_id":"groq","model_id":"test-model"})),
+                        retry_policy: RetryPolicy::default(),
+                    }],
+                },
+                vec![],
+            )
+            .unwrap()
+            .with_owner(owner_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(workflow.id, workflow_id);
+
+    let pool = database.repository.pool();
+    sqlx::query("UPDATE workflow_runs SET status='NEEDS_ATTENTION' WHERE id=$1")
+        .bind(workflow_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_steps SET status='NEEDS_ATTENTION', error_code='external_effect_ambiguous' WHERE workflow_run_id=$1 AND id=$2")
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workflow_step_attempts (id, workflow_run_id, step_id, attempt_number, worker_id, fencing_token, status, started_at, heartbeat_at, lease_expires_at, completed_at, outcome_category, retry_decision) VALUES ($1,$2,$3,1,$4,1,'AMBIGUOUS',clock_timestamp()-INTERVAL '1 minute',clock_timestamp()-INTERVAL '1 minute',clock_timestamp()-INTERVAL '30 seconds',clock_timestamp(),'AMBIGUOUS','BLOCKED_AMBIGUOUS')")
+        .bind(attempt_id)
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(worker_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workflow_inference_attempts (id, workflow_run_id, step_id, step_attempt_id, owner_credential_id, credential_id, provider_id, model_id, status, worker_id, worker_registration_generation, fencing_token, error_code, dispatched_at) VALUES ($1,$2,$3,$4,$5,$6,'groq','test-model','OUTCOME_UNKNOWN',$7,1,1,'provider_timeout',clock_timestamp())")
+        .bind(inference_id)
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(attempt_id)
+        .bind(owner_id)
+        .bind(credential_id)
+        .bind(worker_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO workflow_inference_events (inference_attempt_id,event_type,actor,metadata) VALUES ($1,'outcome_unknown','python_worker','{}')")
+        .bind(inference_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let app = build_router_with_repository(
+        AppConfig {
+            persistence_mode: PersistenceMode::Postgres,
+            ..AppConfig::default()
+        },
+        Some(database.repository.clone()),
+    );
+    let auth = format!("Bearer {operator_token}");
+    let (status, _) = graph_api_request(
+        app.clone(),
+        Request::get("/v1/inference-attempts/ambiguous")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, listed) = graph_api_request(
+        app.clone(),
+        Request::get("/v1/inference-attempts/ambiguous")
+            .header("authorization", &auth)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["id"], json!(inference_id));
+    assert_eq!(listed["items"][0]["dispatch_may_have_occurred"], true);
+
+    let wrong_owner = database
+        .repository
+        .get_ambiguous_inference_attempt(inference_id, uuid::Uuid::new_v4())
+        .await;
+    assert!(matches!(wrong_owner, Err(PersistenceError::NotFound)));
+    let (status, detail) = graph_api_request(
+        app.clone(),
+        Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "expected_version": 0,
+                "action": "authorize_retry",
+                "reason": "Operator reviewed the ambiguous request and explicitly accepts a fresh attempt."
+            }).to_string()))
+            .unwrap(),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+
+    let (status, detail) = graph_api_request(
+        app.clone(),
+        Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "expected_version": 1,
+                "action": "authorize_retry",
+                "reason": "Operator reviewed the ambiguous request and explicitly accepts a fresh attempt."
+            }).to_string()))
+            .unwrap(),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["audit"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["audit"][1]["event_type"], "recovery_authorized");
+    let (status, stale) = graph_api_request(
+        app.clone(),
+        Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "expected_version": 1,
+                "action": "acknowledge_unknown",
+                "reason": "A stale operator decision must not overwrite the current recovery record."
+            }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let (workflow_status, step_status, inference_status, inference_count): (String, String, String, i64) = sqlx::query_as(
+        "SELECT w.status,s.status,i.status,(SELECT count(*) FROM workflow_inference_attempts WHERE workflow_run_id=w.id) FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id=w.id JOIN workflow_inference_attempts i ON i.workflow_run_id=w.id WHERE w.id=$1",
+    ).bind(workflow_id.as_uuid()).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        (workflow_status.as_str(), step_status.as_str()),
+        ("RUNNING", "PENDING")
+    );
+    assert_eq!(
+        inference_status, "OUTCOME_UNKNOWN",
+        "recovery must preserve the original ambiguous attempt"
+    );
+    assert_eq!(
+        inference_count, 1,
+        "authorizing retry is not itself a provider dispatch"
+    );
+    let (status, confirmed) = graph_api_request(
+        app,
+        Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
+            .header("authorization", &auth)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "expected_version": 2,
+                    "action": "confirm_failed_no_effect",
+                    "reason": "Provider request log confirms no remote effect was accepted.",
+                    "evidence_reference": "fixture-request-log-17"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["attempt"]["status"], "FAILED_CONFIRMED");
+    assert_eq!(confirmed["attempt"]["dispatch_may_have_occurred"], true);
+    assert_eq!(confirmed["audit"].as_array().unwrap().len(), 3);
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn workflow_creation_without_operator_authority_cannot_create_a_run() {
     let database = support::TestDatabase::migrated().await;
     let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));

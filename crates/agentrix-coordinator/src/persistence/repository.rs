@@ -24,13 +24,13 @@ use sha2::{Digest, Sha256};
 use super::{
     PersistenceError,
     models::{
-        AttemptRow, ClaimCandidateRow, ClaimedStep, ConsoleActivityBucket, ConsoleAttentionItem,
-        ConsoleCountBucket, ConsoleEvaluationActivity, ConsoleFailureCategory,
-        ConsoleFailureCategoryRow, ConsoleLatencyBucket, ConsoleMetricsCoreRow,
-        ConsoleMetricsSnapshot, ConsoleRetryBucket, DiagnosticSpanRecord,
+        AmbiguousInferenceAttempt, AttemptRow, ClaimCandidateRow, ClaimedStep,
+        ConsoleActivityBucket, ConsoleAttentionItem, ConsoleCountBucket, ConsoleEvaluationActivity,
+        ConsoleFailureCategory, ConsoleFailureCategoryRow, ConsoleLatencyBucket,
+        ConsoleMetricsCoreRow, ConsoleMetricsSnapshot, ConsoleRetryBucket, DiagnosticSpanRecord,
         DiagnosticTraceCompleteness, EventRow, ExternalOperationRecord, ExternalOperationRow,
-        LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow, TimelineRecord, WorkflowCreate,
-        WorkflowEvent, WorkflowGraphCreate, WorkflowGraphRecord, WorkflowListItem,
+        LeaseCheckRow, StepAttemptRecord, StepRecord, StepRow, StrictReplayRecord, TimelineRecord,
+        WorkflowCreate, WorkflowEvent, WorkflowGraphCreate, WorkflowGraphRecord, WorkflowListItem,
         WorkflowListOptions, WorkflowListPage, WorkflowListRow, WorkflowListSort,
         WorkflowListTimeBasis, WorkflowMetricsRecord, WorkflowOverviewRow, WorkflowOverviewSummary,
         WorkflowRecord, WorkflowRow,
@@ -73,6 +73,64 @@ struct RemoteClaimContext {
 struct RemoteSubmissionContext {
     authentication_fingerprint: [u8; 32],
     outcome_fingerprint: [u8; 32],
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplaySourceRow {
+    name: String,
+    status: String,
+    input: Value,
+    output: Option<Value>,
+    execution_mode: String,
+    policy: Option<Value>,
+    dataflow_version: i16,
+    owner_credential_id: Option<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplayStepRow {
+    id: Uuid,
+    ordinal: i32,
+    name: String,
+    handler_id: Option<String>,
+    status: String,
+    input: Option<Value>,
+    output: Option<Value>,
+    retry_policy: Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplayInferenceRow {
+    provider_id: String,
+    model_id: String,
+    request_id: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    latency_ms: Option<i64>,
+    finish_reason: Option<String>,
+    sanitized_result: Option<Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplayAttemptRow {
+    id: Uuid,
+    attempt_number: i64,
+    resolved_input: Option<Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ReplayRecordRow {
+    replay_workflow_id: Uuid,
+    original_workflow_id: Uuid,
+    owner_credential_id: Uuid,
+    recording_manifest: Value,
+    recording_sha256: Vec<u8>,
+    created_at: DateTime<Utc>,
+    replay_owner_id: Uuid,
+    replay_status: String,
+    replay_input: Value,
+    replay_output: Option<Value>,
 }
 
 pub struct RemoteTaskContext {
@@ -426,6 +484,492 @@ impl WorkflowRepository {
         .await?
         .ok_or(PersistenceError::NotFound)?;
         row.try_into()
+    }
+
+    /// Creates a coordinator-owned replay by restoring only immutable,
+    /// successfully persisted outputs from a completed owner-bound run. No
+    /// worker is claimed and no provider credential or external call is used.
+    pub async fn create_strict_replay(
+        &self,
+        original_id: RunId,
+        owner_id: Uuid,
+    ) -> Result<StrictReplayRecord, PersistenceError> {
+        let mut transaction = self.pool.begin().await?;
+        let source = query_as::<_, ReplaySourceRow>(
+            "SELECT name, status, input, output, execution_mode, policy, dataflow_version, owner_credential_id FROM workflow_runs WHERE id = $1 FOR SHARE",
+        )
+        .bind(original_id.as_uuid())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .filter(|record| record.owner_credential_id == Some(owner_id))
+        .ok_or(PersistenceError::NotFound)?;
+        if source.status != "COMPLETED"
+            || !matches!(source.execution_mode.as_str(), "LOCAL" | "REMOTE")
+            || !(0..=1).contains(&source.dataflow_version)
+        {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+
+        let steps = sqlx::query_as::<_, ReplayStepRow>(
+            "SELECT id, ordinal, name, handler_id, status, input, output, retry_policy FROM workflow_steps WHERE workflow_run_id = $1 ORDER BY ordinal FOR SHARE",
+        )
+        .bind(original_id.as_uuid())
+        .fetch_all(&mut *transaction)
+        .await?;
+        if steps.is_empty() || steps.len() > MAX_STEPS {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+        if steps
+            .iter()
+            .any(|step| step.status != "COMPLETED" || step.output.is_none())
+        {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+        let source_output = source
+            .output
+            .clone()
+            .or_else(|| {
+                steps.last().and_then(|step| {
+                    (step.handler_id.as_deref() == Some("python.agentrix.workflow_output"))
+                        .then(|| step.output.clone())
+                        .flatten()
+                })
+            })
+            .ok_or(PersistenceError::ReplayNotEligible)?;
+
+        let mut step_ids = HashMap::with_capacity(steps.len());
+        for step in &steps {
+            step_ids.insert(step.id, Uuid::new_v4());
+        }
+        let mut manifest_steps = Vec::with_capacity(steps.len());
+        let mut replay_steps = Vec::with_capacity(steps.len());
+        for step in &steps {
+            let source_attempt = query_as::<_, ReplayAttemptRow>(
+                "SELECT id, attempt_number, resolved_input FROM workflow_step_attempts WHERE workflow_run_id = $1 AND step_id = $2 AND status = 'SUCCEEDED' ORDER BY attempt_number DESC LIMIT 1",
+            )
+            .bind(original_id.as_uuid())
+            .bind(step.id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(PersistenceError::ReplayNotEligible)?;
+            let resolved_input = source_attempt
+                .resolved_input
+                .or_else(|| {
+                    (source.dataflow_version == 0)
+                        .then(|| step.input.clone().unwrap_or(Value::Null))
+                })
+                .ok_or(PersistenceError::ReplayNotEligible)?;
+            let dependencies: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT depends_on_step_id FROM workflow_step_dependencies WHERE workflow_run_id = $1 AND step_id = $2 ORDER BY depends_on_step_id",
+            )
+            .bind(original_id.as_uuid())
+            .bind(step.id)
+            .fetch_all(&mut *transaction)
+            .await?;
+            if dependencies.iter().any(|id| !step_ids.contains_key(id)) {
+                return Err(PersistenceError::ReplayNotEligible);
+            }
+            let mut input = step.input.clone().unwrap_or(Value::Null);
+            let output = step
+                .output
+                .clone()
+                .ok_or(PersistenceError::ReplayNotEligible)?;
+            let mut inference = Value::Null;
+            if step.handler_id.as_deref() == Some("python.agentrix.llm_model_call") {
+                let evidence = sqlx::query_as::<_, ReplayInferenceRow>(
+                    "SELECT provider_id, model_id, request_id, input_tokens, output_tokens, reasoning_tokens, latency_ms, finish_reason, sanitized_result FROM workflow_inference_attempts WHERE workflow_run_id = $1 AND step_id = $2 AND owner_credential_id = $3 AND status = 'SUCCEEDED' ORDER BY completed_at DESC LIMIT 1",
+                )
+                .bind(original_id.as_uuid())
+                .bind(step.id)
+                .bind(owner_id)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .ok_or(PersistenceError::ReplayNotEligible)?;
+                let recorded = evidence
+                    .sanitized_result
+                    .clone()
+                    .ok_or(PersistenceError::ReplayNotEligible)?;
+                if recorded != output
+                    || recorded.get("provider_id").and_then(Value::as_str)
+                        != Some(evidence.provider_id.as_str())
+                    || recorded.get("model_id").and_then(Value::as_str)
+                        != Some(evidence.model_id.as_str())
+                {
+                    return Err(PersistenceError::ReplayNotEligible);
+                }
+                inference = serde_json::to_value((
+                    evidence.provider_id,
+                    evidence.model_id,
+                    evidence.request_id,
+                    evidence.input_tokens,
+                    evidence.output_tokens,
+                    evidence.reasoning_tokens,
+                    evidence.latency_ms,
+                    evidence.finish_reason,
+                ))
+                .map_err(|_| PersistenceError::CorruptState)?;
+            }
+            input = redact_sensitive_json(input);
+            let manifest_input = input.clone();
+            let output = redact_sensitive_json(output);
+            remap_dataflow_references(&mut input, &step_ids)?;
+            let mapped_dependencies = dependencies
+                .iter()
+                .map(|id| {
+                    step_ids
+                        .get(id)
+                        .copied()
+                        .ok_or(PersistenceError::ReplayNotEligible)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            manifest_steps.push(serde_json::json!({
+                "source_step_id": step.id,
+                "ordinal": step.ordinal,
+                "source_attempt_id": source_attempt.id,
+                "source_attempt_number": source_attempt.attempt_number,
+                "name": step.name,
+                "handler_id": step.handler_id,
+                "input": manifest_input,
+                "resolved_input": redact_sensitive_json(resolved_input),
+                "output": output.clone(),
+                "dependencies": dependencies,
+                "inference": inference,
+            }));
+            replay_steps.push((step, step_ids[&step.id], input, output, mapped_dependencies));
+        }
+        let source_input = redact_sensitive_json(source.input.clone());
+        let source_output = redact_sensitive_json(source_output);
+        let manifest = serde_json::json!({
+            "format": "agentrix.strict-replay.v1",
+            "original_workflow_id": original_id,
+            "owner_credential_id": owner_id,
+            "workflow_name": source.name.clone(),
+            "workflow_input": source_input,
+            "workflow_output": source_output,
+            "dataflow_version": source.dataflow_version,
+            "steps": manifest_steps,
+        });
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|_| PersistenceError::CorruptState)?;
+        if manifest_bytes.len() > MAX_PAYLOAD_BYTES {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+        let digest = Sha256::digest(&manifest_bytes);
+        let digest_hex = format!("{digest:x}");
+        let replay_id = RunId::new();
+        let replay_name = format!("Replay: {}", source.name);
+        if replay_name.len() > 128 {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+        sqlx::query(
+            "INSERT INTO workflow_runs (id, name, status, input, output, error_code, execution_mode, policy, dataflow_version, owner_credential_id, completed_at) VALUES ($1, $2, 'COMPLETED', $3, $4, NULL, $5, $6, $7, $8, clock_timestamp())",
+        )
+        .bind(replay_id.as_uuid())
+        .bind(replay_name)
+        .bind(&source_input)
+        .bind(&source_output)
+        .bind(&source.execution_mode)
+        .bind(&source.policy)
+        .bind(source.dataflow_version)
+        .bind(owner_id)
+        .execute(&mut *transaction)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO workflow_replay_records (replay_workflow_id, original_workflow_id, owner_credential_id, recording_manifest, recording_sha256, created_by) VALUES ($1, $2, $3, $4, $5, $3)",
+        )
+        .bind(replay_id.as_uuid())
+        .bind(original_id.as_uuid())
+        .bind(owner_id)
+        .bind(&manifest)
+        .bind(digest.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+
+        for (index, (step, replay_step_id, input, output, dependencies)) in
+            replay_steps.into_iter().enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO workflow_steps (id, workflow_run_id, ordinal, name, handler_id, status, input, output, retry_policy, completed_at) VALUES ($1, $2, $3, $4, $5, 'COMPLETED', $6, $7, $8, clock_timestamp())",
+            )
+            .bind(replay_step_id)
+            .bind(replay_id.as_uuid())
+            .bind(step.ordinal)
+            .bind(&step.name)
+            .bind(&step.handler_id)
+            .bind(input)
+            .bind(output)
+            .bind(&step.retry_policy)
+            .execute(&mut *transaction)
+            .await?;
+            for dependency in dependencies {
+                sqlx::query(
+                    "INSERT INTO workflow_step_dependencies (workflow_run_id, step_id, depends_on_step_id) VALUES ($1, $2, $3)",
+                )
+                .bind(replay_id.as_uuid())
+                .bind(replay_step_id)
+                .bind(dependency)
+                .execute(&mut *transaction)
+                .await?;
+            }
+            sqlx::query(
+                "INSERT INTO workflow_events (id, workflow_run_id, workflow_step_id, sequence, event_type, previous_status, new_status, metadata) VALUES ($1, $2, $3, $4, 'workflow.replay.restored', 'PENDING', 'COMPLETED', jsonb_build_object('original_workflow_id', $5::TEXT, 'recording_sha256', $6::TEXT))",
+            )
+            .bind(Uuid::new_v4())
+            .bind(replay_id.as_uuid())
+            .bind(replay_step_id)
+            .bind(index as i64 + 1)
+            .bind(original_id.as_uuid())
+            .bind(&digest_hex)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(StrictReplayRecord {
+            replay_workflow_id: replay_id,
+            original_workflow_id: original_id,
+            recording_sha256: digest_hex,
+            created_at: Utc::now(),
+        })
+    }
+
+    pub async fn get_strict_replay(
+        &self,
+        replay_id: RunId,
+        owner_id: Uuid,
+    ) -> Result<StrictReplayRecord, PersistenceError> {
+        let row = query_as::<_, ReplayRecordRow>(
+            "SELECT r.replay_workflow_id, r.original_workflow_id, r.owner_credential_id, r.recording_manifest, r.recording_sha256, r.created_at, w.owner_credential_id AS replay_owner_id, w.status AS replay_status, w.input AS replay_input, w.output AS replay_output FROM workflow_replay_records r JOIN workflow_runs w ON w.id = r.replay_workflow_id WHERE r.replay_workflow_id = $1 AND r.owner_credential_id = $2",
+        )
+        .bind(replay_id.as_uuid())
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::NotFound)?;
+        let actual = Sha256::digest(
+            serde_json::to_vec(&row.recording_manifest)
+                .map_err(|_| PersistenceError::CorruptState)?,
+        );
+        let recorded_steps = row
+            .recording_manifest
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or(PersistenceError::ReplayNotEligible)?;
+        let replay_steps: Vec<(i32, Option<Value>)> = sqlx::query_as(
+            "SELECT ordinal, output FROM workflow_steps WHERE workflow_run_id = $1 ORDER BY ordinal",
+        )
+        .bind(replay_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await?;
+        let outputs_match = recorded_steps.len() == replay_steps.len()
+            && recorded_steps
+                .iter()
+                .zip(&replay_steps)
+                .all(|(recorded, replay)| {
+                    recorded.get("ordinal").and_then(Value::as_i64) == Some(i64::from(replay.0))
+                        && recorded.get("output") == replay.1.as_ref()
+                });
+        if row.owner_credential_id != owner_id
+            || row.replay_owner_id != owner_id
+            || row.replay_status != "COMPLETED"
+            || actual.as_slice() != row.recording_sha256.as_slice()
+            || row.recording_sha256.len() != 32
+            || row.recording_manifest.get("workflow_input") != Some(&row.replay_input)
+            || row.recording_manifest.get("workflow_output") != row.replay_output.as_ref()
+            || !outputs_match
+        {
+            return Err(PersistenceError::ReplayNotEligible);
+        }
+        Ok(StrictReplayRecord {
+            replay_workflow_id: RunId::from_uuid(row.replay_workflow_id),
+            original_workflow_id: RunId::from_uuid(row.original_workflow_id),
+            recording_sha256: format!("{:x}", actual),
+            created_at: row.created_at,
+        })
+    }
+
+    pub async fn list_ambiguous_inference_attempts(
+        &self,
+        owner_id: Uuid,
+    ) -> Result<Vec<AmbiguousInferenceAttempt>, PersistenceError> {
+        query_as::<_, AmbiguousInferenceAttempt>(
+            "SELECT i.id, w.id AS workflow_id, w.name AS workflow_name, s.id AS step_id, s.name AS step_name, i.status, i.provider_id, i.model_id, i.request_id, i.dispatched_at, i.error_code, i.version, i.recovery_decision, (i.dispatched_at IS NOT NULL OR i.status IN ('DISPATCHED', 'OUTCOME_UNKNOWN')) AS dispatch_may_have_occurred, i.created_at, i.updated_at FROM workflow_inference_attempts i JOIN workflow_runs w ON w.id = i.workflow_run_id JOIN workflow_steps s ON s.workflow_run_id = w.id AND s.id = i.step_id WHERE i.owner_credential_id = $1 AND i.status IN ('OUTCOME_UNKNOWN', 'FAILED_CONFIRMED') ORDER BY i.updated_at DESC, i.id DESC LIMIT 100",
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    pub async fn get_ambiguous_inference_attempt(
+        &self,
+        inference_id: Uuid,
+        owner_id: Uuid,
+    ) -> Result<AmbiguousInferenceAttempt, PersistenceError> {
+        query_as::<_, AmbiguousInferenceAttempt>(
+            "SELECT i.id, w.id AS workflow_id, w.name AS workflow_name, s.id AS step_id, s.name AS step_name, i.status, i.provider_id, i.model_id, i.request_id, i.dispatched_at, i.error_code, i.version, i.recovery_decision, (i.dispatched_at IS NOT NULL OR i.status IN ('DISPATCHED', 'OUTCOME_UNKNOWN')) AS dispatch_may_have_occurred, i.created_at, i.updated_at FROM workflow_inference_attempts i JOIN workflow_runs w ON w.id = i.workflow_run_id JOIN workflow_steps s ON s.workflow_run_id = w.id AND s.id = i.step_id WHERE i.id = $1 AND i.owner_credential_id = $2 AND i.status IN ('OUTCOME_UNKNOWN', 'FAILED_CONFIRMED')",
+        )
+        .bind(inference_id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(PersistenceError::NotFound)
+    }
+
+    /// Appends an operator decision under row locks. Retry authorization is
+    /// explicit and only changes a workflow from NEEDS_ATTENTION after the
+    /// stale version, owner and step state have all been checked.
+    pub async fn recover_ambiguous_inference(
+        &self,
+        inference_id: Uuid,
+        owner_id: Uuid,
+        expected_version: i64,
+        action: &str,
+        reason: &str,
+        evidence_reference: Option<&str>,
+    ) -> Result<(), PersistenceError> {
+        if expected_version <= 0
+            || reason.trim().len() < 8
+            || reason.len() > 500
+            || reason.chars().any(char::is_control)
+            || !matches!(
+                action,
+                "acknowledge_unknown" | "confirm_failed_no_effect" | "authorize_retry"
+            )
+        {
+            return Err(PersistenceError::InvalidTransition);
+        }
+        if action == "confirm_failed_no_effect"
+            && evidence_reference.is_none_or(|value| {
+                value.len() < 3
+                    || value.len() > 200
+                    || value
+                        .bytes()
+                        .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte)))
+            })
+        {
+            return Err(PersistenceError::InvalidTransition);
+        }
+        if action != "confirm_failed_no_effect" && evidence_reference.is_some() {
+            return Err(PersistenceError::InvalidTransition);
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT workflow_run_id, step_id, status, version FROM workflow_inference_attempts WHERE id = $1 AND owner_credential_id = $2 FOR UPDATE",
+        )
+        .bind(inference_id)
+        .bind(owner_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(PersistenceError::NotFound)?;
+        let workflow_id: Uuid = row.try_get("workflow_run_id")?;
+        let step_id: Uuid = row.try_get("step_id")?;
+        let status: String = row.try_get("status")?;
+        let version: i64 = row.try_get("version")?;
+        if version != expected_version {
+            return Err(PersistenceError::VersionConflict);
+        }
+        match action {
+            "acknowledge_unknown" | "confirm_failed_no_effect" if status != "OUTCOME_UNKNOWN" => {
+                return Err(PersistenceError::InvalidTransition);
+            }
+            "authorize_retry"
+                if !matches!(status.as_str(), "OUTCOME_UNKNOWN" | "FAILED_CONFIRMED") =>
+            {
+                return Err(PersistenceError::InvalidTransition);
+            }
+            _ => {}
+        }
+
+        let decision = serde_json::json!({
+            "action": action,
+            "actor_credential_id": owner_id,
+            "reason": reason,
+            "evidence_reference": evidence_reference,
+        });
+        let target_status = if action == "confirm_failed_no_effect" {
+            Some("FAILED_CONFIRMED")
+        } else {
+            None
+        };
+        let updated = sqlx::query(
+            "UPDATE workflow_inference_attempts SET status = COALESCE($2, status), recovery_decision = $3, version = version + 1, completed_at = CASE WHEN $2 = 'FAILED_CONFIRMED' THEN clock_timestamp() ELSE completed_at END, updated_at = clock_timestamp() WHERE id = $1 AND owner_credential_id = $4 AND version = $5 AND status = $6",
+        )
+        .bind(inference_id)
+        .bind(target_status)
+        .bind(&decision)
+        .bind(owner_id)
+        .bind(expected_version)
+        .bind(&status)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(PersistenceError::VersionConflict);
+        }
+        let event_type = if action == "confirm_failed_no_effect" {
+            "failed_confirmed"
+        } else {
+            "recovery_authorized"
+        };
+        sqlx::query(
+            "INSERT INTO workflow_inference_events (inference_attempt_id, event_type, actor, metadata) VALUES ($1, $2, 'local_operator', $3)",
+        )
+        .bind(inference_id)
+        .bind(event_type)
+        .bind(&decision)
+        .execute(&mut *transaction)
+        .await?;
+
+        if action == "authorize_retry" {
+            let locked = sqlx::query(
+                "SELECT w.status AS workflow_status, s.status AS step_status, s.current_attempt_id, s.lease_owner FROM workflow_runs w JOIN workflow_steps s ON s.workflow_run_id = w.id WHERE w.id = $1 AND s.id = $2 FOR UPDATE OF w, s",
+            )
+            .bind(workflow_id)
+            .bind(step_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            let workflow_status: String = locked.try_get("workflow_status")?;
+            let step_status: String = locked.try_get("step_status")?;
+            let current_attempt_id: Option<Uuid> = locked.try_get("current_attempt_id")?;
+            let lease_owner: Option<Uuid> = locked.try_get("lease_owner")?;
+            if workflow_status != "NEEDS_ATTENTION"
+                || step_status != "NEEDS_ATTENTION"
+                || current_attempt_id.is_some()
+                || lease_owner.is_some()
+            {
+                return Err(PersistenceError::InvalidTransition);
+            }
+            let changed = sqlx::query(
+                "UPDATE workflow_steps SET status = 'PENDING', error_code = NULL, next_eligible_at = NULL, version = version + 1, updated_at = clock_timestamp() WHERE workflow_run_id = $1 AND id = $2 AND status = 'NEEDS_ATTENTION' AND current_attempt_id IS NULL AND lease_owner IS NULL",
+            )
+            .bind(workflow_id)
+            .bind(step_id)
+            .execute(&mut *transaction)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(PersistenceError::VersionConflict);
+            }
+            sqlx::query(
+                "UPDATE workflow_runs SET status = 'RUNNING', error_code = NULL, completed_at = NULL, version = version + 1, updated_at = clock_timestamp() WHERE id = $1 AND status = 'NEEDS_ATTENTION'",
+            )
+            .bind(workflow_id)
+            .execute(&mut *transaction)
+            .await?;
+            let sequence = next_sequence(&mut transaction, workflow_id).await?;
+            insert_event(
+                &mut transaction,
+                workflow_id,
+                Some(step_id),
+                sequence,
+                "step.inference_retry_authorized",
+                Some("NEEDS_ATTENTION"),
+                Some("PENDING"),
+            )
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     pub async fn get_workflow_policy(
@@ -4408,6 +4952,47 @@ impl WorkflowRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.map(TryInto::try_into).transpose()
+    }
+}
+
+fn remap_dataflow_references(
+    value: &mut Value,
+    step_ids: &HashMap<Uuid, Uuid>,
+) -> Result<(), PersistenceError> {
+    match value {
+        Value::Object(object) if object.contains_key("$agentrix_ref") => {
+            let envelope = object
+                .get_mut("$agentrix_ref")
+                .and_then(Value::as_object_mut)
+                .ok_or(PersistenceError::ReplayNotEligible)?;
+            if envelope.get("version").and_then(Value::as_u64) != Some(1) {
+                return Err(PersistenceError::ReplayNotEligible);
+            }
+            let source = envelope
+                .get_mut("source")
+                .and_then(Value::as_object_mut)
+                .ok_or(PersistenceError::ReplayNotEligible)?;
+            if source.get("kind").and_then(Value::as_str) == Some("step_output") {
+                let raw_id = source
+                    .get("step_id")
+                    .and_then(Value::as_str)
+                    .ok_or(PersistenceError::ReplayNotEligible)?;
+                let source_id =
+                    Uuid::parse_str(raw_id).map_err(|_| PersistenceError::ReplayNotEligible)?;
+                let replay_id = step_ids
+                    .get(&source_id)
+                    .ok_or(PersistenceError::ReplayNotEligible)?;
+                source.insert("step_id".to_owned(), Value::String(replay_id.to_string()));
+            }
+            Ok(())
+        }
+        Value::Object(object) => object
+            .values_mut()
+            .try_for_each(|nested| remap_dataflow_references(nested, step_ids)),
+        Value::Array(values) => values
+            .iter_mut()
+            .try_for_each(|nested| remap_dataflow_references(nested, step_ids)),
+        _ => Ok(()),
     }
 }
 

@@ -66,6 +66,8 @@ pub enum PersistenceError {
     InvalidPolicy,
     #[error("typed workflow data bindings are invalid or unavailable")]
     InvalidDataflow,
+    #[error("workflow recording is incomplete or not eligible for strict replay")]
+    ReplayNotEligible,
     #[error("persisted state contains an unsupported status")]
     CorruptState,
 }

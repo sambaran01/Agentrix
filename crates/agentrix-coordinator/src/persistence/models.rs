@@ -234,6 +234,34 @@ pub struct WorkflowRecord {
     pub version: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StrictReplayRecord {
+    pub replay_workflow_id: RunId,
+    pub original_workflow_id: RunId,
+    pub recording_sha256: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, FromRow)]
+pub struct AmbiguousInferenceAttempt {
+    pub id: Uuid,
+    pub workflow_id: Uuid,
+    pub workflow_name: String,
+    pub step_id: Uuid,
+    pub step_name: String,
+    pub status: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub request_id: Option<String>,
+    pub dispatched_at: Option<DateTime<Utc>>,
+    pub error_code: Option<String>,
+    pub version: i64,
+    pub recovery_decision: Option<Value>,
+    pub dispatch_may_have_occurred: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 pub struct StepRecord {
     pub id: StepId,

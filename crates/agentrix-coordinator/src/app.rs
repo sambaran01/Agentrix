@@ -41,10 +41,11 @@ use crate::{
     health,
     operator_auth::{AuthenticatedOperator, OperatorAuthority},
     persistence::{
-        ApprovalAction, ApprovalEventRecord, ApprovalRecord, ConsoleAttentionItem,
-        ConsoleCountBucket, ConsoleEvaluationActivity, ConsoleMetricsSnapshot, ConsoleRetryBucket,
-        DiagnosticActivitySummary, DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError,
-        RemoteTaskContext, StepCreate, StepRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
+        AmbiguousInferenceAttempt, ApprovalAction, ApprovalEventRecord, ApprovalRecord,
+        ConsoleAttentionItem, ConsoleCountBucket, ConsoleEvaluationActivity,
+        ConsoleMetricsSnapshot, ConsoleRetryBucket, DiagnosticActivitySummary,
+        DiagnosticSpanRecord, ExternalOperationRecord, PersistenceError, RemoteTaskContext,
+        StepCreate, StepRecord, StrictReplayRecord, TimelineRecord, WorkflowCreate, WorkflowEvent,
         WorkflowGraphCreate, WorkflowListItem, WorkflowListOptions, WorkflowListSort,
         WorkflowListTimeBasis, WorkflowMetricsRecord, WorkflowRecord, WorkflowRepository,
         WorkflowStateCounts,
@@ -208,6 +209,18 @@ fn build_router_internal_with_redis(
 
     let operator_routes = Router::new()
         .route("/v1/workflows", post(create_workflow))
+        .route(
+            "/v1/inference-attempts/ambiguous",
+            get(list_ambiguous_inference_attempts),
+        )
+        .route(
+            "/v1/inference-attempts/{id}/recovery",
+            get(get_inference_recovery).post(recover_inference_attempt),
+        )
+        .route(
+            "/v1/workflows/{id}/replay",
+            post(create_strict_replay).get(get_strict_replay),
+        )
         .route("/v1/approvals", get(list_pending_approvals))
         .route("/v1/approvals/{id}", get(get_approval))
         .route("/v1/approvals/{id}/history", get(list_approval_history))
@@ -2621,6 +2634,40 @@ struct WorkflowSummary {
 }
 
 #[derive(Serialize)]
+struct StrictReplayResponse {
+    replay: StrictReplayRecord,
+    workflow: WorkflowSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceRecoveryRequest {
+    expected_version: i64,
+    action: String,
+    reason: String,
+    evidence_reference: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InferenceRecoveryPage {
+    items: Vec<AmbiguousInferenceAttempt>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct InferenceRecoveryAuditEvent {
+    event_type: String,
+    actor: String,
+    metadata: Value,
+    occurred_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct InferenceRecoveryDetail {
+    attempt: AmbiguousInferenceAttempt,
+    audit: Vec<InferenceRecoveryAuditEvent>,
+}
+
+#[derive(Serialize)]
 struct StepSummary {
     id: StepId,
     workflow_run_id: RunId,
@@ -2871,6 +2918,130 @@ async fn create_workflow(
         );
     }
     Ok(response)
+}
+
+async fn create_strict_replay(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<(StatusCode, Json<StrictReplayResponse>), ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let original_id = parse_run_id(&raw_id)?;
+    let repository = required_repository(&state)?;
+    let replay = repository
+        .create_strict_replay(original_id, operator.credential_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let workflow = repository
+        .get_workflow(replay.replay_workflow_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(StrictReplayResponse {
+            replay,
+            workflow: WorkflowSummary::from(workflow),
+        }),
+    ))
+}
+
+async fn get_strict_replay(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<StrictReplayResponse>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let replay_id = parse_run_id(&raw_id)?;
+    let repository = required_repository(&state)?;
+    let replay = repository
+        .get_strict_replay(replay_id, operator.credential_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let workflow = repository
+        .get_workflow(replay_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(StrictReplayResponse {
+        replay,
+        workflow: WorkflowSummary::from(workflow),
+    }))
+}
+
+async fn list_ambiguous_inference_attempts(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+) -> Result<Json<InferenceRecoveryPage>, ApiError> {
+    let items = required_repository(&state)?
+        .list_ambiguous_inference_attempts(operator.credential_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    Ok(Json(InferenceRecoveryPage { items }))
+}
+
+async fn get_inference_recovery(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<InferenceRecoveryDetail>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let inference_id = uuid::Uuid::parse_str(&raw_id).map_err(|_| ApiError::BadRequest)?;
+    let repository = required_repository(&state)?;
+    let attempt = repository
+        .get_ambiguous_inference_attempt(inference_id, operator.credential_id)
+        .await
+        .map_err(ApiError::Persistence)?;
+    let audit = sqlx::query_as::<_, InferenceRecoveryAuditEvent>(
+        "SELECT event_type, actor, metadata, occurred_at FROM workflow_inference_events WHERE inference_attempt_id = $1 ORDER BY id LIMIT 200",
+    )
+    .bind(inference_id)
+    .fetch_all(repository.pool())
+    .await
+    .map_err(|_| ApiError::CredentialStoreUnavailable)?;
+    Ok(Json(InferenceRecoveryDetail { attempt, audit }))
+}
+
+async fn recover_inference_attempt(
+    State(state): State<AppState>,
+    Extension(operator): Extension<AuthenticatedOperator>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<InferenceRecoveryRequest>, JsonRejection>,
+) -> Result<Json<InferenceRecoveryDetail>, ApiError> {
+    let Path(raw_id) = path.map_err(|_| ApiError::BadRequest)?;
+    let inference_id = uuid::Uuid::parse_str(&raw_id).map_err(|_| ApiError::BadRequest)?;
+    let Json(request) = payload.map_err(|_| ApiError::BadRequest)?;
+    if request.reason.trim() != request.reason
+        || request.reason.len() < 8
+        || request.reason.len() > 500
+        || request.reason.chars().any(char::is_control)
+        || ["sk-", "gsk_", "Bearer ", "://"]
+            .iter()
+            .any(|marker| request.reason.contains(marker))
+    {
+        return Err(ApiError::BadRequest);
+    }
+    let repository = required_repository(&state)?;
+    repository
+        .recover_ambiguous_inference(
+            inference_id,
+            operator.credential_id,
+            request.expected_version,
+            &request.action,
+            &request.reason,
+            request.evidence_reference.as_deref(),
+        )
+        .await
+        .map_err(ApiError::Persistence)?;
+    if request.action == "authorize_retry"
+        && let Some(publisher) = &state.redis_wake
+    {
+        publisher.notify();
+    }
+    get_inference_recovery(
+        State(state),
+        Extension(operator),
+        Ok(Path(inference_id.to_string())),
+    )
+    .await
 }
 
 async fn list_pending_approvals(

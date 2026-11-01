@@ -27,6 +27,9 @@ import type {
   WorkflowPage,
   WorkflowStatus,
   WorkflowSummary,
+  StrictReplayResponse,
+  AmbiguousInferenceAttempt,
+  InferenceRecoveryDetail,
 } from "@/lib/types";
 
 export interface ApiFailureEnvelope {
@@ -192,6 +195,30 @@ export const api = {
 
   getWorkflow(id: string, signal?: AbortSignal): Promise<WorkflowSummary> {
     return get(`/v1/workflows/${pathSegment(id)}`, signal);
+  },
+
+  createStrictReplay(id: string, csrfToken: string): Promise<StrictReplayResponse> {
+    return post(`/v1/workflows/${pathSegment(id)}/replay`, {}, csrfToken);
+  },
+
+  getStrictReplay(id: string, signal?: AbortSignal): Promise<StrictReplayResponse> {
+    return get(`/v1/workflows/${pathSegment(id)}/replay`, signal);
+  },
+
+  listAmbiguousInferenceAttempts(signal?: AbortSignal): Promise<{ items: AmbiguousInferenceAttempt[] }> {
+    return get("/v1/inference-attempts/ambiguous", signal);
+  },
+
+  getInferenceRecovery(id: string, signal?: AbortSignal): Promise<InferenceRecoveryDetail> {
+    return get(`/v1/inference-attempts/${pathSegment(id)}/recovery`, signal);
+  },
+
+  recoverInferenceAttempt(
+    id: string,
+    csrfToken: string,
+    request: { expected_version: number; action: string; reason: string; evidence_reference?: string },
+  ): Promise<InferenceRecoveryDetail> {
+    return post(`/v1/inference-attempts/${pathSegment(id)}/recovery`, request, csrfToken);
   },
 
   getWorkflowGraph(id: string, signal?: AbortSignal): Promise<WorkflowGraph> {

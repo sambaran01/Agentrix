@@ -148,6 +148,33 @@ describe("workflow detail inspection", () => {
     vi.spyOn(api, "getWorkflow").mockResolvedValue(workflow);
     vi.spyOn(api, "getWorkflowListItem").mockResolvedValue(listItem);
     vi.spyOn(api, "listResults").mockResolvedValue([]);
+    vi.spyOn(api, "listAmbiguousInferenceAttempts").mockResolvedValue({ items: [] });
+  });
+
+  it("creates a coordinator strict replay and shows its persisted replay identifier", async () => {
+    const user = userEvent.setup();
+    const { providerCredentialApi } = await import("@/lib/provider-credentials-api");
+    vi.spyOn(providerCredentialApi, "currentSession").mockResolvedValue({ csrf_token: "b".repeat(64), expires_at: "2026-10-31T00:30:00Z" });
+    vi.spyOn(api, "createStrictReplay").mockResolvedValue({
+      replay: {
+        replay_workflow_id: "replay-1",
+        original_workflow_id: workflowId,
+        recording_sha256: "a".repeat(64),
+        created_at: "2026-10-25T10:00:05Z",
+      },
+      workflow: { ...workflow, id: "replay-1" },
+    });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Strict replay (recorded outputs)" }));
+    expect(await screen.findByText(/Strict replay replay-1 restored persisted outputs/)).toBeInTheDocument();
+    expect(api.createStrictReplay).toHaveBeenCalledWith(workflowId, "b".repeat(64));
+  });
+
+  it("does not claim there are no ambiguous attempts when recovery status failed to load", async () => {
+    vi.spyOn(api, "listAmbiguousInferenceAttempts").mockRejectedValue(new Error("coordinator unavailable"));
+    renderPage();
+    expect(await screen.findByText("Recovery status is unavailable from the coordinator.")).toBeInTheDocument();
+    expect(screen.queryByText("No ambiguous inference attempts are recorded for this workflow.")).not.toBeInTheDocument();
   });
 
   it("displays the durable output returned by the coordinator", async () => {
