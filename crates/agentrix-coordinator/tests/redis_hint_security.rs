@@ -124,6 +124,7 @@ async fn duplicate_and_forged_redis_hints_cannot_authorize_a_result() {
         .expect("AGENTRIX_REDIS_URL must identify a disposable loopback Redis instance");
     let redis_address = plain_loopback_redis_address(&redis_url);
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let address = reserve_address();
     let base_url = format!("http://{address}");
@@ -158,7 +159,7 @@ async fn duplicate_and_forged_redis_hints_cannot_authorize_a_result() {
         .expect("inspect forged worker");
     assert_eq!(forged_registration.status(), StatusCode::NOT_FOUND);
 
-    let first = create_identity_workflow(&client, &base_url).await;
+    let first = create_identity_workflow(&client, &base_url, &operator_token).await;
     wait_completed(&client, &base_url, &first).await;
     let stale_attempt = first_attempt_json(&client, &base_url, &first).await;
     xadd_hint(
@@ -186,7 +187,7 @@ async fn duplicate_and_forged_redis_hints_cannot_authorize_a_result() {
     for _ in 0..3 {
         xadd_hint(redis_address, &[("kind", "wake".to_owned())]).await;
     }
-    let second = create_identity_workflow(&client, &base_url).await;
+    let second = create_identity_workflow(&client, &base_url, &operator_token).await;
     wait_completed(&client, &base_url, &second).await;
     assert_single_authoritative_completion(&client, &base_url, &first, worker_id).await;
     let second_attempt_id =
@@ -230,6 +231,7 @@ async fn coordinator_hint_is_consumed_and_schedules_a_postgres_claim() {
     let redis_url = std::env::var("AGENTRIX_REDIS_URL")
         .expect("AGENTRIX_REDIS_URL must identify a disposable loopback Redis instance");
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let address = reserve_address();
     let base_url = format!("http://{address}");
@@ -251,7 +253,7 @@ async fn coordinator_hint_is_consumed_and_schedules_a_postgres_claim() {
     assert!(idle.contains("retry_after_ms=5000"));
     let previous_hint_id = latest_stream_id(&redis_url).await;
 
-    let workflow_id = create_identity_workflow(&client, &base_url).await;
+    let workflow_id = create_identity_workflow(&client, &base_url, &operator_token).await;
     let hint_id = wait_new_stream_id(&redis_url, previous_hint_id.as_deref()).await;
     let consumed = wait_worker_log(
         &worker,
@@ -286,6 +288,7 @@ async fn coordinator_hint_is_consumed_and_schedules_a_postgres_claim() {
 #[ignore = "requires isolated PostgreSQL; run serially"]
 async fn unreachable_redis_does_not_authorize_or_block_postgres_claims() {
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let address = reserve_address();
     let base_url = format!("http://{address}");
@@ -298,7 +301,7 @@ async fn unreachable_redis_does_not_authorize_or_block_postgres_claims() {
     let mut worker = spawn_worker(worker_id, &base_url, &unreachable_redis_url);
     wait_worker(&client, &base_url, worker_id).await;
 
-    let workflow_id = create_identity_workflow(&client, &base_url).await;
+    let workflow_id = create_identity_workflow(&client, &base_url, &operator_token).await;
     wait_completed(&client, &base_url, &workflow_id).await;
     assert_single_authoritative_completion(&client, &base_url, &workflow_id, worker_id).await;
 
@@ -513,9 +516,10 @@ async fn wait_worker(client: &Client, base_url: &str, worker_id: WorkerId) {
     .expect("worker registers");
 }
 
-async fn create_identity_workflow(client: &Client, base_url: &str) -> String {
+async fn create_identity_workflow(client: &Client, base_url: &str, operator_token: &str) -> String {
     let response = client
         .post(format!("{base_url}/v1/workflows"))
+        .bearer_auth(operator_token)
         .json(&json!({
             "name": format!("redis-hint-security-{}", Uuid::new_v4()),
             "input": {},
@@ -524,7 +528,11 @@ async fn create_identity_workflow(client: &Client, base_url: &str) -> String {
         .send()
         .await
         .expect("create workflow");
-    assert_eq!(response.status(), StatusCode::CREATED);
+    if response.status() != StatusCode::CREATED {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        panic!("create workflow returned {status}: {body}");
+    }
     response.json::<Value>().await.expect("workflow JSON")["id"]
         .as_str()
         .expect("workflow ID")

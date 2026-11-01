@@ -2325,6 +2325,31 @@ async fn workflow_http_routes_create_and_query_without_echoing_input() {
 }
 
 #[tokio::test]
+async fn workflow_http_route_rejects_oversized_authenticated_payload() {
+    let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
+    let config = AppConfig {
+        persistence_mode: PersistenceMode::Postgres,
+        ..AppConfig::default()
+    };
+    let app = build_router_with_repository(config, Some(database.repository.clone()));
+    let payload = json!({
+        "name": "oversized",
+        "input": "x".repeat(2 * 1024 * 1024),
+        "steps": []
+    });
+    let request = Request::post("/v1/workflows")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {operator_token}"))
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let (status, body) = graph_api_request(app, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["code"], "payload_too_large");
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn persistent_readiness_degrades_when_database_pool_is_closed() {
     let database = support::TestDatabase::migrated().await;
     let config = AppConfig {

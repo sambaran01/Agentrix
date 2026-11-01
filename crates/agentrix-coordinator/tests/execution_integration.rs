@@ -1054,6 +1054,26 @@ async fn running_step_without_lease_is_reclaimable_after_migration() {
 #[tokio::test]
 async fn worker_pool_executes_steps_and_process_restart_resumes_expired_work() {
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
+    let expected_verifier =
+        agentrix_coordinator::operator_auth::verifier_for_token(&operator_token)
+            .expect("test operator token format");
+    let process_options = PgConnectOptions::from_str(&database.connection_url())
+        .unwrap()
+        .options([("statement_timeout", "30000")]);
+    let process_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(process_options)
+        .await
+        .unwrap();
+    let process_repository = WorkflowRepository::new(process_pool);
+    let (_, persisted_verifier, _) = process_repository
+        .operator_authority()
+        .await
+        .unwrap()
+        .expect("process connection sees test operator authority");
+    assert_eq!(persisted_verifier, expected_verifier);
+    process_repository.close().await;
     let (run_id, step_ids) = create_workflow(&database.repository, 2).await;
     let first_claim = database
         .repository
@@ -1085,38 +1105,50 @@ async fn worker_pool_executes_steps_and_process_restart_resumes_expired_work() {
     drop(listener);
     let mut coordinator = start_executing_coordinator(address, &database.connection_url());
     wait_until_ready(address, &mut coordinator).await;
-    let empty = http_request(
-        address,
-        "POST",
-        "/v1/workflows",
-        Some(r#"{"name":"empty","input":{},"steps":[]}"#),
-    )
-    .await
-    .unwrap();
-    assert!(empty.starts_with("HTTP/1.1 400"), "{empty}");
-    let missing_handler = http_request(
-        address,
-        "POST",
-        "/v1/workflows",
-        Some(r#"{"name":"missing-handler","input":{},"steps":[{"name":"step","input":{}}]}"#),
-    )
-    .await
-    .unwrap();
-    assert!(
-        missing_handler.starts_with("HTTP/1.1 400"),
-        "{missing_handler}"
-    );
-    let submitted = http_request(
-        address,
-        "POST",
-        "/v1/workflows",
-        Some(r#"{"name":"http-execution","input":{},"steps":[{"name":"copy","handler_id":"json.identity","input":{"submitted":true}}]}"#),
-    )
-    .await
-    .unwrap();
-    assert!(submitted.starts_with("HTTP/1.1 201"), "{submitted}");
-    let response_body = submitted.split("\r\n\r\n").nth(1).unwrap();
-    let submitted_id: serde_json::Value = serde_json::from_str(response_body).unwrap();
+    wait_until_workflow_readable(address, &mut coordinator, run_id, &operator_token).await;
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let empty = http_client
+        .post(format!("http://{address}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&json!({"name": "empty", "input": {}, "steps": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    let missing_handler = http_client
+        .post(format!("http://{address}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&json!({
+            "name": "missing-handler",
+            "input": {},
+            "steps": [{"name": "step", "input": {}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_handler.status(), StatusCode::BAD_REQUEST);
+    let auth_probe = http_client
+        .get(format!("http://{address}/v1/approvals"))
+        .bearer_auth(&operator_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_probe.status(), StatusCode::OK);
+    let submitted = http_client
+        .post(format!("http://{address}/v1/workflows"))
+        .bearer_auth(&operator_token)
+        .json(&json!({
+            "name": "http-execution",
+            "input": {},
+            "steps": [{"name": "copy", "handler_id": "json.identity", "input": {"submitted": true}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = submitted.status();
+    let response_body = submitted.text().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{response_body}");
+    let submitted_id: serde_json::Value = serde_json::from_str(&response_body).unwrap();
     let submitted_run_id: RunId = submitted_id["id"].as_str().unwrap().parse().unwrap();
     timeout(Duration::from_secs(10), async {
         loop {
@@ -2057,6 +2089,40 @@ async fn wait_until_ready(address: SocketAddr, coordinator: &mut CoordinatorProc
     })
     .await
     .expect("execution-enabled coordinator becomes ready");
+}
+
+async fn wait_until_workflow_readable(
+    address: SocketAddr,
+    coordinator: &mut CoordinatorProcess,
+    run_id: RunId,
+    operator_token: &str,
+) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("HTTP client");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = client
+                .get(format!("http://{address}/v1/workflows/{run_id}"))
+                .bearer_auth(operator_token)
+                .send()
+                .await
+                && response.status().is_success()
+            {
+                break;
+            }
+            assert!(
+                coordinator.try_wait().unwrap().is_none(),
+                "execution-enabled coordinator exited before the test workflow became readable. stderr: {}",
+                coordinator.failure_diagnostics()
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("coordinator serves the test's persisted workflow and operator authority");
 }
 
 async fn panic_handler(_: Value) -> Result<Value, HandlerError> {

@@ -49,6 +49,9 @@ fn create_policy_workflow() -> Value {
 
 #[tokio::test]
 async fn workflow_json_boundary_rejects_malformed_utf8_duplicate_fields_and_oversize() {
+    let database = support::TestDatabase::migrated().await;
+    let token = database.provision_test_operator().await;
+    let app = build_router_with_repository(AppConfig::default(), Some(database.repository.clone()));
     let cases: [(&str, Vec<u8>); 4] = [
         ("malformed JSON", br#"{"name":"secret""#.to_vec()),
         (
@@ -69,9 +72,10 @@ async fn workflow_json_boundary_rejects_malformed_utf8_duplicate_fields_and_over
 
     for (label, body) in cases {
         let (status, response) = response_json(
-            build_router(AppConfig::default()),
+            app.clone(),
             Request::post("/v1/workflows")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::from(body))
                 .unwrap(),
         )
@@ -82,15 +86,17 @@ async fn workflow_json_boundary_rejects_malformed_utf8_duplicate_fields_and_over
     }
 
     let (status, response) = response_json(
-        build_router(AppConfig::default()),
+        app,
         Request::post("/v1/workflows")
             .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::from(vec![b'x'; 2 * 1024 * 1024 + 1]))
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(response["error"]["code"], "payload_too_large");
+    database.cleanup().await;
 }
 
 #[tokio::test]

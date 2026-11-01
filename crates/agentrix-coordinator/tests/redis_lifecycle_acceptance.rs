@@ -175,6 +175,7 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
     let container = TestOwnedRedis::from_environment().await;
 
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let database_pool = PgPoolOptions::new()
         .max_connections(2)
@@ -184,7 +185,12 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
     let address = reserve_address();
     let base_url = format!("http://{address}");
     let client = http_client();
-    let secrets = vec![TOKEN.to_owned(), database_url.clone(), redis_url.clone()];
+    let secrets = vec![
+        TOKEN.to_owned(),
+        operator_token.clone(),
+        database_url.clone(),
+        redis_url.clone(),
+    ];
 
     let mut coordinator = spawn_coordinator(&database_url, address, &redis_url, &secrets);
     wait_ready(&client, &base_url).await;
@@ -210,7 +216,7 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
     )
     .await;
     let redis_down_at = database_now(&database_pool).await;
-    let fallback_workflow = create_identity_workflow(&client, &base_url).await;
+    let fallback_workflow = create_identity_workflow(&client, &base_url, &operator_token).await;
     let fallback_attempt_started_at =
         wait_attempt_started_at(&database_pool, &fallback_workflow, Duration::from_secs(20)).await;
     assert!(
@@ -235,7 +241,7 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
     )
     .await;
     let previous_stream_id = latest_stream_id(&redis_url).await;
-    let hinted_workflow = create_identity_workflow(&client, &base_url).await;
+    let hinted_workflow = create_identity_workflow(&client, &base_url, &operator_token).await;
     let stream_id = wait_new_stream_id(&redis_url, previous_stream_id.as_deref()).await;
     let consumed = wait_worker_log(
         &worker,
@@ -277,7 +283,8 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
     coordinator.kill().await;
     let mut coordinator = spawn_coordinator(&database_url, address, &redis_url, &secrets);
     wait_ready(&client, &base_url).await;
-    let after_coordinator_restart = create_identity_workflow(&client, &base_url).await;
+    let after_coordinator_restart =
+        create_identity_workflow(&client, &base_url, &operator_token).await;
     wait_completed(&client, &base_url, &after_coordinator_restart).await;
     assert_single_authoritative_completion(
         &client,
@@ -304,7 +311,7 @@ async fn redis_outage_restart_and_process_restarts_preserve_postgres_execution()
         Some(generation_before_worker_restart),
     )
     .await;
-    let after_worker_restart = create_identity_workflow(&client, &base_url).await;
+    let after_worker_restart = create_identity_workflow(&client, &base_url, &operator_token).await;
     wait_completed(&client, &base_url, &after_worker_restart).await;
     assert_single_authoritative_completion(&client, &base_url, &after_worker_restart, worker_id)
         .await;
@@ -611,9 +618,10 @@ async fn worker_generation(client: &Client, base_url: &str, worker_id: WorkerId)
         .expect("registration generation")
 }
 
-async fn create_identity_workflow(client: &Client, base_url: &str) -> String {
+async fn create_identity_workflow(client: &Client, base_url: &str, operator_token: &str) -> String {
     let response = client
         .post(format!("{base_url}/v1/workflows"))
+        .bearer_auth(operator_token)
         .json(&json!({
             "name": format!("redis-lifecycle-{}", Uuid::new_v4()),
             "input": {},

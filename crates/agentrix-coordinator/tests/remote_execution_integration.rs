@@ -19,8 +19,12 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-only-worker-token-with-at-least-32-bytes";
+const OPERATOR_TOKEN: &str =
+    "agx_op_v1_1111111111111111111111111111111111111111111111111111111111111111";
 
-fn configured_router(database: &support::TestDatabase) -> axum::Router {
+async fn configured_router(database: &support::TestDatabase) -> axum::Router {
+    let provisioned_token = database.provision_test_operator().await;
+    assert_eq!(provisioned_token, OPERATOR_TOKEN);
     let config = AppConfig::from_pairs([
         ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
         ("AGENTRIX_DATABASE_URL", database.connection_url().as_str()),
@@ -52,10 +56,22 @@ async fn send_json(router: &axum::Router, request: Request<Body>) -> (StatusCode
 }
 
 fn authorized_post(path: String, body: Value) -> Request<Body> {
+    let token = if path.starts_with("/v1/workers/") {
+        TOKEN
+    } else {
+        OPERATOR_TOKEN
+    };
     Request::post(path)
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn operator_get(path: String) -> Request<Body> {
+    Request::get(path)
+        .header("authorization", format!("Bearer {OPERATOR_TOKEN}"))
+        .body(Body::empty())
         .unwrap()
 }
 
@@ -225,7 +241,7 @@ async fn submit_graph_result(
 #[tokio::test]
 async fn dag_remote_join_orders_ready_roots_serially_and_reclaims_with_fencing() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let (workflow_id, ids) = submit_graph(&router, &[(0, 1), (0, 2)]).await;
     let worker_a = WorkerId::new();
     let worker_b = WorkerId::new();
@@ -309,9 +325,7 @@ async fn dag_remote_join_orders_ready_roots_serially_and_reclaims_with_fencing()
     }
     let (_, workflow) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}")),
     )
     .await;
     assert_eq!(workflow["status"], "COMPLETED");
@@ -321,7 +335,7 @@ async fn dag_remote_join_orders_ready_roots_serially_and_reclaims_with_fencing()
 #[tokio::test]
 async fn dag_remote_retry_keeps_child_blocked_while_an_independent_root_can_run() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let (workflow_id, ids) = submit_graph(&router, &[(0, 1)]).await;
     let worker = WorkerId::new();
     let (instance, generation) = register_worker(&router, worker, vec!["json.identity"]).await;
@@ -388,7 +402,7 @@ async fn dag_remote_retry_keeps_child_blocked_while_an_independent_root_can_run(
 #[tokio::test]
 async fn remote_claim_and_result_are_fenced_and_idempotent() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let workflow_id = submit_identity_workflow(&router).await;
     let second_workflow_id = submit_identity_workflow(&router).await;
     assert!(
@@ -577,9 +591,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 
     let (trace_status, trace) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/trace"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}/trace")),
     )
     .await;
     assert_eq!(trace_status, StatusCode::OK);
@@ -600,9 +612,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 
     let (timeline_status, timeline) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/timeline"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}/timeline")),
     )
     .await;
     assert_eq!(timeline_status, StatusCode::OK);
@@ -682,9 +692,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 
     let (workflow_status, record) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}")),
     )
     .await;
     assert_eq!(workflow_status, StatusCode::OK);
@@ -701,9 +709,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 
     let (metrics_status, metrics) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/metrics"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}/metrics")),
     )
     .await;
     assert_eq!(metrics_status, StatusCode::OK);
@@ -730,9 +736,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 
     let (events_status, events) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/events"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}/events")),
     )
     .await;
     assert_eq!(events_status, StatusCode::OK);
@@ -822,7 +826,7 @@ async fn remote_claim_and_result_are_fenced_and_idempotent() {
 #[tokio::test]
 async fn diagnostic_retention_deletes_only_expired_spans() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let workflow_id = submit_identity_workflow(&router).await;
     let worker_id = WorkerId::new();
     let (instance_id, generation) =
@@ -938,6 +942,8 @@ async fn diagnostic_retention_deletes_only_expired_spans() {
 #[tokio::test]
 async fn python_remote_claim_requires_server_allowlist_and_python_feature() {
     let database = support::TestDatabase::migrated().await;
+    let provisioned_token = database.provision_test_operator().await;
+    assert_eq!(provisioned_token, OPERATOR_TOKEN);
     let config = AppConfig::from_pairs([
         ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
         ("AGENTRIX_DATABASE_URL", database.connection_url().as_str()),
@@ -1037,7 +1043,7 @@ async fn python_remote_claim_requires_server_allowlist_and_python_feature() {
 #[tokio::test]
 async fn remote_dispatch_requires_advertised_server_safe_capability() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     submit_identity_workflow(&router).await;
     let worker_id = WorkerId::new();
     let (instance_id, generation) =
@@ -1075,7 +1081,7 @@ async fn remote_workers_do_not_claim_local_workflows() {
         })
         .await
         .unwrap();
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let worker_id = WorkerId::new();
     let (instance_id, generation) =
         register_worker(&router, worker_id, vec!["json.identity"]).await;
@@ -1096,7 +1102,7 @@ async fn remote_workers_do_not_claim_local_workflows() {
 #[tokio::test]
 async fn concurrent_remote_claims_cannot_own_the_same_step() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let workflow_id = submit_identity_workflow(&router).await;
     let worker_a = WorkerId::new();
     let worker_b = WorkerId::new();
@@ -1139,12 +1145,10 @@ async fn concurrent_remote_claims_cannot_own_the_same_step() {
     );
     let (attempt_status, attempts) = send_json(
         &router,
-        Request::get(format!(
+        operator_get(format!(
             "/v1/workflows/{workflow_id}/steps/{}/attempts?limit=10",
             assigned[0]["task"]["step_id"].as_str().unwrap()
-        ))
-        .body(Body::empty())
-        .unwrap(),
+        )),
     )
     .await;
     assert_eq!(attempt_status, StatusCode::OK);
@@ -1155,7 +1159,7 @@ async fn concurrent_remote_claims_cannot_own_the_same_step() {
 #[tokio::test]
 async fn a_reclaimed_step_rejects_the_previous_remote_fencing_token() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let workflow_id = submit_identity_workflow(&router).await;
     let worker_id = WorkerId::new();
     let (instance_id, generation) =
@@ -1230,9 +1234,7 @@ async fn a_reclaimed_step_rejects_the_previous_remote_fencing_token() {
     assert_eq!(commit_status, StatusCode::OK);
     let (workflow_status, workflow) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}")),
     )
     .await;
     assert_eq!(workflow_status, StatusCode::OK);
@@ -1243,7 +1245,7 @@ async fn a_reclaimed_step_rejects_the_previous_remote_fencing_token() {
 #[tokio::test]
 async fn an_old_registration_generation_cannot_submit_a_claimed_result() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     submit_identity_workflow(&router).await;
     let worker_id = WorkerId::new();
     let (old_instance, old_generation) =
@@ -1305,7 +1307,7 @@ async fn an_old_registration_generation_cannot_submit_a_claimed_result() {
 #[tokio::test]
 async fn remote_retry_submission_is_durable_and_duplicate_ack_is_idempotent() {
     let database = support::TestDatabase::migrated().await;
-    let router = configured_router(&database);
+    let router = configured_router(&database).await;
     let workflow_id = RunId::new();
     let step_id = StepId::new();
     database
@@ -1412,20 +1414,16 @@ async fn remote_retry_submission_is_durable_and_duplicate_ack_is_idempotent() {
 
     let (attempt_status, attempts) = send_json(
         &router,
-        Request::get(format!(
+        operator_get(format!(
             "/v1/workflows/{workflow_id}/steps/{step_id}/attempts?limit=10"
-        ))
-        .body(Body::empty())
-        .unwrap(),
+        )),
     )
     .await;
     assert_eq!(attempt_status, StatusCode::OK);
     assert_eq!(attempts.as_array().unwrap().len(), 2);
     let (event_status, events) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}/events?limit=100"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}/events?limit=100")),
     )
     .await;
     assert_eq!(event_status, StatusCode::OK);
@@ -1440,9 +1438,7 @@ async fn remote_retry_submission_is_durable_and_duplicate_ack_is_idempotent() {
     );
     let (workflow_status, workflow) = send_json(
         &router,
-        Request::get(format!("/v1/workflows/{workflow_id}"))
-            .body(Body::empty())
-            .unwrap(),
+        operator_get(format!("/v1/workflows/{workflow_id}")),
     )
     .await;
     assert_eq!(workflow_status, StatusCode::OK);

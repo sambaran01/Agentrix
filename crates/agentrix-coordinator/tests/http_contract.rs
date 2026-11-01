@@ -118,21 +118,6 @@ async fn workflow_graph_api_handler_pages_only_expose_current_mode_allowlisted_i
     }
 }
 
-#[tokio::test]
-async fn workflow_graph_api_retains_the_existing_request_body_limit() {
-    let payload = json!({"name":"oversized", "input":"x".repeat(2 * 1024 * 1024), "steps":[]});
-    let (status, body) = router_json(
-        build_router(AppConfig::default()),
-        Request::post("/v1/workflows")
-            .header("content-type", "application/json")
-            .body(Body::from(payload.to_string()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(body["error"]["code"], "payload_too_large");
-}
-
 async fn get_json(uri: &str) -> (StatusCode, Value) {
     let response = build_router(AppConfig::default())
         .oneshot(
