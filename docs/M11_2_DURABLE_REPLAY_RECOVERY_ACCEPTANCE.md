@@ -170,3 +170,56 @@ The stale-process blocker above was resolved during this acceptance run. The ori
 ### Updated verdict
 
 **PARTIAL PASS.** The current coordinator is activated and authenticated strict replay is verified end-to-end in Studio and PostgreSQL with an unchanged local counter artifact. M11.2 is not accepted because the independent live provider counter proof is limited, crash-injection/no-duplicate-dispatch and operator recovery acceptance remain unrun, Redis and pgvector are unavailable, and performance benchmarks are missing. No paid inference was performed.
+
+## Unrestricted local runtime acceptance addendum — 2026-11-01
+
+### Host capability and services
+
+- An ephemeral `127.0.0.1` bind succeeded in the authorized host execution context. The ordinary restricted command context later returned Windows socket error 10013 for local HTTP/socket tests; host-context execution was used for those checks. No security restrictions were bypassed.
+- The isolated PostgreSQL 18.6 instance on `127.0.0.1:55432` is accepting connections. Existing acceptance schema `m11_final_acceptance_20261031_2202` and historical run/replay rows were preserved.
+- Studio (`5173`), Studio API (`8765`), coordinator (`8080`), PostgreSQL (`55432`), and the loopback provider (`18765`) were reachable during browser acceptance. Coordinator `/health/ready` returned 200. Its console health remained degraded: PostgreSQL healthy; Redis not configured with polling fallback reported active; pgvector unavailable; zero healthy/registered Python workers at the final check; no Rust worker registrations.
+- Docker Desktop engine was unavailable. No Redis service/binary or pgvector extension module was available locally. No database image, volume, or application data was changed.
+- A restarted Python worker was rejected by the current coordinator's worker-control authentication (401); coordinator health then showed zero worker registrations. The configured worker bearer token could not be safely matched to the token held by the already running coordinator from available local configuration. The coordinator was not restarted with guessed database, key, or authorization configuration.
+
+### Fresh BYOK execution and strict replay proof
+
+- Browser BYOK workflow: `5ab63f3a-bfb7-4fb7-a21a-bd571e5414c3`; saved synthetic credential ID `d5d5b806-fde2-48ea-8839-1de3b6f8a2fd`. The test completed through Studio, coordinator, Python worker, encrypted credential resolution, and the loopback provider. The response shown in Studio was `Agentrix coordinates and observes AI workflow execution.` The credential was not present in the credential-save response or browser storage.
+- Strict replay IDs: `5b4aefca-c0d1-4aad-9ef7-f35c5b7295a4` and, in the final rerun, `6297f933-69a5-4c41-86cd-a9f9a328e088`. Both completed with four persisted steps and the same final output. Read-only PostgreSQL checks confirmed replay manifests and four completed steps; the replay has no inference attempt.
+- During the final replay, the local provider was listening. Its persistent counter stayed `5 → 5`, and its JSONL access log was byte-for-byte unchanged. Playwright passed the replay journey, checked persistence after refresh, and independently compared both counter and log. No replay credential resolution or provider request was observed.
+- Unauthenticated coordinator replay and recovery requests returned HTTP 401. The Studio API's unauthenticated replay request returned 403. No secret values were exposed in test output.
+
+### Recovery and crash injection
+
+- Controlled run `221994df-5a82-4310-a707-0392aba430d7` reached `NEEDS ATTENTION`; PostgreSQL persisted an `OUTCOME_UNKNOWN` inference attempt and the UI displayed it. The first fault run returned `provider_model_not_found` before a valid model was accepted by the local fixture. Its counter did not move, so this is **not** evidence of a provider-accepted request followed by response loss.
+- In Studio, an authenticated operator explicitly submitted `authorize_retry`; the coordinator returned 200 and PostgreSQL persisted a `recovery_authorized` event with actor `local_operator`, action, reason, and a new attempt/recovery revision. The Studio audit-history view displayed the action and reason. The workflow returned to `RUNNING`, but remained at two completed and two pending steps because no Python worker was registered. No new provider request occurred (counter remained 5).
+- The local fixture now counts and writes a sanitized JSONL entry for every authenticated chat-completion request, including unavailable-model responses, and supports a test-only `drop_first` response fault after model acceptance. Four focused fixture tests passed, including the dropped-response counter behavior. The coordinator-backed drop-after-accept fault and no-automatic-redispatch campaign remain **NOT VERIFIED**: worker registration/authentication was unavailable, and the wrong fixture model environment variable was used on the attempted run. No exactly-once claim is made.
+- Browser test findings fixed: protected Studio GETs for replay/recovery omitted the HttpOnly session cookie and were rejected; they now send the session cookie and have regression coverage. The E2E recovery path now waits for actual route navigation, checks the rendered `NEEDS ATTENTION` label, and expands the audit-history panel before asserting the decision.
+- Recovery browser evidence: `target/m11-final-acceptance-private/evidence/m112-recovery-audit.png`. A Playwright run verified unauthenticated coordinator recovery listing returns 401 and the authenticated Studio displays the stored action and reason.
+
+### Current checks
+
+| Check | Result |
+|---|---|
+| `npm test -- --run` | 282 passed across 34 files |
+| `npm run typecheck` | Passed |
+| `npm run lint` | Passed |
+| `npm run build` | Passed |
+| Full Python pytest, all live-provider opt-ins disabled | 1,256 passed, 16 skipped, 9 deselected |
+| `ruff check .` | Passed |
+| `mypy packages/python-sdk/src` | Passed, 130 source files |
+| `cargo fmt --all -- --check` | Passed |
+| Coordinator library tests | 58 passed |
+| PostgreSQL integration tests, isolated `agentrix_test_m11` | 35 passed |
+| `cargo clippy --all-targets -- -D warnings` | Passed |
+| Local provider fixture tests | 4 passed |
+| Playwright BYOK journey | Passed; execution `5ab63f3a-bfb7-4fb7-a21a-bd571e5414c3` |
+| Playwright strict replay | Passed; replay `6297f933-69a5-4c41-86cd-a9f9a328e088`; counter/log unchanged |
+| Playwright recovery audit view | Passed after explicit API recovery; execution `221994df-5a82-4310-a707-0392aba430d7` |
+| Coordinator-backed ambiguous crash journey | **Blocked / failed acceptance**; no provider-accepted fault evidence |
+| Redis, pgvector, performance benchmark | **Not tested / unavailable** |
+
+The full Python suite initially had one Windows `WinError 10053` in the new invalid-credential loopback test while other tests ran; that test passed in isolation. The fixture tests were then configured not to use inherited proxy settings, and the final full run passed with the counts above.
+
+### Updated verdict
+
+**PARTIAL PASS.** Fresh saved-credential BYOK execution and coordinator-backed strict replay are verified in Studio and PostgreSQL, including an independent unchanged provider counter and access log while the provider was online. The authenticated recovery decision and its audit are also verified. M11.2 is not accepted: an accepted-request crash with no automatic redispatch was not proven; recovered execution could not resume without a correctly authenticated Python worker; Redis and pgvector are unavailable; and benchmarks were not measured. The next required host action is to start the Python worker with the exact worker-control bearer token configured in the active coordinator, then rerun the drop-after-accept recovery campaign. Redis/pgvector require supported local services/extensions before their gates can pass.
