@@ -1,7 +1,8 @@
 mod support;
 
 use agentrix_coordinator::persistence::{
-    PersistenceError, StepCreate, WorkflowCreate, WorkflowGraphCreate, WorkflowRepository,
+    PersistenceError, RemoteTaskContext, StepCreate, WorkflowCreate, WorkflowGraphCreate,
+    WorkflowRepository,
 };
 use agentrix_coordinator::{
     app::build_router_with_repository,
@@ -21,6 +22,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::json;
+use sha2::Digest;
 use std::{
     net::{SocketAddr, TcpListener},
     process::{Child, Command, Stdio},
@@ -550,9 +552,13 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
     let inference_id = uuid::Uuid::new_v4();
     let worker_id = uuid::Uuid::new_v4();
     let credential_id = uuid::Uuid::new_v4();
+    let one_attempt_policy = RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    };
     let workflow = database
         .repository
-        .create_workflow_graph(
+        .create_remote_workflow_graph(
             WorkflowGraphCreate::new(
                 WorkflowCreate {
                     id: workflow_id,
@@ -563,7 +569,7 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
                         name: "model call".to_owned(),
                         handler_id: Some("python.agentrix.llm_model_call".to_owned()),
                         input: Some(json!({"credential_id":credential_id,"provider_id":"groq","model_id":"test-model"})),
-                        retry_policy: RetryPolicy::default(),
+                        retry_policy: one_attempt_policy,
                     }],
                 },
                 vec![],
@@ -581,7 +587,7 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE workflow_steps SET status='NEEDS_ATTENTION', error_code='external_effect_ambiguous' WHERE workflow_run_id=$1 AND id=$2")
+    sqlx::query("UPDATE workflow_steps SET status='NEEDS_ATTENTION', error_code='external_effect_ambiguous', fencing_token=1 WHERE workflow_run_id=$1 AND id=$2")
         .bind(workflow_id.as_uuid())
         .bind(step_id.as_uuid())
         .execute(pool)
@@ -608,6 +614,25 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
         .unwrap();
     sqlx::query("INSERT INTO workflow_inference_events (inference_attempt_id,event_type,actor,metadata) VALUES ($1,'outcome_unknown','python_worker','{}')")
         .bind(inference_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let operation_key: uuid::Uuid = sqlx::query_scalar(
+        "SELECT operation_key FROM workflow_steps WHERE workflow_run_id=$1 AND id=$2",
+    )
+    .bind(workflow_id.as_uuid())
+    .bind(step_id.as_uuid())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // The production ambiguity path persists this row together with the
+    // OUTCOME_UNKNOWN inference attempt. Seed both records so this test
+    // exercises the same state that completion must resolve transactionally.
+    sqlx::query("INSERT INTO workflow_external_operations (workflow_run_id,step_id,operation_key,status,declared_attempt_id,last_attempt_id,evidence) VALUES ($1,$2,$3,'UNKNOWN',$4,$4,'{\"reason\":\"worker_lost_after_dispatch\"}'::jsonb)")
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(operation_key)
+        .bind(attempt_id)
         .execute(pool)
         .await
         .unwrap();
@@ -675,6 +700,132 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["audit"].as_array().unwrap().len(), 2);
     assert_eq!(detail["audit"][1]["event_type"], "recovery_authorized");
+
+    let worker_id = WorkerId::new();
+    let worker_instance_id = uuid::Uuid::new_v4();
+    let worker_credential = WorkerCredential::from_token("manual-retry-worker-token-0123456789");
+    sqlx::query("INSERT INTO worker_registrations (worker_id, instance_id, authentication_fingerprint, protocol_version, runtime_version, capabilities, registration_request, registration_generation, lifecycle_status, lease_expires_at, event_sequence) VALUES ($1, $2, $3, 'worker-protocol/v1', 'integration-test', $4, '{}'::jsonb, 1, 'ACTIVE', clock_timestamp() + INTERVAL '1 hour', 1)")
+        .bind(worker_id.as_uuid())
+        .bind(worker_instance_id)
+        .bind(worker_credential.fingerprint().as_slice())
+        .bind(json!({
+            "handler_ids":["python.agentrix.llm_model_call"],
+            "runtime":"python",
+            "protocol_features":["task_execution_v1","python_execution_v1"],
+            "max_concurrency":1
+        }))
+        .execute(pool)
+        .await
+        .unwrap();
+    let claim = database
+        .repository
+        .claim_next_remote_step(
+            worker_id,
+            1,
+            worker_credential.fingerprint(),
+            vec![],
+            vec!["python.agentrix.llm_model_call".to_owned()],
+            Duration::from_secs(30),
+        )
+        .await;
+    let claim = match claim {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
+            database.cleanup().await;
+            panic!("explicitly authorized retry did not produce a worker assignment");
+        }
+        Err(error) => {
+            database.cleanup().await;
+            panic!("explicitly authorized retry claim failed: {error:?}");
+        }
+    };
+    assert_eq!(claim.attempt_number, 2);
+    let consumed: i64 = sqlx::query_scalar("SELECT count(*) FROM workflow_inference_events WHERE inference_attempt_id=$1 AND event_type='retry_authorization_consumed'")
+        .bind(inference_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(consumed, 1);
+    let attempts_before_retry_dispatch: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM workflow_inference_attempts WHERE workflow_run_id=$1",
+    )
+    .bind(workflow_id.as_uuid())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts_before_retry_dispatch, 1,
+        "authorizing a retry must not itself dispatch a provider request"
+    );
+
+    // Model a successful provider response from the newly authorized attempt.
+    // The worker result is accepted only when this same attempt has a durable
+    // SUCCEEDED inference record, then the earlier UNKNOWN effect is resolved.
+    let retry_inference_id = uuid::Uuid::new_v4();
+    let retry_output = json!({
+        "text":"authorized retry result",
+        "provider":"groq",
+        "model":"test-model",
+        "usage":{"input_tokens":3,"output_tokens":4},
+        "request_id":"local-provider-request-retry"
+    });
+    sqlx::query("INSERT INTO workflow_inference_attempts (id, workflow_run_id, step_id, step_attempt_id, owner_credential_id, credential_id, provider_id, model_id, status, worker_id, worker_registration_generation, fencing_token, request_id, sanitized_result, dispatched_at, completed_at) VALUES ($1,$2,$3,$4,$5,$6,'groq','test-model','SUCCEEDED',$7,1,$8,'local-provider-request-retry',$9,clock_timestamp(),clock_timestamp())")
+        .bind(retry_inference_id)
+        .bind(workflow_id.as_uuid())
+        .bind(step_id.as_uuid())
+        .bind(claim.attempt_id)
+        .bind(owner_id)
+        .bind(credential_id)
+        .bind(worker_id.as_uuid())
+        .bind(claim.fencing_token)
+        .bind(&retry_output)
+        .execute(pool)
+        .await
+        .unwrap();
+    let worker_fingerprint = worker_credential.fingerprint();
+    let output_fingerprint: [u8; 32] =
+        sha2::Sha256::digest(serde_json::to_vec(&retry_output).unwrap()).into();
+    database
+        .repository
+        .complete_remote_step(
+            RemoteTaskContext {
+                worker_id: claim.worker_id,
+                registration_generation: 1,
+                attempt_id: claim.attempt_id,
+                fencing_token: claim.fencing_token,
+                authentication_fingerprint: worker_fingerprint,
+                outcome_fingerprint: output_fingerprint,
+            },
+            retry_output.clone(),
+        )
+        .await
+        .unwrap();
+    let operation: (String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT status, result, evidence FROM workflow_external_operations WHERE workflow_run_id=$1 AND step_id=$2",
+    )
+    .bind(workflow_id.as_uuid())
+    .bind(step_id.as_uuid())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(operation.0, "CONFIRMED_APPLIED");
+    assert_eq!(operation.1, retry_output);
+    assert_eq!(
+        operation.2["resolution"],
+        "authorized_inference_retry_succeeded"
+    );
+    assert_eq!(
+        operation.2["inference_attempt_id"],
+        retry_inference_id.to_string()
+    );
+    let prior_status: String =
+        sqlx::query_scalar("SELECT status FROM workflow_inference_attempts WHERE id=$1")
+            .bind(inference_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(prior_status, "OUTCOME_UNKNOWN");
+
     let (status, stale) = graph_api_request(
         app.clone(),
         Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
@@ -694,37 +845,32 @@ async fn ambiguous_inference_recovery_is_owner_scoped_versioned_and_audited() {
     ).bind(workflow_id.as_uuid()).fetch_one(pool).await.unwrap();
     assert_eq!(
         (workflow_status.as_str(), step_status.as_str()),
-        ("RUNNING", "PENDING")
+        ("COMPLETED", "COMPLETED"),
+        "the explicitly authorized successful retry must finalize its step and workflow"
     );
     assert_eq!(
         inference_status, "OUTCOME_UNKNOWN",
         "recovery must preserve the original ambiguous attempt"
     );
     assert_eq!(
-        inference_count, 1,
-        "authorizing retry is not itself a provider dispatch"
+        inference_count, 2,
+        "the original and replacement attempts are both retained"
     );
-    let (status, confirmed) = graph_api_request(
+    let (status, resolved) = graph_api_request(
         app,
-        Request::post(format!("/v1/inference-attempts/{inference_id}/recovery"))
+        Request::get(format!("/v1/inference-attempts/{inference_id}/recovery"))
             .header("authorization", &auth)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "expected_version": 2,
-                    "action": "confirm_failed_no_effect",
-                    "reason": "Provider request log confirms no remote effect was accepted.",
-                    "evidence_reference": "fixture-request-log-17"
-                })
-                .to_string(),
-            ))
+            .body(Body::empty())
             .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{confirmed}");
-    assert_eq!(confirmed["attempt"]["status"], "FAILED_CONFIRMED");
-    assert_eq!(confirmed["attempt"]["dispatch_may_have_occurred"], true);
-    assert_eq!(confirmed["audit"].as_array().unwrap().len(), 3);
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["attempt"]["status"], "OUTCOME_UNKNOWN");
+    assert_eq!(resolved["audit"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        resolved["audit"][2]["event_type"],
+        "retry_authorization_consumed"
+    );
     database.cleanup().await;
 }
 

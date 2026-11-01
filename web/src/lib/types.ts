@@ -259,7 +259,12 @@ export interface AmbiguousInferenceAttempt {
   dispatched_at: string | null;
   error_code: string | null;
   version: number;
-  recovery_decision: unknown | null;
+  recovery_decision: {
+    action: string;
+    actor_credential_id: string;
+    evidence_reference: string | null;
+    reason: string;
+  } | null;
   dispatch_may_have_occurred: boolean;
   created_at: string;
   updated_at: string;

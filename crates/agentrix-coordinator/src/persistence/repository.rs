@@ -3377,7 +3377,22 @@ impl WorkflowRepository {
         } else {
             attempt_number.saturating_sub(1)
         };
-        if attempt_budget_used >= i64::from(retry_policy.max_attempts) {
+        let authorized_inference_retry: Option<Uuid> = if candidate.handler_id.as_deref()
+            == Some("python.agentrix.llm_model_call")
+        {
+            sqlx::query_scalar(
+                    "SELECT i.id FROM workflow_inference_attempts i WHERE i.workflow_run_id = $1 AND i.step_id = $2 AND i.status IN ('OUTCOME_UNKNOWN', 'FAILED_CONFIRMED') AND i.recovery_decision->>'action' = 'authorize_retry' AND NOT EXISTS (SELECT 1 FROM workflow_inference_events e WHERE e.inference_attempt_id = i.id AND e.event_type = 'retry_authorization_consumed') ORDER BY i.updated_at DESC LIMIT 1 FOR UPDATE OF i",
+                )
+                .bind(workflow_id)
+                .bind(candidate.id)
+                .fetch_optional(&mut *transaction)
+                .await?
+        } else {
+            None
+        };
+        if attempt_budget_used >= i64::from(retry_policy.max_attempts)
+            && authorized_inference_retry.is_none()
+        {
             let operation_status: Option<String> =
                 query_scalar("SELECT status FROM workflow_external_operations WHERE step_id = $1")
                     .bind(candidate.id)
@@ -3496,6 +3511,19 @@ impl WorkflowRepository {
         .bind(&resolved_input)
         .fetch_one(&mut *transaction)
         .await?;
+
+        if let Some(inference_id) = authorized_inference_retry {
+            sqlx::query(
+                "INSERT INTO workflow_inference_events (inference_attempt_id, event_type, actor, metadata) VALUES ($1, 'retry_authorization_consumed', 'coordinator', jsonb_build_object('step_attempt_id', $2::TEXT, 'worker_id', $3::TEXT, 'registration_generation', $4::BIGINT, 'fencing_token', $5::BIGINT))",
+            )
+            .bind(inference_id)
+            .bind(attempt_id)
+            .bind(worker_id.as_uuid())
+            .bind(remote.as_ref().map(|value| value.registration_generation))
+            .bind(fencing_token)
+            .execute(&mut *transaction)
+            .await?;
+        }
 
         sqlx::query(
             "UPDATE workflow_steps SET status = 'RUNNING', next_eligible_at = NULL, lease_owner = $2, lease_expires_at = $3, fencing_token = $4, current_attempt_id = $5, heartbeat_at = $6, version = version + 1, updated_at = clock_timestamp(), completed_at = NULL WHERE id = $1",
@@ -3839,6 +3867,30 @@ impl WorkflowRepository {
             .await?;
             if durable_output.as_ref() != Some(&output) {
                 return Err(PersistenceError::InvalidTransition);
+            }
+
+            // An explicitly authorized inference retry may succeed after the
+            // original attempt left the external operation in UNKNOWN. Only
+            // resolve that operation from the current fenced attempt's durable
+            // SUCCEEDED inference record; never infer success from a worker
+            // result alone. Keep the original evidence and attempt history.
+            let inference_id: Option<Uuid> = query_scalar(
+                "SELECT id FROM workflow_inference_attempts WHERE step_attempt_id = $1 AND status = 'SUCCEEDED'",
+            )
+            .bind(remote.attempt_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if let Some(inference_id) = inference_id {
+                sqlx::query(
+                    "UPDATE workflow_external_operations SET status = 'CONFIRMED_APPLIED', last_attempt_id = $3, result = $4, evidence = evidence || jsonb_build_object('resolution', 'authorized_inference_retry_succeeded', 'inference_attempt_id', $5::TEXT), version = version + 1, updated_at = clock_timestamp(), resolved_at = clock_timestamp() WHERE workflow_run_id = $1 AND step_id = $2 AND status = 'UNKNOWN'",
+                )
+                .bind(claim.workflow_run_id.as_uuid())
+                .bind(claim.step_id.as_uuid())
+                .bind(remote.attempt_id)
+                .bind(&output)
+                .bind(inference_id)
+                .execute(&mut *transaction)
+                .await?;
             }
         }
         let updated = complete_step_in_transaction(&mut transaction, &claim, output).await?;

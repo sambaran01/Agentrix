@@ -496,7 +496,9 @@ function WorkflowDetailContent({ workflowId }: { workflowId: string }) {
                 ))}
               </div>
             ) : null}
-            {item.status === "OUTCOME_UNKNOWN" ? (
+            {item.status === "OUTCOME_UNKNOWN" && item.recovery_decision?.action === "authorize_retry" ? (
+              <p role="status">A new attempt was authorized. The original request remains marked unknown; review the attempt history for the replacement attempt.</p>
+            ) : item.status === "OUTCOME_UNKNOWN" ? (
               <div>
                 <label>Decision reason <input value={recoveryReason} onChange={(event) => setRecoveryReason(event.target.value)} /></label>
                 <label>Evidence reference for confirmed no-effect <input value={recoveryEvidence} onChange={(event) => setRecoveryEvidence(event.target.value)} /></label>
