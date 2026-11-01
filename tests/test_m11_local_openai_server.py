@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -125,4 +127,78 @@ def test_local_provider_can_drop_first_response_after_accepting_request(
             json=request,
         )
     assert retry_response.status_code == 200
+    assert counter_path.read_text(encoding="ascii") == "2"
+
+
+def test_local_provider_can_pause_after_acceptance_until_harness_releases_it(
+    local_provider: tuple[str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoint, counter_path, request_log_path = local_provider
+    accepted_marker = counter_path.with_name("provider-accepted.marker")
+    release_marker = counter_path.with_name("provider-release.marker")
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_FAULT", "pause_after_accept")
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_ACCEPTED_MARKER", str(accepted_marker))
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_RELEASE_MARKER", str(release_marker))
+    request = {
+        "model": "local-model-v1",
+        "messages": [{"content": "private prompt"}],
+    }
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            httpx.post,
+            f"{endpoint}/v1/chat/completions",
+            headers={"Authorization": "Bearer synthetic-test-key"},
+            json=request,
+            timeout=5,
+            trust_env=False,
+        )
+        deadline = time.monotonic() + 2
+        while not accepted_marker.exists() and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        assert accepted_marker.read_text(encoding="ascii") == "local-provider-request-1"
+        assert counter_path.read_text(encoding="ascii") == "1"
+        assert len(request_log_path.read_text(encoding="utf-8").splitlines()) == 1
+        release_marker.write_text("release", encoding="ascii")
+        assert pending.result(timeout=2).status_code == 200
+
+
+def test_local_provider_pauses_only_first_accepted_request_when_requested(
+    local_provider: tuple[str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoint, counter_path, _ = local_provider
+    accepted_marker = counter_path.with_name("provider-accepted.marker")
+    release_marker = counter_path.with_name("provider-release.marker")
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_FAULT", "pause_first_after_accept")
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_ACCEPTED_MARKER", str(accepted_marker))
+    monkeypatch.setenv("AGENTRIX_TEST_PROVIDER_RELEASE_MARKER", str(release_marker))
+    request = {
+        "model": "local-model-v1",
+        "messages": [{"content": "private prompt"}],
+    }
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            httpx.post,
+            f"{endpoint}/v1/chat/completions",
+            headers={"Authorization": "Bearer synthetic-test-key"},
+            json=request,
+            timeout=5,
+            trust_env=False,
+        )
+        deadline = time.monotonic() + 2
+        while not accepted_marker.exists() and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        assert accepted_marker.read_text(encoding="ascii") == "local-provider-request-1"
+        assert counter_path.read_text(encoding="ascii") == "1"
+        release_marker.write_text("release", encoding="ascii")
+        assert pending.result(timeout=2).status_code == 200
+
+    with httpx.Client(trust_env=False) as client:
+        second = client.post(
+            f"{endpoint}/v1/chat/completions",
+            headers={"Authorization": "Bearer synthetic-test-key"},
+            json=request,
+        )
+    assert second.status_code == 200
     assert counter_path.read_text(encoding="ascii") == "2"

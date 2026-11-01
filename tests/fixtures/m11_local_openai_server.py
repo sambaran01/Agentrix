@@ -7,11 +7,13 @@ import json
 import os
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 _REQUEST_LOCK = threading.Lock()
 _DROPPED_FIRST_REQUEST = False
+_PAUSED_FIRST_REQUEST = False
 
 
 class ProviderHandler(BaseHTTPRequestHandler):
@@ -39,7 +41,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
         model = request.get("model")
         counter_path = Path(os.environ["AGENTRIX_TEST_PROVIDER_COUNTER"])
         request_id: str
-        global _DROPPED_FIRST_REQUEST
+        global _DROPPED_FIRST_REQUEST, _PAUSED_FIRST_REQUEST
         with _REQUEST_LOCK:
             try:
                 count = int(counter_path.read_text(encoding="ascii"))
@@ -71,8 +73,14 @@ class ProviderHandler(BaseHTTPRequestHandler):
                 return
             fault_mode = os.environ.get("AGENTRIX_TEST_PROVIDER_FAULT", "")
             drop_response = fault_mode == "drop_first" and not _DROPPED_FIRST_REQUEST
+            pause_after_accept = fault_mode == "pause_after_accept"
+            pause_first_after_accept = (
+                fault_mode == "pause_first_after_accept" and not _PAUSED_FIRST_REQUEST
+            )
             if drop_response:
                 _DROPPED_FIRST_REQUEST = True
+            if pause_first_after_accept:
+                _PAUSED_FIRST_REQUEST = True
         if drop_response:
             self.close_connection = True
             try:
@@ -80,6 +88,25 @@ class ProviderHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if pause_after_accept or pause_first_after_accept:
+            accepted_path = os.environ.get("AGENTRIX_TEST_PROVIDER_ACCEPTED_MARKER")
+            release_path = os.environ.get("AGENTRIX_TEST_PROVIDER_RELEASE_MARKER")
+            if not accepted_path or not release_path:
+                self.send_response(500)
+                self.end_headers()
+                return
+            Path(accepted_path).write_text(request_id, encoding="ascii")
+            deadline = time.monotonic() + 120
+            release_marker = Path(release_path)
+            while not release_marker.exists():
+                if time.monotonic() >= deadline:
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+                threading.Event().wait(0.01)
         body = json.dumps(
             {
                 "id": request_id,

@@ -4,18 +4,34 @@ import { resolve } from "node:path";
 
 const operatorCredential = process.env.AGENTRIX_TEST_OPERATOR_CREDENTIAL;
 const syntheticProviderKey = process.env.AGENTRIX_TEST_PROVIDER_KEY;
-const evidenceDirectory = resolve(process.cwd(), "../target/m11-final-acceptance-private/evidence");
+const evidenceDirectory = resolve(
+  process.env.AGENTRIX_TEST_EVIDENCE_DIR ?? "../target/m11-final-acceptance-private/evidence",
+);
 const modelId = "agentrix-local-openai-v1";
 const executionText = "Agentrix coordinates and observes AI workflow execution.";
 const expectAmbiguousRecovery = process.env.AGENTRIX_TEST_EXPECT_AMBIGUOUS === "1";
-const providerCounterPath = resolve(process.cwd(), "../target/m11-final-acceptance-private/provider-request-count.txt");
-const providerRequestLogPath = resolve(process.cwd(), "../target/m11-final-acceptance-private/m112-provider-requests.jsonl");
+const providerCounterPath = resolve(process.env.AGENTRIX_TEST_PROVIDER_COUNTER ?? "../target/m11-final-acceptance-private/provider-request-count.txt");
+const providerRequestLogPath = resolve(process.env.AGENTRIX_TEST_PROVIDER_REQUEST_LOG ?? "../target/m11-final-acceptance-private/m112-provider-requests.jsonl");
+const readArtifact = async (path: string) => {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return "";
+    throw error;
+  }
+};
+const readProviderCount = async () => Number((await readArtifact(providerCounterPath)).trim() || "0");
+const requestLogCount = (value: string) => {
+  const trimmed = value.trim();
+  return trimmed ? trimmed.split(/\r?\n/).length : 0;
+};
 
 // Provider setup submits a synthetic secret; do not persist network bodies in a trace.
 test.use({ trace: "off", video: "off", screenshot: "off" });
 
 test("M11 final encrypted BYOK workflow uses the local managed provider path", async ({ page }) => {
   test.skip(!operatorCredential || !syntheticProviderKey, "Requires isolated local acceptance credentials.");
+  if (expectAmbiguousRecovery) test.setTimeout(300_000);
   await mkdir(evidenceDirectory, { recursive: true });
 
   const failedApiResponses: string[] = [];
@@ -152,8 +168,8 @@ test("M11 final encrypted BYOK workflow uses the local managed provider path", a
   await expect(page.locator(".workflow-validation-ok")).toContainText("Workflow is valid against the coordinator contract.");
   await page.screenshot({ path: resolve(evidenceDirectory, "m11-byok-validated.png"), fullPage: true });
 
-  const providerCountBefore = Number((await readFile(providerCounterPath, "utf8")).trim());
-  const providerLogBefore = await readFile(providerRequestLogPath, "utf8");
+  const providerCountBefore = await readProviderCount();
+  const providerLogBefore = await readArtifact(providerRequestLogPath);
   const createResponsePromise = page.waitForResponse((response) =>
     new URL(response.url()).pathname.endsWith("/v1/workflows") && response.request().method() === "POST",
   );
@@ -163,12 +179,24 @@ test("M11 final encrypted BYOK workflow uses the local managed provider path", a
   const runId = decodeURIComponent(page.url().match(/\/workflows\/([^/?#]+)/)?.[1] ?? "");
   expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
   if (expectAmbiguousRecovery) {
-    await expect(page.getByText("NEEDS ATTENTION", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    console.log(`M1122_EXECUTION_ID=${runId}`);
+    await expect(page.getByText("NEEDS ATTENTION", { exact: true }).first()).toBeVisible({ timeout: 90_000 });
+    const providerCountAtAmbiguity = await readProviderCount();
+    expect(providerCountAtAmbiguity).toBe(providerCountBefore + 1);
+    const providerLogAtAmbiguity = await readArtifact(providerRequestLogPath);
+    expect(requestLogCount(providerLogAtAmbiguity) - requestLogCount(providerLogBefore))
+      .toBe(1);
     await page.goto(`/workflows/${runId}`);
     const recovery = page.getByRole("region", { name: "Inference recovery" });
     await expect(recovery).toContainText("OUTCOME_UNKNOWN", { timeout: 30_000 });
     await expect(recovery).toContainText("Dispatch may have occurred: yes");
-    await page.screenshot({ path: resolve(evidenceDirectory, "m112-ambiguous-recovery.png"), fullPage: true });
+    await page.screenshot({ path: resolve(evidenceDirectory, "m1122-ambiguous-recovery.png"), fullPage: true });
+
+    const workerReadyMarker = process.env.AGENTRIX_M1122_WORKER_READY_MARKER;
+    if (workerReadyMarker) {
+      await expect.poll(async () => readArtifact(workerReadyMarker), { timeout: 90_000 })
+        .toContain("ready");
+    }
 
     await recovery.getByLabel("Decision reason").fill(
       "Provider accepted the local request but dropped its response; retry authorized against the deterministic test endpoint.",
@@ -188,9 +216,9 @@ test("M11 final encrypted BYOK workflow uses the local managed provider path", a
     await recovery.getByRole("button", { name: "View audit history" }).click();
     await expect(recovery).toContainText("Action: authorize_retry");
     await expect(recovery).toContainText("Reason: Provider accepted the local request but dropped its response; retry authorized against the deterministic test endpoint.");
-    await expect(page.locator(".wf-detail__state")).toContainText("COMPLETED", { timeout: 30_000 });
+    await expect(page.locator(".wf-detail__state")).toContainText("COMPLETED", { timeout: 180_000 });
     await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText, { timeout: 30_000 });
-    await page.screenshot({ path: resolve(evidenceDirectory, "m112-recovered-completed.png"), fullPage: true });
+    await page.screenshot({ path: resolve(evidenceDirectory, "m1122-recovered-completed.png"), fullPage: true });
   } else {
     await expect(page.getByText("COMPLETED", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText, { timeout: 30_000 });
@@ -200,10 +228,10 @@ test("M11 final encrypted BYOK workflow uses the local managed provider path", a
   await page.reload();
   await expect(page.getByText(workflowName, { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Workflow outputs" })).toContainText(executionText);
-  const providerCountAfter = Number((await readFile(providerCounterPath, "utf8")).trim());
+  const providerCountAfter = await readProviderCount();
   expect(providerCountAfter).toBe(providerCountBefore + (expectAmbiguousRecovery ? 2 : 1));
-  const providerLogAfter = await readFile(providerRequestLogPath, "utf8");
-  expect(providerLogAfter.trimEnd().split("\n").length - providerLogBefore.trimEnd().split("\n").length)
+  const providerLogAfter = await readArtifact(providerRequestLogPath);
+  expect(requestLogCount(providerLogAfter) - requestLogCount(providerLogBefore))
     .toBe(expectAmbiguousRecovery ? 2 : 1);
   await Promise.all(secretResponseChecks);
   const browserStorage = await page.evaluate(() => JSON.stringify({
