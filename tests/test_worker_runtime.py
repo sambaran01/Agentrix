@@ -344,6 +344,59 @@ def test_worker_surfaces_heartbeat_lease_loss_before_clean_shutdown() -> None:
         asyncio.run(worker.run_async())
 
 
+def test_worker_reports_sanitized_claim_rejection_code() -> None:
+    import pytest
+
+    from agentrix.worker.errors import WorkerProtocolError
+
+    worker_id = UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19b6")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content) if request.content else None
+        if request.url.path == "/v1/workers/register":
+            return httpx.Response(
+                200,
+                json={
+                    "protocol_version": "worker-protocol/v1",
+                    "worker_id": str(worker_id),
+                    "instance_id": payload["instance_id"],
+                    "registration_generation": 1,
+                    "heartbeat_interval_ms": 1000,
+                    "lease_duration_ms": 30_000,
+                    "server_time": "2026-10-24T10:00:00Z",
+                    "lease_expires_at": "2026-10-24T10:00:30Z",
+                    "status": "REGISTERED",
+                },
+            )
+        if request.url.path.endswith("/tasks/claim"):
+            return httpx.Response(
+                409,
+                json={
+                    "error": {
+                        "code": "inference_recovery_required",
+                        "message": "blocked",
+                    }
+                },
+            )
+        if request.url.path.endswith("/heartbeat"):
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected request path: {request.url.path}")
+
+    worker = Worker(
+        registry=WorkerRegistry(),
+        config=WorkerConfig(
+            coordinator_url="http://127.0.0.1:8080",
+            auth_token="a" * 48,
+            worker_id=worker_id,
+        ),
+        transport=httpx.MockTransport(handle),
+    )
+    with pytest.raises(
+        WorkerProtocolError, match="HTTP 409.*inference_recovery_required"
+    ):
+        asyncio.run(worker.run_async())
+
+
 def test_worker_reuses_heartbeat_sequence_after_lost_acknowledgement() -> None:
     worker_id = UUID("c0e5f34f-444f-4e85-b2b9-d31a433a19b5")
     worker_ref: list[Worker] = []

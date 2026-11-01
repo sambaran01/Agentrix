@@ -231,8 +231,26 @@ class Worker:
                             await self._register_with_retry(client)
                             continue
                         if error.status_code < 500:
+                            code = error.code
+                            if (
+                                not code
+                                or len(code) > 64
+                                or any(
+                                    not (
+                                        char.isascii()
+                                        and (
+                                            char.islower()
+                                            or char.isdigit()
+                                            or char == "_"
+                                        )
+                                    )
+                                    for char in code
+                                )
+                            ):
+                                code = "coordinator_error"
                             raise WorkerProtocolError(
-                                "coordinator rejected worker claim"
+                                "coordinator rejected worker claim "
+                                f"(HTTP {error.status_code}, code={code})"
                             ) from None
                         await self._wait_or_stop(self._backoff(retry_round))
                         retry_round += 1
