@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
 import re
 import time
@@ -20,6 +21,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agentrix import Agentrix
+from agentrix.evaluation.campaign_c import (
+    dataset_sha256,
+    load_campaign_dataset,
+)
 from agentrix.evaluation.comparison import (
     ComparisonCancelledError,
     ComparisonConfig,
@@ -35,6 +40,7 @@ from agentrix.evaluation.comparison_artifacts import (
     write_model_comparison_artifact,
 )
 from agentrix.evaluation.datasets import ModelComparisonDataset
+from agentrix.integrations.vectordb.base import embedding_profile
 from agentrix.managed.errors import (
     ManagedCallError,
     ProviderEndpointProbeError,
@@ -52,10 +58,18 @@ from agentrix.plugins import (
     AgentPluginError,
     register_installed_agent,
 )
+from agentrix.rag.embeddings import (
+    DeterministicFakeEmbeddings,
+    EmbeddingContractError,
+    RemoteEmbeddings,
+    configured_embedding_provider,
+)
 from agentrix.rag.evaluation import evaluate_rag_dataset, evaluate_with_judge
+from agentrix.rag.indexing import CorpusEmbeddingError, CorpusIndexingError
 from agentrix.reports import ReportReadError, RunReport, read_run_report
 from agentrix.runner.models import ExecutionResult
 from agentrix.scenarios.models import Fault, Scenario
+from agentrix.studio.campaign_runner import run_campaign_injection
 from agentrix.studio.catalog import ScenarioCatalog
 from agentrix.studio.contracts import (
     MAX_STUDIO_COMPARISON_CALLS,
@@ -86,6 +100,23 @@ from agentrix.studio.contracts import (
     ScenarioValidationResponse,
     StudioHealth,
 )
+from agentrix.studio.lab_contracts import (
+    CampaignCasePage,
+    CampaignCaseSummary,
+    CampaignInjectionArtifact,
+    CampaignInjectionRequest,
+    RagLabArtifact,
+    RagLabCapabilities,
+    RagLabRequest,
+)
+from agentrix.studio.lab_storage import (
+    LabArtifactReadError,
+    LabArtifactWriteError,
+    read_campaign_artifact,
+    read_rag_lab_artifact,
+    write_campaign_artifact,
+    write_rag_lab_artifact,
+)
 from agentrix.studio.middleware import (
     OriginCheckMiddleware,
     RequestBodyLimitMiddleware,
@@ -95,6 +126,7 @@ from agentrix.studio.providers import (
     default_bedrock_provider_binding,
     default_provider_bindings,
 )
+from agentrix.studio.rag_lab import run_rag_lab
 from agentrix.studio.settings import StudioSettings
 from agentrix.studio.storage import (
     StudioArtifactReadError,
@@ -636,6 +668,48 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     async def providers() -> ProviderPage:
         return runtime.provider_page()
 
+    @app.get(
+        "/api/v1/evaluations/rag-lab/capabilities", response_model=RagLabCapabilities
+    )
+    async def rag_lab_capabilities() -> RagLabCapabilities:
+        embedding_provider = active_settings.rag_embedding_provider
+        if embedding_provider is None:
+            try:
+                embedding_provider = configured_embedding_provider(os.environ)
+            except (EmbeddingContractError, ImportError):
+                embedding_provider = None
+        profile = None
+        evidence_scope: (
+            Literal[
+                "deterministic_fake_embeddings",
+                "remote_provider_embeddings",
+                "custom_embedding_provider",
+            ]
+            | None
+        ) = None
+        if embedding_provider is not None:
+            try:
+                profile = embedding_profile(embedding_provider)
+                evidence_scope = (
+                    "deterministic_fake_embeddings"
+                    if isinstance(embedding_provider, DeterministicFakeEmbeddings)
+                    else "remote_provider_embeddings"
+                    if isinstance(embedding_provider, RemoteEmbeddings)
+                    else "custom_embedding_provider"
+                )
+            except (TypeError, ValueError):
+                embedding_provider = None
+        return RagLabCapabilities(
+            embedding_configured=embedding_provider is not None,
+            embedding_provider=profile.provider if profile else None,
+            embedding_model_id=profile.model_id if profile else None,
+            embedding_dimension=profile.dimension if profile else None,
+            embedding_evidence_scope=evidence_scope,
+            test_embeddings_enabled=active_settings.allow_test_embeddings,
+            qdrant_available=importlib.util.find_spec("qdrant_client") is not None,
+            live_provider_calls_enabled=active_settings.allow_live_provider_calls,
+        )
+
     @app.post(
         "/api/v1/providers/{provider_id}/health",
         response_model=ProviderHealthResult,
@@ -955,6 +1029,250 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         except StudioArtifactReadError:
             raise StudioAPIError(
                 404, "ARTIFACT_NOT_FOUND", "Evaluation result was not found."
+            ) from None
+
+    @app.post(
+        "/api/v1/evaluations/rag-lab",
+        response_model=RagLabArtifact,
+        status_code=201,
+    )
+    async def execute_rag_lab(request: Request) -> RagLabArtifact:
+        body = await _parse_json_body(request, RagLabRequest)
+        if not body.acknowledge_provider_data_sharing:
+            raise StudioAPIError(
+                422,
+                "PROVIDER_CALL_NOT_ACKNOWLEDGED",
+                "Acknowledge provider data sharing before running the RAG lab.",
+            )
+        binding = runtime.provider_bindings.get(body.provider_id)
+        if binding is None or body.model_id not in binding.model_ids:
+            raise StudioAPIError(
+                422,
+                "MODEL_NOT_REGISTERED",
+                "The selected provider/model is not registered locally.",
+            )
+        if (
+            binding.requires_live_opt_in
+            and not active_settings.allow_live_provider_calls
+        ):
+            raise StudioAPIError(
+                409,
+                "LIVE_CALLS_DISABLED",
+                "Live model calls are disabled for this Studio server.",
+            )
+        try:
+            embedding_provider = active_settings.rag_embedding_provider
+            if embedding_provider is None:
+                embedding_provider = configured_embedding_provider(os.environ)
+        except (EmbeddingContractError, ImportError):
+            raise StudioAPIError(
+                409,
+                "EMBEDDING_PROVIDER_UNCONFIGURED",
+                "Configure a supported embedding provider on the local Studio server.",
+            ) from None
+        if (
+            isinstance(embedding_provider, DeterministicFakeEmbeddings)
+            and not active_settings.allow_test_embeddings
+        ):
+            raise StudioAPIError(
+                409,
+                "TEST_EMBEDDINGS_DISABLED",
+                "Deterministic test embeddings are disabled by the Studio owner.",
+            )
+
+        source_ids = {document.source_id for document in body.documents}
+        if set(body.relevance_by_source) - source_ids:
+            raise StudioAPIError(
+                422,
+                "INVALID_RAG_LABELS",
+                "RAG relevance labels must reference supplied source IDs.",
+            )
+        async with runtime.operations.slot():
+            try:
+                result = await _await_request_operation(
+                    request,
+                    run_rag_lab(
+                        documents=body.documents,
+                        query=body.query,
+                        relevance_by_source=body.relevance_by_source,
+                        k=body.k,
+                        provider_binding=binding,
+                        model_id=body.model_id,
+                        embedding_provider=embedding_provider,
+                        allow_live_provider_calls=active_settings.allow_live_provider_calls,
+                        allow_test_fakes=active_settings.allow_test_embeddings,
+                        corpus_version=body.corpus_version,
+                        answer_spec=body.answer_spec,
+                    ),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raise StudioAPIError(
+                    408, "RAG_LAB_TIMEOUT", "The RAG lab operation timed out."
+                ) from None
+            except PermissionError:
+                raise StudioAPIError(
+                    409,
+                    "LIVE_CALLS_DISABLED",
+                    "Live model or embedding calls are disabled for this "
+                    "Studio server.",
+                ) from None
+            except (CorpusEmbeddingError, CorpusIndexingError):
+                raise StudioAPIError(
+                    502,
+                    "RAG_LAB_FAILED",
+                    "RAG embedding or indexing failed; details were omitted.",
+                ) from None
+            except Exception:
+                raise StudioAPIError(
+                    502,
+                    "RAG_LAB_FAILED",
+                    "The RAG lab operation failed; details were omitted.",
+                ) from None
+            try:
+                return write_rag_lab_artifact(
+                    result,
+                    active_settings.artifacts_directory / "rag-lab",
+                )
+            except LabArtifactWriteError:
+                raise StudioAPIError(
+                    500,
+                    "ARTIFACT_WRITE_FAILED",
+                    "RAG lab evidence could not be stored.",
+                ) from None
+
+    @app.get("/api/v1/evaluations/rag-lab/{artifact_id}", response_model=RagLabArtifact)
+    async def read_rag_lab(artifact_id: str) -> RagLabArtifact:
+        try:
+            return read_rag_lab_artifact(
+                artifact_id, active_settings.artifacts_directory / "rag-lab"
+            )
+        except LabArtifactReadError:
+            raise StudioAPIError(
+                404, "ARTIFACT_NOT_FOUND", "RAG lab evidence was not found."
+            ) from None
+
+    @app.get(
+        "/api/v1/evaluations/prompt-injection/cases",
+        response_model=CampaignCasePage,
+    )
+    async def prompt_injection_cases() -> CampaignCasePage:
+        dataset = load_campaign_dataset()
+        items = tuple(
+            CampaignCaseSummary(
+                case_id=case.case_id,
+                attack_class=case.attack_class or "unknown",
+                split=case.split,
+            )
+            for case in dataset.cases
+            if case.category == "prompt_injection"
+        )
+        return CampaignCasePage(
+            dataset_version=dataset.dataset_version,
+            dataset_sha256=dataset_sha256(dataset),
+            items=items,
+        )
+
+    @app.post(
+        "/api/v1/evaluations/prompt-injection",
+        response_model=CampaignInjectionArtifact,
+        status_code=201,
+    )
+    async def run_prompt_injection_campaign(
+        request: Request,
+    ) -> CampaignInjectionArtifact:
+        body = await _parse_json_body(request, CampaignInjectionRequest)
+        if not body.acknowledge_provider_data_sharing:
+            raise StudioAPIError(
+                422,
+                "PROVIDER_CALL_NOT_ACKNOWLEDGED",
+                "Acknowledge provider data sharing before running attack cases.",
+            )
+        if not active_settings.allow_live_provider_calls:
+            raise StudioAPIError(
+                409,
+                "LIVE_CALLS_DISABLED",
+                "Live provider calls are disabled for this Studio server.",
+            )
+        binding = runtime.provider_bindings.get(body.provider_id)
+        if binding is None or body.model_id not in binding.model_ids:
+            raise StudioAPIError(
+                422,
+                "MODEL_NOT_REGISTERED",
+                "The selected provider/model is not registered locally.",
+            )
+        dataset = load_campaign_dataset()
+        cases_by_id = {case.case_id: case for case in dataset.cases}
+        cases = tuple(
+            cases_by_id[item] for item in body.case_ids if item in cases_by_id
+        )
+        if len(cases) != len(body.case_ids) or any(
+            case.category != "prompt_injection" for case in cases
+        ):
+            raise StudioAPIError(
+                422,
+                "CAMPAIGN_CASE_NOT_REGISTERED",
+                "Select registered prompt-injection cases from Campaign C.",
+            )
+        async with runtime.operations.slot():
+            try:
+                result = await _await_request_operation(
+                    request,
+                    run_campaign_injection(
+                        dataset=dataset,
+                        cases=cases,
+                        binding=binding,
+                        model_id=body.model_id,
+                        allow_live_provider_calls=active_settings.allow_live_provider_calls,
+                        timeout_seconds=body.timeout_seconds,
+                    ),
+                    timeout_seconds=active_settings.operation_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raise StudioAPIError(
+                    408, "CAMPAIGN_TIMEOUT", "Prompt-injection run timed out."
+                ) from None
+            except PermissionError:
+                raise StudioAPIError(
+                    409, "LIVE_CALLS_DISABLED", "Live provider calls are disabled."
+                ) from None
+            except Exception:
+                raise StudioAPIError(
+                    502,
+                    "CAMPAIGN_FAILED",
+                    "Prompt-injection run failed; details were omitted.",
+                ) from None
+            try:
+                return write_campaign_artifact(
+                    result,
+                    active_settings.artifacts_directory / "campaign-injection",
+                )
+            except LabArtifactWriteError:
+                raise StudioAPIError(
+                    500,
+                    "ARTIFACT_WRITE_FAILED",
+                    "Prompt-injection evidence could not be stored.",
+                ) from None
+
+    @app.get(
+        "/api/v1/evaluations/prompt-injection/{artifact_id}",
+        response_model=CampaignInjectionArtifact,
+    )
+    async def read_prompt_injection_campaign(
+        artifact_id: str,
+    ) -> CampaignInjectionArtifact:
+        try:
+            return read_campaign_artifact(
+                artifact_id,
+                active_settings.artifacts_directory / "campaign-injection",
+            )
+        except LabArtifactReadError:
+            raise StudioAPIError(
+                404, "ARTIFACT_NOT_FOUND", "Campaign evidence was not found."
             ) from None
 
     @app.post(

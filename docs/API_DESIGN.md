@@ -920,3 +920,25 @@ trace inspection routes. No aggregate route returns raw workflow input/output.
 | `GET /v1/console/health` | Coordinator, PostgreSQL, pgvector, Redis, Rust-worker and Python-worker statuses. Redis failure reports polling fallback when PostgreSQL remains available. |
 | `GET /v1/console/workflows?window_seconds=86400&as_of=...&status=FAILED&sort=completed_at_desc&limit=25&offset=0` | Bounded page and status/window filters, stable created/completed timestamp sorting, count and run IDs. Includes persisted start/duration and latest worker attribution when available. |
 | `GET /v1/console/attention?window_seconds=86400&limit=10` | Bounded persisted attention items with evidence kind/ID and a deep-link target. Unsupported or unavailable evidence is not replaced with a synthetic alert. |
+
+## Local Studio LLM labs
+
+The optional loopback-only Python Studio owns these additive simulation and
+evaluation routes; Rust durable execution remains authoritative for workflows.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/v1/evaluations/rag-lab/capabilities` | Read trusted server embedding/provider availability; does not probe providers. |
+| `POST /api/v1/evaluations/rag-lab` | Bounded corpus → retrieval → answer → deterministic checks. Requires a registered provider/model and explicit data-sharing acknowledgement. |
+| `GET /api/v1/evaluations/rag-lab/{artifact_id}` | Read persisted value-minimized RAG evidence. |
+| `GET /api/v1/evaluations/prompt-injection/cases` | Return registered Campaign C IDs and metadata only; attack payloads stay server-side. |
+| `POST /api/v1/evaluations/prompt-injection` | Run 1–15 registered cases, max two concurrent calls, bounded timeout; requires server live-call opt-in and explicit acknowledgement. |
+| `GET /api/v1/evaluations/prompt-injection/{artifact_id}` | Read persisted scan evidence containing hashes, indicators, usage, and durations. |
+
+Request body, model registry, document/chunk, concurrency, operation-timeout,
+and artifact-size bounds are enforced by the Studio service. New artifacts do not
+include raw model answers or source text. A prompt-injection “no indicator
+observed” status is a result of a narrow deterministic scan and does not
+establish model resistance. Provider credentials never appear in browser
+requests. These local Studio routes are not a multi-tenant API contract; see
+`docs/LLM_CAPABILITIES_ACCEPTANCE.md` for evidence scope and setup.

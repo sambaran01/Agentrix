@@ -109,6 +109,7 @@ const CONSOLE_NAVIGATION: NavigationEntry[] = [
     },
   },
   { label: "Simulation Lab", to: "/simulation", icon: FlaskConical, active: (path) => path === "/simulation" },
+  { label: "LLM Engineering", to: "/llm-lab", icon: Cpu, active: (path) => path.startsWith("/llm-lab") },
   { label: "Traces", to: "/traces", icon: Activity, active: (path, search) => {
     const tab = new URLSearchParams(search).get("tab");
     return path === "/traces" || (/^\/workflows\/[^/]+$/.test(path) && (tab === "trace" || tab === "traces"));

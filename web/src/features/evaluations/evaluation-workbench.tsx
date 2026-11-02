@@ -463,8 +463,8 @@ function providerModels(items: StudioProviderSummary[]) {
   return items.flatMap((provider) => provider.model_ids.map((modelId) => ({ provider, modelId, key: JSON.stringify([provider.provider_id, modelId]) })));
 }
 
-export function EvaluationWorkbench() {
-  const [mode, setMode] = useState<WorkbenchMode>("rag");
+export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: WorkbenchMode }) {
+  const [mode, setMode] = useState<WorkbenchMode>(initialMode);
   const [ragJson, setRagJson] = useState("");
   const [comparisonJson, setComparisonJson] = useState("");
   const [ragError, setRagError] = useState<string | null>(null);

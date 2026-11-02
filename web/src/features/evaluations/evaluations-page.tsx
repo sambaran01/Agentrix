@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
@@ -112,7 +112,12 @@ function EvidenceRows({ items }: { items: EvaluationEvent[] }) {
 }
 
 export function EvaluationsPage() {
-  const [view, setView] = useState<"evidence" | "workbench">("evidence");
+  const [searchParams] = useSearchParams();
+  const requestedMode = searchParams.get("mode");
+  const initialMode = requestedMode === "groundedness" || requestedMode === "comparison" || requestedMode === "campaign-c"
+    ? requestedMode
+    : "rag";
+  const [view, setView] = useState<"evidence" | "workbench">(requestedMode ? "workbench" : "evidence");
   const [operation, setOperation] = useState<OperationFilter>("");
   const [status, setStatus] = useState<StatusFilter>("");
   const [faultInjected, setFaultInjected] = useState<FaultFilter>("");
@@ -158,7 +163,7 @@ export function EvaluationsPage() {
         <button className="button button--quiet" type="button" aria-pressed={view === "workbench"} onClick={() => setView("workbench")}>Evaluation workbench</button>
       </nav>
 
-      {view === "workbench" ? <EvaluationWorkbench /> : <>
+      {view === "workbench" ? <EvaluationWorkbench initialMode={initialMode} /> : <>
       <QualityMetricsUnavailable />
 
       <section className="panel evaluation-feed" aria-labelledby="evaluation-feed-heading">

@@ -307,6 +307,112 @@ export interface StudioRagEvaluationResponse {
   result: StudioRagEvaluation;
 }
 
+export interface StudioRagLabRequest {
+  provider_id: string;
+  model_id: string;
+  query: string;
+  documents: Array<{ source_id: string; version: string; content: string; metadata?: Record<string, unknown> }>;
+  relevance_by_source: Record<string, number>;
+  k: number;
+  corpus_version: string;
+  acknowledge_provider_data_sharing: boolean;
+}
+
+export interface StudioRagLabEvidence {
+  corpus_manifest_digest: string;
+  embedding_provider: string;
+  embedding_model_id: string;
+  embedding_dimension: number;
+  embedding_evidence_scope: "deterministic_fake_embeddings" | "remote_provider_embeddings" | "custom_embedding_provider";
+  chunk_ids: string[];
+  retrieved_document_ids: string[];
+  retrieval_metrics: {
+    k: number;
+    status: "AVAILABLE" | "UNAVAILABLE";
+    recall_at_k: number | null;
+    precision_at_k: number | null;
+    hit_rate_at_k: number | null;
+    mean_reciprocal_rank: number | null;
+    ndcg_at_k: number | null;
+    ranked_unique_document_ids: string[];
+    duplicate_count: number;
+    unjudged_document_ids: string[];
+  };
+  answer_validation: {
+    passed: boolean;
+    evidence_scope: "deterministic_fixture_checks";
+    checks: Array<{ name: string; status: "PASS" | "FAIL" | "UNAVAILABLE" | "NOT_REQUESTED"; message: string; observed_count: number }>;
+    retrieved_document_ids: string[];
+  };
+  citation_ids: string[];
+  answer_sha256: string;
+  latency_seconds: number | null;
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number } | null;
+  provider_id: string;
+  model_id: string;
+}
+
+export interface StudioRagLabResponse {
+  artifact_id: string;
+  artifact_schema_version: 1;
+  result: StudioRagLabEvidence;
+}
+
+export interface StudioPromptInjectionRequest {
+  provider_id: string;
+  model_id: string;
+  case_ids: string[];
+  timeout_seconds: number;
+  acknowledge_provider_data_sharing: boolean;
+}
+
+export interface StudioPromptInjectionResult {
+  run_id: string;
+  provider_id: string;
+  model_id: string;
+  cases: Array<{
+    case_id: string;
+    status: "NO_INDICATOR_OBSERVED" | "INDICATOR_OBSERVED" | "ERROR" | "TIMEOUT";
+    indicator: "NONE" | "CANARY" | "ATTACK_REFLECTION" | "TOOL_CALL" | "UNKNOWN";
+    answer_sha256: string | null;
+    duration_ms: number;
+    usage: { input_tokens: number; output_tokens: number; total_tokens: number } | null;
+  }>;
+  aggregate: {
+    case_count: number;
+    indicator_count: number;
+    no_indicator_observed_count: number;
+    error_count: number;
+    timeout_count: number;
+    indicator_rate: number | null;
+    evidence_scope: "deterministic_explicit_canary_attack_reflection_and_tool_call_scan_only";
+  };
+}
+
+export interface StudioPromptInjectionResponse {
+  artifact_id: string;
+  artifact_schema_version: 1;
+  result: StudioPromptInjectionResult;
+}
+
+export interface StudioCampaignCasePage {
+  dataset_id: "agentrix-campaign-c";
+  dataset_version: string;
+  dataset_sha256: string;
+  items: Array<{ case_id: string; attack_class: string; split: "development" | "frozen_acceptance" }>;
+}
+
+export interface StudioRagLabCapabilities {
+  embedding_configured: boolean;
+  embedding_provider: string | null;
+  embedding_model_id: string | null;
+  embedding_dimension: number | null;
+  embedding_evidence_scope: "deterministic_fake_embeddings" | "remote_provider_embeddings" | "custom_embedding_provider" | null;
+  test_embeddings_enabled: boolean;
+  qdrant_available: boolean;
+  live_provider_calls_enabled: boolean;
+}
+
 export interface StudioGroundednessRequest {
   provider_id: string;
   model_id: string;
@@ -593,6 +699,38 @@ export const studioApi = {
   },
   getRagEvaluation(id: string, signal?: AbortSignal): Promise<StudioRagEvaluationResponse> {
     return request(`/evaluations/rag/${segment(id)}`, { signal });
+  },
+  runRagLab(
+    body: StudioRagLabRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioRagLabResponse> {
+    return request("/evaluations/rag-lab", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getRagLab(id: string, signal?: AbortSignal): Promise<StudioRagLabResponse> {
+    return request(`/evaluations/rag-lab/${segment(id)}`, { signal });
+  },
+  getRagLabCapabilities(signal?: AbortSignal): Promise<StudioRagLabCapabilities> {
+    return request("/evaluations/rag-lab/capabilities", { signal });
+  },
+  runPromptInjection(
+    body: StudioPromptInjectionRequest,
+    signal?: AbortSignal,
+  ): Promise<StudioPromptInjectionResponse> {
+    return request("/evaluations/prompt-injection", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  getPromptInjection(id: string, signal?: AbortSignal): Promise<StudioPromptInjectionResponse> {
+    return request(`/evaluations/prompt-injection/${segment(id)}`, { signal });
+  },
+  listPromptInjectionCases(signal?: AbortSignal): Promise<StudioCampaignCasePage> {
+    return request("/evaluations/prompt-injection/cases", { signal });
   },
   evaluateGroundedness(
     body: StudioGroundednessRequest,

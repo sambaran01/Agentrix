@@ -66,7 +66,10 @@ def studio_serve(
         bool,
         typer.Option(
             "--allow-live-provider-calls",
-            help="Explicitly permit configured provider calls from Studio comparisons.",
+            help=(
+                "Explicitly permit configured provider calls from Studio "
+                "evaluation, comparison, judge, RAG, and injection workflows."
+            ),
         ),
     ] = False,
 ) -> None:

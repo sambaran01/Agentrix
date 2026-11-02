@@ -10,6 +10,7 @@ import { systemRoutes } from "@/features/system/routes";
 import { traceModule } from "@/features/traces/routes";
 import { workflowNavigation, workflowRoutes } from "@/features/workflows/routes";
 import { workerRoutes } from "@/features/workers/routes";
+import { llmLabRoutes } from "@/features/llm-lab/routes";
 
 const workflowModule: ConsoleRouteModule = {
   id: "workflows",
@@ -39,6 +40,7 @@ export const appRouteModules: readonly ConsoleRouteModule[] = [
   workerRoutes,
   traceModule,
   evaluationRoutes,
+  llmLabRoutes,
   providersRoutes,
   replayComparisonRoutes,
   systemRoutes,

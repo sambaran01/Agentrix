@@ -541,6 +541,28 @@ values or fingerprint bytes. No schema-aware redaction contract currently
 exists for handler payloads. The local operator must review the trusted
 workflow definition/source separately, and the approval UI alone may not convey
 the business meaning of the operation's full input.
+
+## Studio LLM lab execution
+
+RAG and prompt-injection lab endpoints accept structured data only. They cannot
+select arbitrary import paths, provider URLs, shell commands, or executable
+paths. Model identifiers must resolve through the server-owned Studio provider
+registry. The API applies the configured request-size, operation concurrency,
+timeout, corpus/case, and artifact-size bounds. Prompt-injection cases are
+selected by fixed server-side IDs; listing cases does not reveal attack payloads.
+The RAG lab creates a unique temporary in-memory Qdrant collection and closes it
+after retrieval. It stores hashes, IDs, declared embedding provenance, and
+deterministic checks; it omits raw source and generated-answer text. The
+injection runner stores an answer hash and narrow scan result, not the answer.
+
+These controls reduce accidental exposure; they do not provide OS isolation for
+trusted Python code or constrain a configured provider's retention. Sending a
+RAG query/documents or attack cases to a real provider requires an explicit
+browser acknowledgement and applicable local server opt-in; no call occurs just
+by opening the UI. The injection scanner only detects explicit canary disclosure,
+verbatim attack reflection, or returned tool-call output. `NO_INDICATOR_OBSERVED`
+does not prove guardrail compliance, policy enforcement, or jailbreak
+resistance. See `docs/LLM_CAPABILITIES_ACCEPTANCE.md` for full boundaries.
 ## Operational dashboard data provenance
 
 The console renders allowlisted aggregate fields and links to persisted run

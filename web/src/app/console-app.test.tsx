@@ -34,6 +34,9 @@ describe("console route registry", () => {
       "/workers/:workerId",
       "/traces",
       "/evaluations",
+      "/llm-lab",
+      "/llm-lab/rag",
+      "/llm-lab/prompt-injection",
       "/providers",
       "/replays/compare",
       "/system",
@@ -52,6 +55,11 @@ describe("console route registry", () => {
     expect(navigation).toContainEqual({
       label: "Simulation Lab",
       to: "/simulation",
+      section: "Testing",
+    });
+    expect(navigation).toContainEqual({
+      label: "LLM Engineering",
+      to: "/llm-lab",
       section: "Testing",
     });
   });

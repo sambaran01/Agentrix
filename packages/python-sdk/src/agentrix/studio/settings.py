@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agentrix.rag.embeddings import EmbeddingProvider
 from agentrix.studio.providers import StudioProviderBinding
 
 DEFAULT_ALLOWED_ORIGINS = (
@@ -36,6 +37,8 @@ class StudioSettings:
     max_concurrent_operations: int = 2
     operation_timeout_seconds: float = 60.0
     allow_live_provider_calls: bool = False
+    rag_embedding_provider: EmbeddingProvider | None = None
+    allow_test_embeddings: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -88,6 +91,15 @@ class StudioSettings:
             raise ValueError("operation timeout must be from 0.1 through 300 seconds")
         if type(self.allow_live_provider_calls) is not bool:
             raise ValueError("allow_live_provider_calls must be a boolean")
+        if type(self.allow_test_embeddings) is not bool:
+            raise ValueError("allow_test_embeddings must be a boolean")
+        if self.rag_embedding_provider is not None and any(
+            not callable(getattr(self.rag_embedding_provider, name, None))
+            for name in ("embed_query", "embed_documents")
+        ):
+            raise ValueError(
+                "rag_embedding_provider must implement the embedding protocol"
+            )
 
 
 def validate_loopback_host(host: str) -> str:

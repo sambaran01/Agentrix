@@ -17,6 +17,17 @@ and owner publication decisions remain open. This is not a stable-v1 release cla
 
 AI engineers, applied ML engineers, backend developers, and infrastructure teams building agents that use LLMs, tools, RAG, APIs, and long-running workflows.
 
+## LLM engineering in Studio
+
+The local Studio links durable agent execution, provider-backed model
+comparison, deterministic RAG scoring, an explicitly acknowledged groundedness
+judge, simulation/recovery evidence, and the bounded RAG and prompt-injection
+labs. Provider calls are always explicit; credentials stay in trusted server
+configuration. Synthetic fixtures do not establish live model quality, and a
+prompt-injection scan with no detected indicator is not a security guarantee.
+See [LLM capability acceptance and limitations](docs/LLM_CAPABILITIES_ACCEPTANCE.md)
+for Studio routes, local setup, provider boundaries, and verification evidence.
+
 ## Why it exists
 
 A demo agent may succeed under ideal conditions but duplicate a payment after a timeout, act on bad retrieval results, lose progress on restart, or regress after a prompt change. Agentrix makes those cases testable with **explicit tool-effect semantics**, deterministic simulated state, and inspectable run artifacts.
