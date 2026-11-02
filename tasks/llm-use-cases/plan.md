@@ -6,6 +6,9 @@ Make the seven requested LLM engineering workflows discoverable and runnable in 
 ## Audit baseline
 Existing code provides provider adapters and Models & Providers; durable workflow authoring; registered scenario runs; deterministic RAG scoring; explicit groundedness judging; bounded multi-provider comparison; strict local replay; and durable recovery inspection. Gaps are integration and evidence completeness: RAG scoring accepts supplied rankings rather than executing one corpus-to-answer journey; Campaign C UI imports reports rather than executing cases; groundedness uses a fixed rubric; the failure matrix is split across simulation and durable recovery pages; prompt-injection resistance is not established by fixture scoring.
 
+## Follow-up audit (2026-11-02)
+The persistent development frontend and Rust coordinator are present, but the Studio API process on 8766 is an older launcher: `/api/v1/health` returns 200 while `/api/v1/evaluations/rag-lab/capabilities` returns 404. A new loopback-only launcher is under focused test. The existing RAG lab, prompt-injection campaign, groundedness judge, and comparison endpoints use bounded local artifacts; this is persistent local evidence, not owner-scoped PostgreSQL evaluation storage. The existing RAG lab uses bounded submitted document content and a temporary local index; it does not yet implement a persisted pgvector document-ingestion product. Existing workflow authoring, BYOK, worker dispatch, replay, and M11 recovery remain coordinator-backed and must be verified separately from Studio lab artifacts.
+
 ## Architecture decisions
 1. Python remains the SDK/Studio simulation and evaluation executor; Rust/PostgreSQL remain authoritative for durable workflows.
 2. Extend existing contracts and artifacts. New routes are additive, strict, bounded, loopback-only, and use registered targets.
@@ -36,6 +39,13 @@ Primary owns contract integration, docs, final acceptance, and Git. Backend agen
 5. Run deterministic, process, and browser acceptance.
 6. Run language, frontend, security, and packaging checks.
 7. Update acceptance docs and commit verified slices; push after final local validation.
+
+## Follow-up acceptance tasks
+1. Replace only the verified stale Studio API process with the tested loopback launcher; verify current provider registration metadata without exposing credentials and keep inference user-triggered.
+2. Add a truthful failure/recovery matrix view over existing scenario, workflow, attempt, and recovery evidence; never synthesize missing provider/worker events.
+3. Run the existing loopback-provider workflow through the persistent coordinator, then strict offline replay, and verify the fixture request counter does not increase on replay.
+4. Close remaining automated gaps that fit the established local artifact model (bounded artifact history, configurable/repeatable judge rubric only if the SDK contract supports it, evaluation export/history); do not add a second workflow database.
+5. Exercise the actual browser against persistent services and document each feature as implementation, deterministic verification, or live-provider verification separately.
 
 ## Security and acceptance gates
 - Reject arbitrary Python, shell, import paths, provider URLs, and worker credentials from browser input.

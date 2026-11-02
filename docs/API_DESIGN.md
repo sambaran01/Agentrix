@@ -877,7 +877,7 @@ Policy-bearing workflow creation extends the existing `POST /v1/workflows` JSON 
 }
 ```
 
-A policy-bearing create requires the local operator bearer credential; a legacy no-policy create retains its existing behavior. The Python durable client accepts `DurableWorkflowPolicy` and a separately configured `operator_credential`; worker authentication remains separate. The coordinator stores the validated snapshot in PostgreSQL.
+Workflow creation through the coordinator's operator route requires the local operator authority, whether or not the workflow includes a policy. The browser uses the short-lived HttpOnly operator session and CSRF protection; the Python durable client can use its separately configured `operator_credential`. Worker authentication remains separate. The coordinator stores the validated policy snapshot in PostgreSQL.
 
 The implemented operator routes are all authenticated with the currently configured local operator credential and return `Cache-Control: no-store`:
 
@@ -928,6 +928,7 @@ evaluation routes; Rust durable execution remains authoritative for workflows.
 
 | Route | Purpose |
 |---|---|
+| `GET /api/v1/evaluations/history?kind=...&limit=...&offset=...` | Bounded metadata-only index of supported local artifacts. It does not return prompts, answers, documents, or credentials and is not owner-scoped PostgreSQL dataset history. |
 | `GET /api/v1/evaluations/rag-lab/capabilities` | Read trusted server embedding/provider availability; does not probe providers. |
 | `POST /api/v1/evaluations/rag-lab` | Bounded corpus → retrieval → answer → deterministic checks. Requires a registered provider/model and explicit data-sharing acknowledgement. |
 | `GET /api/v1/evaluations/rag-lab/{artifact_id}` | Read persisted value-minimized RAG evidence. |

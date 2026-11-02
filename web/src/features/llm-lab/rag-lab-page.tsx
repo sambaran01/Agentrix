@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 
 import { ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
@@ -31,6 +32,7 @@ function metricsText(value: number | null): string {
 }
 
 export function RagLabPage() {
+  const [searchParams] = useSearchParams();
   const providers = useQuery({
     queryKey: ["studio-providers"],
     queryFn: ({ signal }) => studioApi.listProviders(signal),
@@ -46,7 +48,7 @@ export function RagLabPage() {
   const [documentsJson, setDocumentsJson] = useState(DEFAULT_DOCUMENTS);
   const [relevanceJson, setRelevanceJson] = useState('{"returns-guide": 3}');
   const [acknowledged, setAcknowledged] = useState(false);
-  const [artifactId, setArtifactId] = useState("");
+  const [artifactId, setArtifactId] = useState(searchParams.get("artifact_id") ?? "");
   const [result, setResult] = useState<StudioRagLabResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

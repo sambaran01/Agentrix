@@ -163,7 +163,7 @@ export function EvaluationsPage() {
         <button className="button button--quiet" type="button" aria-pressed={view === "workbench"} onClick={() => setView("workbench")}>Evaluation workbench</button>
       </nav>
 
-      {view === "workbench" ? <EvaluationWorkbench initialMode={initialMode} /> : <>
+      {view === "workbench" ? <EvaluationWorkbench initialMode={initialMode} initialArtifactId={searchParams.get("artifact_id") ?? ""} /> : <>
       <QualityMetricsUnavailable />
 
       <section className="panel evaluation-feed" aria-labelledby="evaluation-feed-heading">

@@ -463,7 +463,10 @@ function providerModels(items: StudioProviderSummary[]) {
   return items.flatMap((provider) => provider.model_ids.map((modelId) => ({ provider, modelId, key: JSON.stringify([provider.provider_id, modelId]) })));
 }
 
-export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: WorkbenchMode }) {
+export function EvaluationWorkbench({
+  initialMode = "rag",
+  initialArtifactId = "",
+}: { initialMode?: WorkbenchMode; initialArtifactId?: string }) {
   const [mode, setMode] = useState<WorkbenchMode>(initialMode);
   const [ragJson, setRagJson] = useState("");
   const [comparisonJson, setComparisonJson] = useState("");
@@ -477,6 +480,8 @@ export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: Wor
   const [comparisonSubmitting, setComparisonSubmitting] = useState(false);
   const [groundednessSubmitting, setGroundednessSubmitting] = useState(false);
   const [groundednessArtifactLoading, setGroundednessArtifactLoading] = useState(false);
+  const [ragArtifactLoading, setRagArtifactLoading] = useState(false);
+  const [comparisonArtifactLoading, setComparisonArtifactLoading] = useState(false);
   const [groundednessTargetKey, setGroundednessTargetKey] = useState("");
   const [groundednessAcknowledged, setGroundednessAcknowledged] = useState(false);
   const [groundedDatasetId, setGroundedDatasetId] = useState("");
@@ -485,7 +490,9 @@ export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: Wor
   const [groundedQuery, setGroundedQuery] = useState("");
   const [groundedAnswer, setGroundedAnswer] = useState("");
   const [groundedEvidenceJson, setGroundedEvidenceJson] = useState("");
-  const [groundedArtifactId, setGroundedArtifactId] = useState("");
+  const [ragArtifactId, setRagArtifactId] = useState(initialArtifactId);
+  const [comparisonArtifactId, setComparisonArtifactId] = useState(initialArtifactId);
+  const [groundedArtifactId, setGroundedArtifactId] = useState(initialArtifactId);
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [trials, setTrials] = useState(1);
   const [baseSeed, setBaseSeed] = useState(0);
@@ -565,6 +572,42 @@ export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: Wor
       setComparisonError(error instanceof Error ? `${error.message}. The local Studio API did not return a comparison artifact.` : "The local Studio API did not return a comparison artifact.");
     } finally {
       setComparisonSubmitting(false);
+    }
+  }
+
+  async function loadRagArtifact(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRagError(null);
+    setRagResult(null);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ragArtifactId)) {
+      setRagError("Enter a valid RAG evaluation artifact UUID.");
+      return;
+    }
+    setRagArtifactLoading(true);
+    try {
+      setRagResult(await studioApi.getRagEvaluation(ragArtifactId));
+    } catch (error) {
+      setRagError(error instanceof Error ? `${error.message}. No saved RAG evaluation artifact was returned.` : "No saved RAG evaluation artifact was returned.");
+    } finally {
+      setRagArtifactLoading(false);
+    }
+  }
+
+  async function loadComparisonArtifact(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setComparisonError(null);
+    setComparisonResult(null);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(comparisonArtifactId)) {
+      setComparisonError("Enter a valid model comparison artifact UUID.");
+      return;
+    }
+    setComparisonArtifactLoading(true);
+    try {
+      setComparisonResult(await studioApi.getComparison(comparisonArtifactId));
+    } catch (error) {
+      setComparisonError(error instanceof Error ? `${error.message}. No saved comparison artifact was returned.` : "No saved comparison artifact was returned.");
+    } finally {
+      setComparisonArtifactLoading(false);
     }
   }
 
@@ -675,6 +718,17 @@ export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: Wor
               <p className="evaluation-help">Up to 100 samples and 512 KiB. Relevance grades are integers from 0 to 5. This endpoint evaluates deterministic supplied evidence; use the separate groundedness judge mode for a provider-based assessment.</p>
               {ragError ? <p className="evaluation-form-error" role="alert">{ragError}</p> : null}
               <button className="button button--primary" type="submit" disabled={ragSubmitting}>{ragSubmitting ? "Evaluating supplied evidence…" : "Evaluate supplied RAG evidence"}</button>
+            </form>
+          </div>
+        </section>
+        <section className="panel" aria-labelledby="rag-artifact-load-heading">
+          <div className="panel-body evaluation-form-body">
+            <h3 id="rag-artifact-load-heading">Load a saved RAG evaluation</h3>
+            <p>Loading a saved artifact reads local persisted evaluation evidence and makes no provider call.</p>
+            <form className="groundedness-load-form" onSubmit={(event) => void loadRagArtifact(event)}>
+              <label htmlFor="rag-evaluation-artifact-id">Artifact ID</label>
+              <input id="rag-evaluation-artifact-id" value={ragArtifactId} maxLength={36} onChange={(event) => setRagArtifactId(event.target.value)} placeholder="UUID" />
+              <button className="button button--quiet" type="submit" disabled={ragArtifactLoading}>{ragArtifactLoading ? "Loading artifact…" : "Load RAG artifact"}</button>
             </form>
           </div>
         </section>
@@ -790,6 +844,17 @@ export function EvaluationWorkbench({ initialMode = "rag" }: { initialMode?: Wor
               <p className="evaluation-help">Requests are limited to 100 provider calls per run. Seed is recorded for reproducibility; a provider may not honor it.</p>
               {comparisonError ? <p className="evaluation-form-error" role="alert">{comparisonError}</p> : null}
               <button className="button button--primary" type="submit" disabled={!providerCallsEnabled || providersQuery.isPending || providersQuery.isError || comparisonSubmitting}>{comparisonSubmitting ? "Running bounded comparison…" : "Run bounded comparison"}</button>
+            </form>
+          </div>
+        </section>
+        <section className="panel" aria-labelledby="comparison-artifact-load-heading">
+          <div className="panel-body evaluation-form-body">
+            <h3 id="comparison-artifact-load-heading">Load a saved model comparison</h3>
+            <p>Loading an artifact reads local persisted comparison evidence and makes no provider call.</p>
+            <form className="groundedness-load-form" onSubmit={(event) => void loadComparisonArtifact(event)}>
+              <label htmlFor="comparison-artifact-id">Artifact ID</label>
+              <input id="comparison-artifact-id" value={comparisonArtifactId} maxLength={36} onChange={(event) => setComparisonArtifactId(event.target.value)} placeholder="UUID" />
+              <button className="button button--quiet" type="submit" disabled={comparisonArtifactLoading}>{comparisonArtifactLoading ? "Loading artifact…" : "Load comparison artifact"}</button>
             </form>
           </div>
         </section>

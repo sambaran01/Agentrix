@@ -1,5 +1,10 @@
 # LLM Engineering Capabilities — Local Acceptance
 
+> Historical snapshot. Its process, test, and service observations describe the
+> earlier run and are not current. The 2026-11-02 continuation, including the
+> persistent local API/browser evidence and remaining gaps, is recorded in
+> [LLM Engineering Full Acceptance](LLM_ENGINEERING_FULL_ACCEPTANCE.md).
+
 ## Scope and evidence boundary
 
 This report integrates Agentrix's existing provider, durable-workflow, evaluation,

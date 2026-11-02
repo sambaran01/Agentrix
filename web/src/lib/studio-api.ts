@@ -229,6 +229,31 @@ export interface StudioHealth {
   provider_count: number;
 }
 
+export type EvaluationArtifactKind =
+  | "rag_evaluation"
+  | "groundedness"
+  | "rag_lab"
+  | "prompt_injection"
+  | "model_comparison";
+
+export interface EvaluationArtifactHistoryItem {
+  kind: EvaluationArtifactKind;
+  artifact_id: string;
+  schema_version: 1;
+  status: string;
+  observed_file_mtime: string;
+}
+
+export interface EvaluationArtifactHistoryPage {
+  items: EvaluationArtifactHistoryItem[];
+  limit: number;
+  offset: number;
+  next_offset: number;
+  has_more: boolean;
+  invalid_count: number;
+  scan_truncated: boolean;
+}
+
 export interface StudioRagEvaluationRequest {
   dataset_id: string;
   dataset_version: string;
@@ -659,6 +684,15 @@ export const studioApi = {
   },
   listProviders(signal?: AbortSignal): Promise<StudioProviderPage> {
     return request("/providers", { signal });
+  },
+  listEvaluationHistory(
+    query: { kind?: EvaluationArtifactKind; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<EvaluationArtifactHistoryPage> {
+    return request(
+      `/evaluations/history${queryString({ kind: query.kind, limit: query.limit, offset: query.offset })}`,
+      { signal },
+    );
   },
   checkProviderHealth(providerId: string, signal?: AbortSignal): Promise<StudioProviderHealth> {
     return request(`/providers/${segment(providerId)}/health`, { method: "POST", signal });

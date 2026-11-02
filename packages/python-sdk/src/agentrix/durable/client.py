@@ -181,7 +181,7 @@ class AsyncDurableClient:
             "/v1/workflows",
             payload=request.model_dump(mode="json"),
             mutation="create",
-            operator_auth=policy is not None,
+            operator_auth=policy is not None or self._operator_credential is not None,
         )
         return _parse_model(response, DurableWorkflow)
 

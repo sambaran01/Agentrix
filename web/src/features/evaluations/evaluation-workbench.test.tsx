@@ -10,9 +10,11 @@ vi.mock("@/lib/studio-api", () => ({
   studioApi: {
     listProviders: vi.fn(),
     evaluateRag: vi.fn(),
+    getRagEvaluation: vi.fn(),
     evaluateGroundedness: vi.fn(),
     getGroundedness: vi.fn(),
     compare: vi.fn(),
+    getComparison: vi.fn(),
   },
 }));
 
@@ -193,9 +195,9 @@ const groundedEvidence = JSON.stringify([
   { document_id: "policy-1", content: "The return window is thirty days.", metadata: { version: "published" } },
 ]);
 
-function renderWorkbench() {
+function renderWorkbench(initialMode: "rag" | "groundedness" | "comparison" | "campaign-c" = "rag", initialArtifactId = "") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  return render(<QueryClientProvider client={client}><EvaluationWorkbench /></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><EvaluationWorkbench initialMode={initialMode} initialArtifactId={initialArtifactId} /></QueryClientProvider>);
 }
 
 describe("evaluation workbench", () => {
@@ -229,6 +231,30 @@ describe("evaluation workbench", () => {
       k: 3,
       samples: [{ query_id: "q-1", ranked_document_ids: ["doc-1", "doc-2"], relevance: { "doc-1": 3 }, retrieval_latency_ms: 18 }],
     });
+  });
+
+  it("loads a persisted RAG evaluation from a history link without rerunning evaluation", async () => {
+    vi.mocked(studioApi.getRagEvaluation).mockResolvedValue(ragResponse);
+    renderWorkbench("rag", ragResponse.artifact_id);
+
+    expect(screen.getByLabelText("Artifact ID")).toHaveValue(ragResponse.artifact_id);
+    fireEvent.click(screen.getByRole("button", { name: "Load RAG artifact" }));
+
+    expect(await screen.findByText("rag-dataset-v1")).toBeInTheDocument();
+    expect(studioApi.getRagEvaluation).toHaveBeenCalledWith(ragResponse.artifact_id);
+    expect(studioApi.evaluateRag).not.toHaveBeenCalled();
+  });
+
+  it("loads a persisted model comparison from a history link without provider calls", async () => {
+    vi.mocked(studioApi.getComparison).mockResolvedValue(comparisonResponse);
+    renderWorkbench("comparison", comparisonResponse.artifact_id);
+
+    expect(screen.getByLabelText("Artifact ID")).toHaveValue(comparisonResponse.artifact_id);
+    fireEvent.click(screen.getByRole("button", { name: "Load comparison artifact" }));
+
+    expect(await screen.findByText("Returned model comparison")).toBeInTheDocument();
+    expect(studioApi.getComparison).toHaveBeenCalledWith(comparisonResponse.artifact_id);
+    expect(studioApi.compare).not.toHaveBeenCalled();
   });
 
   it("restricts model choices to the provider registry and gates comparisons without server opt-in", async () => {

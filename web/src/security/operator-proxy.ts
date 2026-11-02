@@ -10,6 +10,9 @@ const OPERATOR_API_ROUTES = [
   { method: "GET", pattern: new RegExp(`^/v1/approvals/${UUID}$`, "i") },
   { method: "GET", pattern: new RegExp(`^/v1/approvals/${UUID}/history$`, "i") },
   { method: "POST", pattern: new RegExp(`^/v1/approvals/${UUID}/(?:approve|reject)$`, "i") },
+  { method: "GET", pattern: /^\/v1\/inference-attempts\/ambiguous$/ },
+  { method: "GET", pattern: new RegExp(`^/v1/inference-attempts/${UUID}/recovery$`, "i") },
+  { method: "POST", pattern: new RegExp(`^/v1/inference-attempts/${UUID}/recovery$`, "i") },
   // Workflow creation and effect resolution authenticate conditionally in the
   // coordinator for policy-bearing workflows; the proxy never adds credentials.
   { method: "POST", pattern: /^\/v1\/workflows$/ },

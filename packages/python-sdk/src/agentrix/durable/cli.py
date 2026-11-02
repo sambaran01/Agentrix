@@ -55,6 +55,7 @@ def durable_callback(
     context.ensure_object(dict)
     context.obj["coordinator_url"] = coordinator_url
     context.obj["worker_auth_token"] = os.environ.get("AGENTRIX_WORKER_AUTH_TOKEN")
+    context.obj["operator_credential"] = os.environ.get("AGENTRIX_OPERATOR_CREDENTIAL")
 
 
 @durable_app.command()
@@ -342,9 +343,19 @@ def _run(
     options = cast(dict[str, str | None], context.obj)
     base_url = options["coordinator_url"]
     worker_auth_token = options.get("worker_auth_token")
+    operator_credential = options.get("operator_credential")
     assert base_url is not None
     try:
-        result = asyncio.run(_call(base_url, method, args, kwargs, worker_auth_token))
+        result = asyncio.run(
+            _call(
+                base_url,
+                method,
+                args,
+                kwargs,
+                worker_auth_token,
+                operator_credential,
+            )
+        )
     except DurableError as error:
         typer.echo(f"Durable workflow request failed: {error}", err=True)
         raise typer.Exit(code=2) from None
@@ -368,12 +379,23 @@ async def _call(
     args: tuple[object, ...],
     kwargs: dict[str, object],
     worker_auth_token: str | None = None,
+    operator_credential: str | None = None,
 ) -> object:
     from agentrix.durable import AsyncDurableClient
 
-    if method in {"list_workers", "get_worker"}:
+    if worker_auth_token is not None and operator_credential is not None:
+        client_context = AsyncDurableClient(
+            base_url,
+            worker_auth_token=worker_auth_token,
+            operator_credential=operator_credential,
+        )
+    elif worker_auth_token is not None:
         client_context = AsyncDurableClient(
             base_url, worker_auth_token=worker_auth_token
+        )
+    elif operator_credential is not None:
+        client_context = AsyncDurableClient(
+            base_url, operator_credential=operator_credential
         )
     else:
         client_context = AsyncDurableClient(base_url)

@@ -41,6 +41,7 @@ impl ChildProcess {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn registration_persisted_but_ack_lost_retries_same_generation() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -75,6 +76,7 @@ async fn registration_persisted_but_ack_lost_retries_same_generation() {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn assigned_claim_response_loss_leaves_unstarted_attempt_then_reclaims_with_new_fence() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -93,7 +95,8 @@ async fn assigned_claim_response_loss_leaves_unstarted_attempt_then_reclaims_wit
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &proxy.url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 100).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 100).await;
     wait_for_workflow_status(&client, &coordinator_url, &workflow_id, "COMPLETED").await;
 
     let attempts = attempts_for_workflow(&client, &coordinator_url, &workflow_id).await;
@@ -119,6 +122,7 @@ async fn assigned_claim_response_loss_leaves_unstarted_attempt_then_reclaims_wit
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn lease_renewal_interruption_abandons_attempt_and_fences_recovery() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -137,7 +141,8 @@ async fn lease_renewal_interruption_abandons_attempt_and_fences_recovery() {
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &proxy.url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 3_000).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 3_000).await;
     wait_for_workflow_status(&client, &coordinator_url, &workflow_id, "COMPLETED").await;
 
     let attempts = attempts_for_workflow(&client, &coordinator_url, &workflow_id).await;
@@ -162,6 +167,7 @@ async fn lease_renewal_interruption_abandons_attempt_and_fences_recovery() {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn result_commit_ack_loss_retries_to_one_receipt_and_one_completion_event() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -180,7 +186,8 @@ async fn result_commit_ack_loss_retries_to_one_receipt_and_one_completion_event(
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &proxy.url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 100).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 100).await;
     wait_for_workflow_status(&client, &coordinator_url, &workflow_id, "COMPLETED").await;
 
     let attempts = attempts_for_workflow(&client, &coordinator_url, &workflow_id).await;
@@ -209,6 +216,7 @@ async fn result_commit_ack_loss_retries_to_one_receipt_and_one_completion_event(
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn diagnostic_upload_loss_does_not_change_completed_result() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -227,7 +235,8 @@ async fn diagnostic_upload_loss_does_not_change_completed_result() {
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &proxy.url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 100).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 100).await;
     wait_for_workflow_status(&client, &coordinator_url, &workflow_id, "COMPLETED").await;
 
     wait_for_proxy_count(&proxy, |counts| counts.diagnostic_upload_failures >= 1).await;
@@ -254,6 +263,7 @@ async fn diagnostic_upload_loss_does_not_change_completed_result() {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn worker_termination_during_in_flight_lease_renewal_reclaims_attempt() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -272,7 +282,8 @@ async fn worker_termination_during_in_flight_lease_renewal_reclaims_attempt() {
     let worker_a = WorkerId::new();
     let mut worker_a_process = spawn_worker(worker_a, &proxy.url);
     wait_for_worker(&client, &coordinator_url, worker_a).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 8_000).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 8_000).await;
     let first_attempt = wait_for_started_attempt(&client, &coordinator_url, &workflow_id).await;
     assert_eq!(first_attempt["worker_id"], worker_a.to_string());
     proxy.wait_for_task_heartbeat().await;
@@ -304,6 +315,7 @@ async fn worker_termination_during_in_flight_lease_renewal_reclaims_attempt() {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn coordinator_restart_with_active_claim_preserves_recoverable_attempt() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let coordinator_address = reserve_address();
     let coordinator_url = format!("http://{coordinator_address}");
@@ -314,7 +326,8 @@ async fn coordinator_restart_with_active_claim_preserves_recoverable_attempt() {
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &coordinator_url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 3_000).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 3_000).await;
     let running_attempt = wait_for_started_attempt(&client, &coordinator_url, &workflow_id).await;
     assert_eq!(running_attempt["status"], "RUNNING");
 
@@ -358,6 +371,7 @@ async fn coordinator_restart_with_active_claim_preserves_recoverable_attempt() {
 #[ignore = "real process fault injection; run serially with an isolated PostgreSQL database"]
 async fn terminating_coordinator_postgres_sessions_during_active_claim_allows_reconnect() {
     let database = support::TestDatabase::migrated().await;
+    let _operator_token = database.provision_test_operator().await;
     let application_name = format!("agentrix-m46-{}", Uuid::new_v4().simple());
     let database_url = database.connection_url();
     let coordinator_database_url = format!("{database_url}&application_name={application_name}");
@@ -370,7 +384,8 @@ async fn terminating_coordinator_postgres_sessions_during_active_claim_allows_re
     let worker_id = WorkerId::new();
     let mut worker = spawn_worker(worker_id, &coordinator_url);
     wait_for_worker(&client, &coordinator_url, worker_id).await;
-    let workflow_id = create_delayed_workflow(&client, &coordinator_url, 3_000).await;
+    let workflow_id =
+        create_delayed_workflow(&client, &coordinator_url, &_operator_token, 3_000).await;
     let _ = wait_for_started_attempt(&client, &coordinator_url, &workflow_id).await;
 
     let terminated = terminate_sessions(&database_url, &application_name).await;
@@ -537,9 +552,15 @@ async fn wait_for_worker(client: &Client, base_url: &str, worker_id: WorkerId) -
     .expect("worker registers and becomes active")
 }
 
-async fn create_delayed_workflow(client: &Client, base_url: &str, duration_ms: u64) -> String {
+async fn create_delayed_workflow(
+    client: &Client,
+    base_url: &str,
+    operator_token: &str,
+    duration_ms: u64,
+) -> String {
     let response = client
         .post(format!("{base_url}/v1/workflows"))
+        .bearer_auth(operator_token)
         .json(&json!({
             "name": format!("process-fault-{}", Uuid::new_v4()),
             "input": {},

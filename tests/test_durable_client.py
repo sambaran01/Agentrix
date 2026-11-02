@@ -237,7 +237,7 @@ def test_client_submits_explicit_graph_roots_and_edges_and_reads_them() -> None:
     assert seen[1].url.path == f"/v1/workflows/{WORKFLOW_ID}/graph"
 
 
-def test_operator_credential_is_used_only_for_policy_workflow_submission() -> None:
+def test_configured_operator_credential_is_used_for_all_workflow_submissions() -> None:
     operator_credential = "agx_op_v1_" + "a" * 64
     worker_auth_token = "worker-token-" + "w" * 48
     seen: list[httpx.Request] = []
@@ -279,7 +279,7 @@ def test_operator_credential_is_used_only_for_policy_workflow_submission() -> No
             await client.list_workers()
 
     asyncio.run(run())
-    assert seen[0].headers.get("authorization") is None
+    assert seen[0].headers["authorization"] == f"Bearer {operator_credential}"
     assert "policy" not in json.loads(seen[0].content)
     assert seen[1].headers["authorization"] == f"Bearer {operator_credential}"
     protected_payload = json.loads(seen[1].content)

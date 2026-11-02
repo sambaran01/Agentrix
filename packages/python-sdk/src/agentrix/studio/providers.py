@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypedDict
+from urllib.parse import urlsplit
 
 from agentrix.managed.providers import ProviderCapabilities, provider_capabilities
 
@@ -283,7 +285,87 @@ def default_provider_bindings() -> tuple[StudioProviderBinding, ...]:
     bedrock_binding = default_bedrock_provider_binding()
     if bedrock_binding.model_ids:
         bindings.append(bedrock_binding)
+    local_fixture_binding = _local_fixture_provider_binding()
+    if local_fixture_binding is not None:
+        bindings.append(local_fixture_binding)
     return tuple(bindings)
+
+
+def _local_fixture_provider_binding() -> StudioProviderBinding | None:
+    names = (
+        "AGENTRIX_TEST_PROVIDER_BASE_URL",
+        "AGENTRIX_TEST_PROVIDER_KEY",
+        "AGENTRIX_TEST_MODEL_ID",
+    )
+    values = tuple(os.environ.get(name) for name in names)
+    if not any(values):
+        return None
+    if any(not value for value in values):
+        raise ValueError(
+            "loopback test provider URL, key, and model must be configured together"
+        )
+    endpoint, api_key, model_id = values
+    if endpoint is None or api_key is None or model_id is None:
+        raise ValueError("loopback test provider configuration is incomplete")
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname
+        port = parsed.port
+        is_loopback_ip = host is not None and ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        is_loopback_ip = False
+        parsed = urlsplit("")
+        port = None
+    if (
+        not is_loopback_ip
+        or parsed.scheme != "http"
+        or port is None
+        or parsed.path != "/v1"
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("loopback test provider URL must be a loopback /v1 endpoint")
+    if (
+        not api_key.strip()
+        or len(api_key) > 4096
+        or not model_id.strip()
+        or len(model_id) > 256
+        or any(ord(character) < 32 for character in model_id)
+        or api_key in model_id
+    ):
+        raise ValueError("loopback test provider key or model is invalid")
+    try:
+        from openai import AsyncOpenAI
+
+        from agentrix.managed.providers import OpenAIProvider
+    except ImportError:
+        raise ValueError(
+            "loopback test provider requires the optional OpenAI client"
+        ) from None
+    client = AsyncOpenAI(
+        api_key=api_key,
+        base_url=endpoint,
+        timeout=30.0,
+        max_retries=0,
+    )
+    provider = OpenAIProvider(
+        api_key_env=names[1],
+        timeout_seconds=30.0,
+        max_retries=0,
+        client=client,
+    )
+    return StudioProviderBinding(
+        provider_id="local-fixture",
+        provider=provider,
+        model_ids=(model_id,),
+        capabilities=OpenAIProvider.capabilities,
+        adapter="openai-compatible-loopback",
+        secret_configured=True,
+        requires_live_opt_in=True,
+        supports_seed=True,
+    )
 
 
 def default_bedrock_provider_binding() -> StudioProviderBinding:

@@ -124,3 +124,46 @@ After a coordinator restart, verify readiness and PostgreSQL identity before res
 ## Historical services
 
 The native PL/pgSQL loader failure remains unresolved. It was bypassed only by using the separate, known-good PostgreSQL container; no DLL, global PATH, service account, ACL, Windows PostgreSQL service, or historical database was modified. See the acceptance report for the exact loader evidence and remaining security/release gates.
+
+## Local Studio API and frontend
+
+The LLM labs use the loopback Python Studio API and same-origin Vite proxy. These
+services are separate from the Rust coordinator; durable workflow state remains
+in PostgreSQL through the coordinator. The Studio API stores bounded lab
+artifacts under `.agentrix/studio` and does not make provider calls at startup.
+
+In a dedicated PowerShell terminal, load only the private fixture/provider
+configuration when using the local OpenAI-compatible test server, then start
+the current API:
+
+```powershell
+Import-PrivateEnvironment '.\target\agentrix-dev\m11-provider.env'
+$env:AGENTRIX_CONSOLE_COORDINATOR_URL = 'http://127.0.0.1:8081'
+$env:AGENTRIX_STUDIO_ALLOW_LIVE_PROVIDER_CALLS = 'true'
+uv run python scripts/dev/run_studio_api.py
+```
+
+The `true` setting permits an explicitly submitted Studio operation to call its
+registered provider. Keep the local fixture on loopback and never set this for
+an external provider without intentionally authorizing the call and its cost.
+The browser cannot supply a provider URL, credential, shell command, or worker
+token.
+
+In another terminal, start Vite with explicit loopback targets:
+
+```powershell
+$env:AGENTRIX_CONSOLE_COORDINATOR_URL = 'http://127.0.0.1:8081'
+$env:AGENTRIX_CONSOLE_STUDIO_URL = 'http://127.0.0.1:8766'
+npm run dev -- --host 127.0.0.1 --strictPort --port 5174
+```
+
+Open `http://127.0.0.1:5174`. Provider management uses the local operator
+credential to create a short-lived HttpOnly session; the credential is not
+stored in browser storage. Protected reads use that session. If recovery
+evidence reports an expired session, unlock again from **Models & Providers**.
+Do not disable authentication. Verify `/api/v1/health`,
+`/api/v1/evaluations/rag-lab/capabilities`, coordinator readiness, and worker
+registration before manual execution. To stop services, stop only the
+task-created Studio API and Vite terminals with Ctrl+C; use the identity and
+shutdown guidance above for the coordinator and worker. Do not reset or recreate
+the development database or Redis container.

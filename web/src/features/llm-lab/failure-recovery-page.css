@@ -1,0 +1,30 @@
+.failure-matrix-page { display:grid; gap:14px; min-width:0; }
+.failure-matrix-scope { padding:11px 14px; border-color:rgb(245 158 11 / 24%); background:rgb(245 158 11 / 5%); }
+.failure-matrix-scope p { margin:0; color:#c5ced6; font-size:11px; line-height:1.55; }
+.failure-matrix-scope strong { margin-right:7px; color:#eab965; }
+.failure-matrix-table-wrap { overflow-x:auto; }
+.failure-matrix-table { width:100%; border-collapse:collapse; text-align:left; }
+.failure-matrix-table thead { height:34px; color:var(--muted); font-size:10px; }
+.failure-matrix-table th,.failure-matrix-table td { padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:top; }
+.failure-matrix-table thead th { font-weight:520; white-space:nowrap; }
+.failure-matrix-table tbody th { color:var(--ink); font-size:11px; font-weight:560; }
+.failure-matrix-table tbody td { color:#c5ced6; font-size:10px; line-height:1.5; }
+.failure-matrix-table tbody tr:last-child th,.failure-matrix-table tbody tr:last-child td { border-bottom:0; }
+.failure-matrix-table tbody td a { display:block; width:max-content; max-width:100%; margin-top:4px; color:var(--accent); text-decoration:none; }
+.failure-matrix-table tbody td a:hover { text-decoration:underline; }
+.failure-matrix-note { margin:4px 0 0; color:var(--muted); font-size:10px; }
+.failure-matrix-attempts__body { padding:0 0 8px; }
+.failure-matrix-attempts__body .state-panel { margin:8px 12px; }
+.failure-matrix-table--attempts { min-width:850px; }
+.failure-matrix-table--attempts tbody td:first-child strong,.failure-matrix-table--attempts tbody td:first-child small,.failure-matrix-table--attempts tbody td:first-child code { display:block; }
+.failure-matrix-table--attempts tbody td:first-child small { margin-top:3px; color:var(--muted); }
+.failure-matrix-table--attempts tbody td:first-child code { margin-top:4px; color:var(--muted-dim); font-size:9px; }
+.failure-matrix-attempt-links { min-width:175px; }
+.failure-matrix-attempt-links .button { min-height:28px; margin-top:5px; padding:4px 8px; font-size:10px; }
+.failure-matrix-inline { margin:8px 0; color:var(--muted); }
+.failure-matrix-audit { display:grid; gap:6px; margin:8px 0 0; padding:0; list-style:none; }
+.failure-matrix-audit li { display:grid; grid-template-columns:1fr auto; gap:2px 10px; padding:7px; border:1px solid var(--border); border-radius:6px; background:var(--surface); }
+.failure-matrix-audit strong { color:var(--ink); font-size:10px; }
+.failure-matrix-audit span,.failure-matrix-audit time { color:var(--muted); font-size:9px; }
+.failure-matrix-audit time { grid-column:1/-1; }
+@media(max-width:700px) { .failure-matrix-page { gap:10px; }.failure-matrix-table:not(.failure-matrix-table--attempts) { min-width:620px; }.failure-matrix-scope { padding:10px; } }

@@ -6,11 +6,13 @@ import asyncio
 import importlib.util
 import os
 import re
+import stat
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, cast
 
 from fastapi import FastAPI, Query, Request
@@ -21,6 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agentrix import Agentrix
+from agentrix.artifacts import contains_symlink_component, is_canonical_artifact_id
 from agentrix.evaluation.campaign_c import (
     dataset_sha256,
     load_campaign_dataset,
@@ -105,6 +108,9 @@ from agentrix.studio.lab_contracts import (
     CampaignCaseSummary,
     CampaignInjectionArtifact,
     CampaignInjectionRequest,
+    EvaluationArtifactHistoryItem,
+    EvaluationArtifactHistoryPage,
+    EvaluationArtifactKind,
     RagLabArtifact,
     RagLabCapabilities,
     RagLabRequest,
@@ -139,6 +145,14 @@ from agentrix.studio.storage import (
 
 _SCENARIO_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _MAX_STUDIO_RUN_CALLS = 32
+_MAX_EVALUATION_ARTIFACT_SCAN = 1_000
+_EVALUATION_ARTIFACTS: dict[EvaluationArtifactKind, tuple[str, str]] = {
+    "rag_evaluation": ("evaluations", "evaluation.json"),
+    "groundedness": ("evaluations/groundedness", "groundedness.json"),
+    "rag_lab": ("rag-lab", "rag_lab.json"),
+    "prompt_injection": ("campaign-injection", "campaign.json"),
+    "model_comparison": ("comparisons", "comparison.json"),
+}
 
 
 class StudioAPIError(Exception):
@@ -667,6 +681,57 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     @app.get("/api/v1/providers", response_model=ProviderPage)
     async def providers() -> ProviderPage:
         return runtime.provider_page()
+
+    @app.get(
+        "/api/v1/evaluations/history", response_model=EvaluationArtifactHistoryPage
+    )
+    async def evaluation_history(
+        kind: EvaluationArtifactKind | None = None,
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0, le=1_000_000),
+    ) -> EvaluationArtifactHistoryPage:
+        candidates, scan_truncated = _evaluation_artifact_candidates(
+            active_settings.artifacts_directory, kind
+        )
+        page_candidates = candidates[offset : offset + limit]
+        items: list[EvaluationArtifactHistoryItem] = []
+        invalid_count = 0
+        for item_kind, artifact_id, artifact_path, mtime in page_candidates:
+            try:
+                schema_version, status = _read_evaluation_artifact_metadata(
+                    item_kind, artifact_id, artifact_path
+                )
+            except (
+                ComparisonArtifactReadError,
+                LabArtifactReadError,
+                StudioArtifactReadError,
+            ):
+                invalid_count += 1
+                continue
+            try:
+                observed_file_mtime = datetime.fromtimestamp(mtime, UTC)
+            except (OSError, OverflowError, ValueError):
+                invalid_count += 1
+                continue
+            items.append(
+                EvaluationArtifactHistoryItem(
+                    kind=item_kind,
+                    artifact_id=artifact_id,
+                    schema_version=schema_version,
+                    status=status,
+                    observed_file_mtime=observed_file_mtime,
+                )
+            )
+        next_offset = offset + len(page_candidates)
+        return EvaluationArtifactHistoryPage(
+            items=tuple(items),
+            limit=limit,
+            offset=offset,
+            next_offset=next_offset,
+            has_more=next_offset < len(candidates),
+            invalid_count=invalid_count,
+            scan_truncated=scan_truncated,
+        )
 
     @app.get(
         "/api/v1/evaluations/rag-lab/capabilities", response_model=RagLabCapabilities
@@ -1530,6 +1595,109 @@ def _provider_check_error_code(
     if isinstance(error, TimeoutError):
         return "provider_timeout"
     return "provider_error"
+
+
+def _evaluation_artifact_candidates(
+    artifacts_directory: Path, kind: EvaluationArtifactKind | None
+) -> tuple[list[tuple[EvaluationArtifactKind, str, Path, float]], bool]:
+    candidates: list[tuple[EvaluationArtifactKind, str, Path, float]] = []
+    scan_truncated = False
+    for artifact_kind, (relative_directory, filename) in _EVALUATION_ARTIFACTS.items():
+        if kind is not None and artifact_kind != kind:
+            continue
+        root = artifacts_directory / relative_directory
+        if contains_symlink_component(root):
+            continue
+        try:
+            directories = iter(root.iterdir())
+        except OSError:
+            continue
+        scanned = 0
+        while scanned < _MAX_EVALUATION_ARTIFACT_SCAN:
+            try:
+                directory = next(directories)
+            except StopIteration:
+                break
+            except OSError:
+                scan_truncated = True
+                break
+            scanned += 1
+            artifact_id = directory.name
+            if not is_canonical_artifact_id(artifact_id):
+                continue
+            try:
+                directory_info = directory.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(directory_info.st_mode):
+                candidates.append(
+                    (
+                        artifact_kind,
+                        artifact_id,
+                        directory / filename,
+                        directory_info.st_mtime,
+                    )
+                )
+                continue
+            if not stat.S_ISDIR(directory_info.st_mode):
+                continue
+            artifact_path = directory / filename
+            try:
+                file_info = artifact_path.lstat()
+            except OSError:
+                continue
+            candidates.append(
+                (artifact_kind, artifact_id, artifact_path, file_info.st_mtime)
+            )
+        else:
+            try:
+                next(directories)
+            except StopIteration:
+                pass
+            except OSError:
+                scan_truncated = True
+            else:
+                scan_truncated = True
+    candidates.sort(key=lambda item: (-item[3], item[0], item[1]))
+    return candidates, scan_truncated
+
+
+def _read_evaluation_artifact_metadata(
+    kind: EvaluationArtifactKind, artifact_id: str, path: Path
+) -> tuple[Literal[1], str]:
+    if contains_symlink_component(path):
+        raise LabArtifactReadError("Artifact path is unsafe.")
+    if kind == "rag_evaluation":
+        rag_artifact = read_rag_evaluation_artifact(artifact_id, path.parent.parent)
+        return rag_artifact.artifact_schema_version, "RECORDED"
+    if kind == "groundedness":
+        judge_artifact = read_groundedness_artifact(artifact_id, path.parent.parent)
+        return judge_artifact.artifact_schema_version, judge_artifact.result.status
+    if kind == "rag_lab":
+        rag_lab_artifact = read_rag_lab_artifact(artifact_id, path.parent.parent)
+        return (
+            rag_lab_artifact.artifact_schema_version,
+            "PASS" if rag_lab_artifact.result.answer_validation.passed else "FAIL",
+        )
+    if kind == "prompt_injection":
+        campaign_artifact = read_campaign_artifact(artifact_id, path.parent.parent)
+        aggregate = campaign_artifact.result.aggregate
+        if aggregate.indicator_count:
+            status = "INDICATOR_OBSERVED"
+        elif aggregate.error_count == aggregate.case_count:
+            status = "ERROR"
+        elif aggregate.timeout_count == aggregate.case_count:
+            status = "TIMEOUT"
+        elif aggregate.error_count or aggregate.timeout_count:
+            status = "PARTIAL"
+        else:
+            status = "NO_INDICATOR_OBSERVED"
+        return campaign_artifact.artifact_schema_version, status
+    comparison_artifact = read_model_comparison_artifact(path)
+    return (
+        comparison_artifact.artifact_schema_version,
+        comparison_artifact.comparison.status,
+    )
 
 
 def _scenario_with_faults(

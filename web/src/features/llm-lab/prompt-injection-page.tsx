@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
 import { PageHeader } from "@/components/page-header";
@@ -22,6 +23,7 @@ function modelOptions(items: StudioProviderSummary[]) {
 }
 
 export function PromptInjectionPage() {
+  const [searchParams] = useSearchParams();
   const providers = useQuery({
     queryKey: ["studio-providers"],
     queryFn: ({ signal }) => studioApi.listProviders(signal),
@@ -35,7 +37,7 @@ export function PromptInjectionPage() {
   const [targetKey, setTargetKey] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [acknowledged, setAcknowledged] = useState(false);
-  const [artifactId, setArtifactId] = useState("");
+  const [artifactId, setArtifactId] = useState(searchParams.get("artifact_id") ?? "");
   const [result, setResult] = useState<StudioPromptInjectionResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

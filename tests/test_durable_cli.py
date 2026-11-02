@@ -55,6 +55,8 @@ def test_durable_help_is_separate_from_local_test_command() -> None:
 def test_submit_reads_json_and_uses_typed_client_without_serializing_callables(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    operator_credential = "agx_op_v1_" + "b" * 64
+    monkeypatch.setenv("AGENTRIX_OPERATOR_CREDENTIAL", operator_credential)
     request_file = tmp_path / "workflow.json"
     request_file.write_text(
         json.dumps(
@@ -75,8 +77,16 @@ def test_submit_reads_json_and_uses_typed_client_without_serializing_callables(
     captured: dict[str, Any] = {}
 
     class FakeClient:
-        def __init__(self, base_url: str) -> None:
+        def __init__(
+            self,
+            base_url: str,
+            *,
+            worker_auth_token: str | None = None,
+            operator_credential: str | None = None,
+        ) -> None:
             captured["base_url"] = base_url
+            captured["worker_auth_token"] = worker_auth_token
+            captured["operator_credential"] = operator_credential
 
         async def __aenter__(self) -> "FakeClient":
             return self
@@ -104,6 +114,7 @@ def test_submit_reads_json_and_uses_typed_client_without_serializing_callables(
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["id"] == WORKFLOW_ID
     assert captured["base_url"] == "http://127.0.0.1:9090"
+    assert captured["operator_credential"] == operator_credential
     submitted = captured["request"]
     assert submitted["name"] == "from-cli"
     assert submitted["steps"][0].handler_id == "json.identity"

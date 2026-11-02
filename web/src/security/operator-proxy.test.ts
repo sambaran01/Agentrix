@@ -21,6 +21,21 @@ describe("operator authorization proxy allowlist", () => {
         `/v1/workflows/${workflowId}/steps/${stepId}/resolve`,
       ),
     ).toBe(true);
+    expect(
+      shouldForwardOperatorAuthorization("GET", "/api/v1/inference-attempts/ambiguous"),
+    ).toBe(true);
+    expect(
+      shouldForwardOperatorAuthorization(
+        "GET",
+        `/api/v1/inference-attempts/${approvalId}/recovery`,
+      ),
+    ).toBe(true);
+    expect(
+      shouldForwardOperatorAuthorization(
+        "POST",
+        `/api/v1/inference-attempts/${approvalId}/recovery`,
+      ),
+    ).toBe(true);
   });
 
   it("strips operator credentials from ordinary and worker routes", () => {

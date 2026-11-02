@@ -205,7 +205,9 @@ def test_disposable_postgres_restart_recovers_active_python_workflow(
                 HandlerRetrySafety,
             )
 
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 workflow = await client.create_workflow(
                     name="m46-postgres-restart-during-handler",
                     steps=[
@@ -325,7 +327,9 @@ def test_disposable_postgres_restart_recovers_active_python_workflow(
             )
             from agentrix.durable.models import AttemptStatus, WorkflowStatus
 
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 deadline = time.monotonic() + 45
                 workflow = None
                 while time.monotonic() < deadline:
@@ -800,7 +804,9 @@ def test_distributed_langgraph_rag_fault_matrix(tmp_path: Path) -> None:
         )
 
         async def run_acceptance() -> None:
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 steps = [
                     DurableStepInput(
                         name=name,
@@ -1641,7 +1647,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             return process
 
         async def run_flows() -> tuple[UUID, UUID, UUID, UUID, UUID]:
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 retry = DurableRetryPolicy(handler_safety=HandlerRetrySafety.PURE)
                 mixed = await client.create_workflow(
                     name="m45-combined-mixed-language",
@@ -1969,7 +1977,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         async def verify_duplicate_result_is_authoritative_once() -> None:
             from agentrix.durable import AsyncDurableClient
 
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 events = await client.list_events(duplicate_attempt_workflow, limit=100)
                 step_completions = [
                     event
@@ -1997,7 +2007,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         from agentrix.durable import AsyncDurableClient
 
         async def crash_owner() -> tuple[object, int]:
-            async with AsyncDurableClient(server.base_url) as client:
+            async with AsyncDurableClient(
+                server.base_url, operator_credential=server.operator_credential
+            ) as client:
                 attempts = await client.list_attempts(crash_workflow_id, crash_step_id)
                 assert len(attempts) == 1
                 return attempts[0], int(attempts[0].attempt_number)
@@ -2024,7 +2036,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
             from agentrix.durable import AsyncDurableClient
 
             async with AsyncDurableClient(
-                server.base_url, worker_auth_token=token
+                server.base_url,
+                worker_auth_token=token,
+                operator_credential=server.operator_credential,
             ) as client:
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
@@ -2089,7 +2103,9 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
         # or bounded result submission.
         async def exercise_unreachable_collector() -> UUID:
             async with AsyncDurableClient(
-                server.base_url, worker_auth_token=token
+                server.base_url,
+                worker_auth_token=token,
+                operator_credential=server.operator_credential,
             ) as client:
                 workflow = await client.create_workflow(
                     name="m45-unreachable-otlp",
@@ -2242,8 +2258,20 @@ def test_m45_combined_multi_worker_acceptance(tmp_path: Path) -> None:
                 "SELECT row_to_json(spans)::text FROM workflow_diagnostic_spans spans"
             ).fetchall()
         assert all(secret_marker not in row[0] for row in diagnostics)
-        timeline = _run_durable_cli(server.base_url, "timeline", str(rag_id), "--json")
-        trace = _run_durable_cli(server.base_url, "trace", str(rag_id), "--json")
+        timeline = _run_durable_cli(
+            server.base_url,
+            "timeline",
+            str(rag_id),
+            "--json",
+            operator_credential=server.operator_credential,
+        )
+        trace = _run_durable_cli(
+            server.base_url,
+            "trace",
+            str(rag_id),
+            "--json",
+            operator_credential=server.operator_credential,
+        )
         assert secret_marker not in timeline
         assert secret_marker not in trace
         for log_path in [*worker_logs, server.log_path]:
@@ -2467,7 +2495,9 @@ def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
 
         async def run_durable_workflow() -> tuple[float, UUID, UUID]:
             async with AsyncDurableClient(
-                server.base_url, worker_auth_token=token
+                server.base_url,
+                worker_auth_token=token,
+                operator_credential=server.operator_credential,
             ) as client:
                 workflow = await client.create_workflow(
                     name="m45-otlp-failure-isolation",
@@ -2552,7 +2582,9 @@ def test_m45_otlp_failure_isolation(tmp_path: Path) -> None:
 
         async def confirm_shutdown_did_not_change_execution_state() -> None:
             async with AsyncDurableClient(
-                server.base_url, worker_auth_token=token
+                server.base_url,
+                worker_auth_token=token,
+                operator_credential=server.operator_credential,
             ) as client:
                 workflow = await client.get_workflow(workflow_id)
                 attempts = await client.list_attempts(workflow_id, step_id)
@@ -2592,7 +2624,9 @@ async def _exercise_remote_python_handler(server: _CoordinatorProcess) -> None:
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-worker-echo",
             input={"origin": "python-worker"},
@@ -2631,7 +2665,9 @@ async def _exercise_managed_langgraph_rag(server: _CoordinatorProcess) -> None:
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="managed-langgraph-rag",
             input={"query": "Can an unopened item be refunded?"},
@@ -2696,11 +2732,23 @@ async def _exercise_managed_langgraph_rag(server: _CoordinatorProcess) -> None:
         )
 
         timeline_payload = json.loads(
-            _run_durable_cli(server.base_url, "timeline", str(workflow.id), "--json")
+            _run_durable_cli(
+                server.base_url,
+                "timeline",
+                str(workflow.id),
+                "--json",
+                operator_credential=server.operator_credential,
+            )
         )
         assert timeline_payload["trace_id"] == workflow.id.hex
         trace_payload = json.loads(
-            _run_durable_cli(server.base_url, "trace", str(workflow.id), "--json")
+            _run_durable_cli(
+                server.base_url,
+                "trace",
+                str(workflow.id),
+                "--json",
+                operator_credential=server.operator_credential,
+            )
         )
         assert {span["operation"] for span in trace_payload["spans"]} >= {
             "attempt",
@@ -2710,11 +2758,23 @@ async def _exercise_managed_langgraph_rag(server: _CoordinatorProcess) -> None:
             "retrieval",
         }
         metrics_payload = json.loads(
-            _run_durable_cli(server.base_url, "metrics", str(workflow.id), "--json")
+            _run_durable_cli(
+                server.base_url,
+                "metrics",
+                str(workflow.id),
+                "--json",
+                operator_credential=server.operator_credential,
+            )
         )
         assert metrics_payload["metrics"]["model_count"] == 1
         explanation_payload = json.loads(
-            _run_durable_cli(server.base_url, "explain", str(workflow.id), "--json")
+            _run_durable_cli(
+                server.base_url,
+                "explain",
+                str(workflow.id),
+                "--json",
+                operator_credential=server.operator_credential,
+            )
         )
         assert explanation_payload["reason_code"] == "workflow_completed"
 
@@ -2732,7 +2792,9 @@ async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-rust-three-step",
             input={"origin": "python-sdk"},
@@ -2784,6 +2846,7 @@ async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
             "submit",
             str(workflow_file),
             "--json",
+            operator_credential=server.operator_credential,
         )
         cli_workflow_id = UUID(json.loads(cli_submission)["id"])
         cli_completed = await client.wait_for_workflow(
@@ -2796,6 +2859,7 @@ async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
                 "status",
                 str(cli_workflow_id),
                 "--json",
+                operator_credential=server.operator_credential,
             )
         )
         assert cli_status["status"] == "COMPLETED"
@@ -2805,6 +2869,7 @@ async def _exercise_acceptance(server: _CoordinatorProcess) -> None:
                 "results",
                 str(cli_workflow_id),
                 "--json",
+                operator_credential=server.operator_credential,
             )
         )
         assert cli_results[0]["output"] == {"value": 42}
@@ -2925,7 +2990,9 @@ async def _verify_state_after_restart(server: _CoordinatorProcess) -> None:
 
     workflow_id = getattr(server, "completed_workflow_id", None)
     assert isinstance(workflow_id, UUID)
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.get_workflow(workflow_id)
         assert workflow.status is WorkflowStatus.COMPLETED
         results = await client.list_results(workflow_id)
@@ -3056,7 +3123,9 @@ async def _exercise_remote_python_client(server: _CoordinatorProcess) -> None:
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.models import DurableStepInput, WorkflowStatus
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-to-remote-rust-three-step",
             input={"origin": "python-sdk"},
@@ -3102,7 +3171,9 @@ async def _submit_crash_recovery_workflow(
         HandlerRetrySafety,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-worker-crash-recovery",
             steps=[
@@ -3133,7 +3204,9 @@ async def _verify_crash_recovery(
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.models import AttemptStatus, WorkflowStatus
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.wait_for_workflow(
             workflow_id, timeout=40, poll_interval=0.1
         )
@@ -3161,7 +3234,9 @@ async def _verify_python_worker_after_coordinator_restart(
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-worker-after-coordinator-restart",
             steps=[
@@ -3196,7 +3271,9 @@ async def _submit_cancellable_graph_workflow(
         HandlerRetrySafety,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="cancel-running-langgraph-worker",
             steps=[
@@ -3237,7 +3314,9 @@ async def _cancel_cancellable_graph_workflow(
     from agentrix.durable import AsyncDurableClient
     from agentrix.durable.models import AttemptStatus, WorkflowStatus
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         cancelled = await client.cancel_workflow(workflow_id)
         assert cancelled.status is WorkflowStatus.CANCELLED
         first_attempts = await client.list_attempts(workflow_id, first_step_id)
@@ -3261,7 +3340,9 @@ async def _exercise_mixed_langgraph_workflow(
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="mixed-rust-python-langgraph",
             steps=[
@@ -3337,7 +3418,9 @@ async def _exercise_langchain_workflow(
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name="python-langchain-runnable",
             steps=[
@@ -3370,23 +3453,33 @@ async def _exercise_langchain_workflow(
         assert all(span.parent_span_id in span_ids for span in chain_spans)
 
 
-def _run_durable_cli(base_url: str, *arguments: str) -> str:
+def _run_durable_cli(
+    base_url: str,
+    *arguments: str,
+    operator_credential: str | None = None,
+) -> str:
     name = "agentrix.exe" if os.name == "nt" else "agentrix"
     executable = Path(sys.executable).with_name(name)
     if not executable.is_file():
         raise AssertionError("the installed Agentrix console script is unavailable")
+    environment = os.environ.copy()
+    if operator_credential is not None:
+        environment["AGENTRIX_OPERATOR_CREDENTIAL"] = operator_credential
     completed = subprocess.run(
         [str(executable), "durable", "--coordinator-url", base_url, *arguments],
         check=False,
         capture_output=True,
         text=True,
         timeout=15,
-        env=os.environ.copy(),
+        env=environment,
     )
     if completed.returncode != 0:
+        combined_output = f"{completed.stdout}{completed.stderr}"
+        if operator_credential is not None:
+            combined_output = combined_output.replace(operator_credential, "[REDACTED]")
         raise AssertionError(
             f"durable CLI failed with exit code {completed.returncode}: "
-            f"{completed.stdout}{completed.stderr}"
+            f"{combined_output}"
         )
     return completed.stdout
 
@@ -3402,6 +3495,7 @@ class _CoordinatorProcess:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.completed_workflow_id: UUID | None = None
         self.priority_class = "normal"
+        self.operator_credential: str | None = None
         self._log_handle: object
 
     def start(
@@ -3414,6 +3508,11 @@ class _CoordinatorProcess:
         extra_environment: dict[str, str] | None = None,
     ) -> None:
         import httpx
+
+        if self.operator_credential is None:
+            self.operator_credential = _provision_test_operator_credential(
+                self.binary, self.database_url
+            )
 
         environment = os.environ.copy()
         environment.update(
@@ -3502,6 +3601,48 @@ class _CoordinatorProcess:
             return self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
         except OSError:
             return "coordinator log is unavailable"
+
+
+def _provision_test_operator_credential(binary: Path, database_url: str) -> str:
+    """Provision a disposable local operator using the coordinator's real CLI."""
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "AGENTRIX_DATABASE_URL": database_url,
+            "AGENTRIX_PERSISTENCE_MODE": "postgres",
+            "AGENTRIX_EXECUTION_MODE": "disabled",
+            "AGENTRIX_ENVIRONMENT": "test",
+            "AGENTRIX_HTTP_ADDR": "127.0.0.1:0",
+            "AGENTRIX_DATABASE_MIGRATION_MODE": "apply",
+            "AGENTRIX_LOG_LEVEL": "error",
+            "AGENTRIX_LOG_FORMAT": "json",
+        }
+    )
+
+    def run(action: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(binary), "operator-credential", action],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+
+    result = run("setup")
+    if result.returncode != 0 and "already configured" in result.stderr.lower():
+        result = run("rotate")
+    if result.returncode != 0:
+        raise AssertionError(
+            "could not provision an isolated test operator credential; "
+            f"coordinator CLI exited with {result.returncode} (output withheld)"
+        )
+    match = re.search(r"agx_op_v1_[0-9a-f]{64}", result.stdout)
+    if match is None:
+        raise AssertionError(
+            "coordinator CLI did not return the expected test credential format"
+        )
+    return match.group(0)
 
 
 def _free_port() -> int:
@@ -3829,14 +3970,18 @@ def _diagnostic_row_count(database_url: str) -> int:
 async def _read_attempts(server: _CoordinatorProcess, workflow_id: UUID, step_id: UUID):
     from agentrix.durable import AsyncDurableClient
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         return await client.list_attempts(workflow_id, step_id)
 
 
 async def _workflow_timeline(server: _CoordinatorProcess, workflow_id: UUID):
     from agentrix.durable import AsyncDurableClient
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         return await client.get_workflow_timeline(workflow_id, limit=100)
 
 
@@ -3866,7 +4011,9 @@ async def _wait_for_trace(
 async def _workflow_steps(server: _CoordinatorProcess, workflow_id: UUID):
     from agentrix.durable import AsyncDurableClient
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         return await client.list_steps(workflow_id)
 
 
@@ -3885,7 +4032,9 @@ async def _submit_and_wait(
         WorkflowStatus,
     )
 
-    async with AsyncDurableClient(server.base_url) as client:
+    async with AsyncDurableClient(
+        server.base_url, operator_credential=server.operator_credential
+    ) as client:
         workflow = await client.create_workflow(
             name=name,
             steps=[

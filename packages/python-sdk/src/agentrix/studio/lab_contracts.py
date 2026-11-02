@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -120,3 +121,30 @@ class RagLabArtifact(StudioContract):
     artifact_id: str = Field(min_length=36, max_length=36)
     artifact_schema_version: Literal[1] = 1
     result: StudioRagEvidence
+
+
+EvaluationArtifactKind = Literal[
+    "rag_evaluation",
+    "groundedness",
+    "rag_lab",
+    "prompt_injection",
+    "model_comparison",
+]
+
+
+class EvaluationArtifactHistoryItem(StudioContract):
+    kind: EvaluationArtifactKind
+    artifact_id: str = Field(min_length=36, max_length=36)
+    schema_version: Literal[1] = 1
+    status: str = Field(min_length=1, max_length=32)
+    observed_file_mtime: datetime
+
+
+class EvaluationArtifactHistoryPage(StudioContract):
+    items: tuple[EvaluationArtifactHistoryItem, ...] = Field(max_length=100)
+    limit: int = Field(ge=1, le=100)
+    offset: int = Field(ge=0, le=1_000_000)
+    next_offset: int = Field(ge=0, le=1_000_000)
+    has_more: bool
+    invalid_count: int = Field(ge=0)
+    scan_truncated: bool

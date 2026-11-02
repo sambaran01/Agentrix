@@ -795,6 +795,7 @@ async fn response_body_with_status(
 #[ignore = "real remote-execution acceptance; run explicitly with an isolated PostgreSQL database"]
 async fn independent_workers_execute_a_sequential_workflow() {
     let database = support::TestDatabase::migrated().await;
+    let operator_token = database.provision_test_operator().await;
     let database_url = database.connection_url();
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -831,6 +832,7 @@ async fn independent_workers_execute_a_sequential_workflow() {
 
     let created = client
         .post(format!("{coordinator_url}/v1/workflows"))
+        .bearer_auth(&operator_token)
         .json(&json!({
             "name": "remote-three-step",
             "input": {},
@@ -945,8 +947,22 @@ async fn independent_workers_execute_a_sequential_workflow() {
     );
 
     let delayed_workflows = [
-        create_delayed_remote_workflow(&client, &coordinator_url, "remote-delayed-a", 1800).await,
-        create_delayed_remote_workflow(&client, &coordinator_url, "remote-delayed-b", 1800).await,
+        create_delayed_remote_workflow(
+            &client,
+            &coordinator_url,
+            &operator_token,
+            "remote-delayed-a",
+            1800,
+        )
+        .await,
+        create_delayed_remote_workflow(
+            &client,
+            &coordinator_url,
+            &operator_token,
+            "remote-delayed-b",
+            1800,
+        )
+        .await,
     ];
     for delayed_id in &delayed_workflows {
         wait_for_workflow_status(&client, &coordinator_url, delayed_id, "COMPLETED").await;
@@ -982,15 +998,24 @@ async fn independent_workers_execute_a_sequential_workflow() {
     }
     assert_ne!(executing_workers[0], executing_workers[1]);
 
-    let slow_workflow =
-        create_delayed_remote_workflow(&client, &coordinator_url, "remote-slow-worker", 5_000)
-            .await;
+    let slow_workflow = create_delayed_remote_workflow(
+        &client,
+        &coordinator_url,
+        &operator_token,
+        "remote-slow-worker",
+        5_000,
+    )
+    .await;
     let slow_attempt = wait_for_started_attempt(&client, &coordinator_url, &slow_workflow).await;
     let slow_worker_id = slow_attempt["worker_id"].as_str().unwrap();
 
-    let fast_workflow =
-        create_identity_remote_workflow(&client, &coordinator_url, "remote-fast-on-free-worker")
-            .await;
+    let fast_workflow = create_identity_remote_workflow(
+        &client,
+        &coordinator_url,
+        &operator_token,
+        "remote-fast-on-free-worker",
+    )
+    .await;
     wait_for_workflow_status(&client, &coordinator_url, &fast_workflow, "COMPLETED").await;
 
     let slow_state = client
@@ -1030,9 +1055,14 @@ async fn independent_workers_execute_a_sequential_workflow() {
         slow_worker_id
     );
 
-    let crash_workflow =
-        create_delayed_remote_workflow(&client, &coordinator_url, "remote-worker-crash", 8_000)
-            .await;
+    let crash_workflow = create_delayed_remote_workflow(
+        &client,
+        &coordinator_url,
+        &operator_token,
+        "remote-worker-crash",
+        8_000,
+    )
+    .await;
     let first_attempt = wait_for_started_attempt(&client, &coordinator_url, &crash_workflow).await;
     let crashed_worker = first_attempt["worker_id"].as_str().unwrap();
     if crashed_worker == worker_a.to_string() {
@@ -1079,13 +1109,23 @@ async fn independent_workers_execute_a_sequential_workflow() {
     drop(coordinator);
     coordinator = spawn_remote_coordinator(&database_url, &address.to_string());
     wait_ready(&client, &coordinator_url).await;
-    let after_restart =
-        create_identity_remote_workflow(&client, &coordinator_url, "remote-after-restart").await;
+    let after_restart = create_identity_remote_workflow(
+        &client,
+        &coordinator_url,
+        &operator_token,
+        "remote-after-restart",
+    )
+    .await;
     wait_for_workflow_status(&client, &coordinator_url, &after_restart, "COMPLETED").await;
 
-    let cancelled_workflow =
-        create_delayed_remote_workflow(&client, &coordinator_url, "remote-cancel-active", 20_000)
-            .await;
+    let cancelled_workflow = create_delayed_remote_workflow(
+        &client,
+        &coordinator_url,
+        &operator_token,
+        "remote-cancel-active",
+        20_000,
+    )
+    .await;
     let _ = wait_for_started_attempt(&client, &coordinator_url, &cancelled_workflow).await;
     let cancellation = client
         .post(format!(
@@ -1221,11 +1261,13 @@ fn spawn_execution_worker(worker_id: WorkerId, coordinator_url: &str) -> ChildPr
 async fn create_delayed_remote_workflow(
     client: &Client,
     base_url: &str,
+    operator_token: &str,
     name: &str,
     duration_ms: u64,
 ) -> String {
     let response = client
         .post(format!("{base_url}/v1/workflows"))
+        .bearer_auth(operator_token)
         .json(&json!({
             "name": name,
             "input": {},
@@ -1238,16 +1280,28 @@ async fn create_delayed_remote_workflow(
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    response.json::<Value>().await.unwrap()["id"]
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "workflow creation for {name:?} body: {body}"
+    );
+    serde_json::from_str::<Value>(&body).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned()
 }
 
-async fn create_identity_remote_workflow(client: &Client, base_url: &str, name: &str) -> String {
+async fn create_identity_remote_workflow(
+    client: &Client,
+    base_url: &str,
+    operator_token: &str,
+    name: &str,
+) -> String {
     let response = client
         .post(format!("{base_url}/v1/workflows"))
+        .bearer_auth(operator_token)
         .json(&json!({
             "name": name,
             "input": {},
@@ -1256,8 +1310,14 @@ async fn create_identity_remote_workflow(client: &Client, base_url: &str, name: 
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    response.json::<Value>().await.unwrap()["id"]
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "workflow creation for {name:?} body: {body}"
+    );
+    serde_json::from_str::<Value>(&body).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned()

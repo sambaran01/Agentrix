@@ -26,7 +26,11 @@ labs. Provider calls are always explicit; credentials stay in trusted server
 configuration. Synthetic fixtures do not establish live model quality, and a
 prompt-injection scan with no detected indicator is not a security guarantee.
 See [LLM capability acceptance and limitations](docs/LLM_CAPABILITIES_ACCEPTANCE.md)
-for Studio routes, local setup, provider boundaries, and verification evidence.
+for Studio routes, local setup, provider boundaries, and verification evidence,
+and [full LLM engineering acceptance](docs/LLM_ENGINEERING_FULL_ACCEPTANCE.md)
+for the latest real-browser evidence and remaining gaps. The current workbench
+is a useful local integration surface; it does not yet provide all seven labs
+as fully configurable, persisted, owner-scoped workflows.
 
 ## Why it exists
 

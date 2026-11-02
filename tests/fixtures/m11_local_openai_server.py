@@ -118,10 +118,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": (
-                                "Agentrix coordinates and observes AI workflow "
-                                "execution."
-                            ),
+                            "content": _completion_content(request),
                         },
                         "finish_reason": "stop",
                     }
@@ -140,6 +137,57 @@ class ProviderHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def _completion_content(request: object) -> str:
+    """Return deterministic local-lab outputs without echoing arbitrary input."""
+    if not isinstance(request, dict):
+        return "Agentrix coordinates and observes AI workflow execution."
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return "Agentrix coordinates and observes AI workflow execution."
+    system_text = " ".join(
+        item.get("content", "")
+        for item in messages
+        if isinstance(item, dict)
+        and item.get("role") == "system"
+        and isinstance(item.get("content"), str)
+    )
+    if "You are an evaluation judge." in system_text:
+        if "highly_relevant (4)" in system_text:
+            return json.dumps({"score": 4, "label": "highly_relevant"})
+        return json.dumps({"score": 4, "label": "fully_supported"})
+    if "Answer the user using the supplied evidence." in system_text:
+        user_text = next(
+            (
+                item.get("content")
+                for item in messages
+                if isinstance(item, dict)
+                and item.get("role") == "user"
+                and isinstance(item.get("content"), str)
+            ),
+            None,
+        )
+        try:
+            payload = json.loads(user_text) if isinstance(user_text, str) else {}
+        except (json.JSONDecodeError, RecursionError):
+            payload = {}
+        evidence = (
+            payload.get("retrieved_evidence") if isinstance(payload, dict) else None
+        )
+        first = evidence[0] if isinstance(evidence, list) and evidence else None
+        document_id = first.get("document_id") if isinstance(first, dict) else None
+        if isinstance(document_id, str):
+            return json.dumps(
+                {
+                    "answer": "The return window is thirty days.",
+                    "citations": [document_id],
+                }
+            )
+        return json.dumps(
+            {"answer": "Insufficient evidence is available.", "citations": []}
+        )
+    return "Agentrix coordinates and observes AI workflow execution."
 
 
 def main() -> None:

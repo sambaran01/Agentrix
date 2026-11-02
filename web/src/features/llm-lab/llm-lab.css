@@ -28,6 +28,18 @@
 .llm-lab-facts dt { color:var(--muted); font-size:10px; }
 .llm-lab-facts dd { margin:0; color:var(--ink); font-size:12px; font-weight:550; }
 .llm-lab-configuration__body .state-panel { margin:0; border:0; background:transparent; }
+.llm-lab-history-list { display:grid; gap:8px; }
+.llm-lab-history-item { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:10px 0; border-bottom:1px solid var(--border); }
+.llm-lab-history-item:last-child { border-bottom:0; }
+.llm-lab-history-item h3 { margin:0 0 4px; color:var(--ink); font-size:12px; font-weight:600; }
+.llm-lab-history-item p,.llm-lab-history-item time { display:block; margin:0; color:var(--muted); font-size:10px; line-height:1.6; }
+.llm-lab-history-item code { overflow-wrap:anywhere; font-family:var(--mono); }
+.llm-lab-history-item__actions { display:flex; flex:0 0 auto; align-items:center; gap:10px; }
+.llm-lab-history-status { color:var(--ink); font-family:var(--mono); font-size:10px; }
+.llm-lab-history-pagination { display:flex; align-items:center; justify-content:flex-end; gap:12px; padding-top:10px; border-top:1px solid var(--border); }
+.llm-lab-history-pagination span { color:var(--muted); font-family:var(--mono); font-size:10px; }
+.llm-lab-history-warning,.llm-lab-history-note { margin:0 0 10px; color:var(--warning,#eab965); font-size:11px; line-height:1.55; }
+.llm-lab-history-note { margin:10px 0 0; color:var(--muted); }
 @media(max-width:950px) { .llm-lab-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-@media(max-width:600px) { .llm-lab-page { gap:16px; }.llm-lab-section-heading { align-items:flex-start; }.llm-lab-grid { grid-template-columns:1fr; gap:8px; }.llm-lab-card { min-height:148px; }.llm-lab-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; } }
+@media(max-width:600px) { .llm-lab-page { gap:16px; }.llm-lab-section-heading { align-items:flex-start; }.llm-lab-grid { grid-template-columns:1fr; gap:8px; }.llm-lab-card { min-height:148px; }.llm-lab-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }.llm-lab-history-item { align-items:flex-start; flex-direction:column; }.llm-lab-history-item__actions { width:100%; justify-content:space-between; }.llm-lab-history-pagination { justify-content:space-between; } }
 @media(prefers-reduced-motion:reduce) { .llm-lab-card { transition:none; } }
