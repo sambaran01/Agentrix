@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { StudioApiError, studioApi } from "@/lib/studio-api";
+import { providerCredentialApi } from "@/lib/provider-credentials-api";
 
 describe("Studio API client", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -76,6 +77,74 @@ describe("Studio API client", () => {
     expect(new Headers(options.headers).has("authorization")).toBe(false);
   });
 
+  it("sends persistent RAG mutations through the cookie-scoped API path with CSRF", async () => {
+    const currentSession = vi
+      .spyOn(providerCredentialApi, "currentSession")
+      .mockResolvedValue({
+        csrf_token: "a".repeat(64),
+        expires_at: "2099-01-01T00:00:00Z",
+      });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ collection_id: "collection-1", name: "manual" }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await studioApi.createRagCollection({ name: "manual" });
+
+    expect(currentSession).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/rag/collections",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+      }),
+    );
+    const options = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(new Headers(options.headers).get("x-agentrix-csrf")).toBe("a".repeat(64));
+  });
+
+  it("does not submit a persistent RAG mutation without a valid operator session", async () => {
+    vi.spyOn(providerCredentialApi, "currentSession").mockRejectedValue(
+      new Error("not unlocked"),
+    );
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(studioApi.createRagCollection({ name: "manual" })).rejects.toMatchObject({
+      status: 0,
+      code: "operator_session_unavailable",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("retries an ingestion job through the authenticated RAG route", async () => {
+    const currentSession = vi.spyOn(providerCredentialApi, "currentSession").mockResolvedValue({
+      csrf_token: "b".repeat(64),
+      expires_at: "2099-01-01T00:00:00Z",
+    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      document: { document_id: "doc-1", collection_id: "col-1", filename: "policy.md", mime_type: "text/markdown", file_size: 1, content_sha256: "a".repeat(64), status: "COMPLETED", chunk_count: 1, ingestion_job_id: "job-1", created_at: "2026-11-03T00:00:00Z" },
+      ingestion: { job_id: "job-1", document_id: "doc-1", status: "COMPLETED", progress: 100, error_code: null, created_at: "2026-11-03T00:00:00Z", completed_at: "2026-11-03T00:00:01Z" },
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await studioApi.retryRagIngestion("job-1");
+
+    expect(currentSession).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/rag/ingestions/job-1/retry",
+      expect.objectContaining({ method: "POST", credentials: "include", cache: "no-store" }),
+    );
+    const options = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(new Headers(options.headers).get("x-agentrix-csrf")).toBe("b".repeat(64));
+  });
+
   it("sends an explicit provider test to the encoded local route without credentials", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       provider_id: "ollama/local",
@@ -131,6 +200,10 @@ describe("Studio API client", () => {
   });
 
   it("uploads the original document bytes to the persistent RAG route without JSON encoding", async () => {
+    vi.spyOn(providerCredentialApi, "currentSession").mockResolvedValue({
+      csrf_token: "c".repeat(64),
+      expires_at: "2099-01-01T00:00:00Z",
+    });
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
       document_id: "doc-1", collection_id: "col-1", filename: "guide.md", mime_type: "text/markdown",
       file_size: 12, content_sha256: "a".repeat(64), status: "QUEUED", chunk_count: 0,
@@ -143,12 +216,13 @@ describe("Studio API client", () => {
 
     expect(response.ingestion_job_id).toBe("job-1");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/studio-api/api/v1/rag/collections/col%2F1/documents",
-      expect.objectContaining({ method: "POST", body: file, credentials: "omit", cache: "no-store" }),
+      "/api/v1/rag/collections/col%2F1/documents",
+      expect.objectContaining({ method: "POST", body: file, credentials: "include", cache: "no-store" }),
     );
     const options = fetchMock.mock.calls[0]?.[1] as RequestInit;
     expect(new Headers(options.headers).get("content-type")).toBe("text/markdown");
     expect(new Headers(options.headers).get("x-filename")).toBe("guide.md");
+    expect(new Headers(options.headers).get("x-agentrix-csrf")).toBe("c".repeat(64));
     expect(new Headers(options.headers).has("authorization")).toBe(false);
   });
 

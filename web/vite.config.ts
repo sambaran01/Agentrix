@@ -60,6 +60,18 @@ function studioTarget(): string {
 }
 
 const proxy: Record<string, ProxyOptions> = {
+  // The coordinator's HttpOnly provider-session cookie is scoped to /api/v1.
+  // Route RAG requests through that same path so the Studio API can validate
+  // the existing session without exposing a bearer credential to JavaScript.
+  "/api/v1/rag": {
+    target: studioTarget(),
+    changeOrigin: false,
+    configure: (proxyServer) => {
+      proxyServer.on("proxyReq", (proxyRequest) => {
+        proxyRequest.removeHeader("authorization");
+      });
+    },
+  },
   "/api": {
     target: coordinatorTarget(),
     changeOrigin: false,

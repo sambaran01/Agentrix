@@ -1,3 +1,8 @@
+import {
+  ProviderCredentialApiError,
+  providerCredentialApi,
+} from "@/lib/provider-credentials-api";
+
 export type StudioFaultBehavior =
   | "timeout_before_execution"
   | "timeout_after_commit"
@@ -472,6 +477,10 @@ export interface StudioRagIngestion {
   created_at: string;
   completed_at: string | null;
 }
+export interface StudioRagRetryResponse {
+  document: StudioRagDocument;
+  ingestion: StudioRagIngestion;
+}
 export interface StudioRagRetrievedChunk {
   chunk_id: string;
   document_id: string;
@@ -735,6 +744,54 @@ async function request<T>(
   return (await response.json()) as T;
 }
 
+async function persistentRagRequest<T>(
+  route: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const method = (init.method ?? "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  headers.set("Accept", "application/json");
+  if (init.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    try {
+      const session = await providerCredentialApi.currentSession();
+      headers.set("X-Agentrix-CSRF", session.csrf_token);
+    } catch (error) {
+      if (error instanceof ProviderCredentialApiError) {
+        throw new StudioApiError(error.status, error.code);
+      }
+      throw new StudioApiError(0, "operator_session_unavailable");
+    }
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1/rag${route}`, {
+      ...init,
+      method,
+      headers,
+      credentials: "include",
+      cache: "no-store",
+    });
+  } catch {
+    throw new StudioApiError(0, "studio_unavailable");
+  }
+  if (!response.ok) {
+    let code: string | null = null;
+    try {
+      const body = (await response.json()) as ErrorEnvelope;
+      if (typeof body.error?.code === "string") code = body.error.code;
+    } catch {
+      // Keep transport details out of user-visible errors.
+    }
+    throw new StudioApiError(response.status, code);
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
 function segment(value: string): string {
   return encodeURIComponent(value);
 }
@@ -824,16 +881,16 @@ export const studioApi = {
     return request("/evaluations/rag-lab/capabilities", { signal });
   },
   listRagCollections(signal?: AbortSignal): Promise<StudioRagCollectionPage> {
-    return request("/rag/collections", { signal });
+    return persistentRagRequest("/collections", { signal });
   },
   createRagCollection(body: { name: string; description?: string }, signal?: AbortSignal): Promise<StudioRagCollection> {
-    return request("/rag/collections", { method: "POST", body: JSON.stringify(body), signal });
+    return persistentRagRequest("/collections", { method: "POST", body: JSON.stringify(body), signal });
   },
   listRagDocuments(collectionId: string, signal?: AbortSignal): Promise<StudioRagDocumentPage> {
-    return request(`/rag/collections/${segment(collectionId)}/documents`, { signal });
+    return persistentRagRequest(`/collections/${segment(collectionId)}/documents`, { signal });
   },
   uploadRagDocument(collectionId: string, file: File, signal?: AbortSignal): Promise<StudioRagDocument> {
-    return request(`/rag/collections/${segment(collectionId)}/documents`, {
+    return persistentRagRequest(`/collections/${segment(collectionId)}/documents`, {
       method: "POST",
       body: file,
       headers: { "Content-Type": file.type || "application/octet-stream", "X-Filename": file.name },
@@ -841,19 +898,22 @@ export const studioApi = {
     });
   },
   getRagIngestion(jobId: string, signal?: AbortSignal): Promise<StudioRagIngestion> {
-    return request(`/rag/ingestions/${segment(jobId)}`, { signal });
+    return persistentRagRequest(`/ingestions/${segment(jobId)}`, { signal });
+  },
+  retryRagIngestion(jobId: string, signal?: AbortSignal): Promise<StudioRagRetryResponse> {
+    return persistentRagRequest(`/ingestions/${segment(jobId)}/retry`, { method: "POST", signal });
   },
   searchRagCollection(collectionId: string, body: { query: string; top_k: number; metadata_filter?: Record<string, string | number | boolean> }, signal?: AbortSignal): Promise<StudioRagSearchResult> {
-    return request(`/rag/collections/${segment(collectionId)}/search`, { method: "POST", body: JSON.stringify(body), signal });
+    return persistentRagRequest(`/collections/${segment(collectionId)}/search`, { method: "POST", body: JSON.stringify(body), signal });
   },
   createPersistentRagRun(body: { collection_id: string; provider_id: string; model_id: string; question: string; top_k: number; acknowledge_provider_data_sharing: boolean }, signal?: AbortSignal): Promise<StudioPersistentRagRun> {
-    return request("/rag/runs", { method: "POST", body: JSON.stringify(body), signal });
+    return persistentRagRequest("/runs", { method: "POST", body: JSON.stringify(body), signal });
   },
   listPersistentRagRuns(collectionId: string, signal?: AbortSignal): Promise<StudioPersistentRagRunPage> {
-    return request(`/rag/runs${queryString({ collection_id: collectionId, limit: 50 })}`, { signal });
+    return persistentRagRequest(`/runs${queryString({ collection_id: collectionId, limit: 50 })}`, { signal });
   },
   getPersistentRagRun(runId: string, signal?: AbortSignal): Promise<StudioPersistentRagRun> {
-    return request(`/rag/runs/${segment(runId)}`, { signal });
+    return persistentRagRequest(`/runs/${segment(runId)}`, { signal });
   },
   runPromptInjection(
     body: StudioPromptInjectionRequest,

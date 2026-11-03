@@ -149,13 +149,41 @@ an external provider without intentionally authorizing the call and its cost.
 The browser cannot supply a provider URL, credential, shell command, or worker
 token.
 
-The persistent RAG routes additionally require `AGENTRIX_DATABASE_URL` and a
-trusted UUID in `AGENTRIX_STUDIO_RAG_OWNER_ID`. This is a local single-owner
-configuration; do not take the owner ID from browser request data. Apply the
-coordinator migrations only after validating them on an isolated pgvector test
-database. The M11.6.2 migration/browser acceptance is still pending, so do not
-use the RAG persistence routes against development data until that acceptance
-is completed.
+The persistent RAG routes require `AGENTRIX_DATABASE_URL` and
+`AGENTRIX_CONSOLE_COORDINATOR_URL=http://127.0.0.1:8081`. The Studio API
+validates the browser's short-lived HttpOnly operator session with the
+coordinator and derives the RAG owner from that authenticated session. Do not
+set a static owner ID or accept one from browser input. Mutations also require
+the coordinator-issued CSRF token. The Vite `/api/v1/rag` proxy sends these
+requests to the Studio API under the same browser cookie path used by the
+coordinator session. Apply migrations only after validating them against the
+isolated pgvector test database and backing up the development database.
+
+Start the current Studio API with the private development database and provider
+fixture settings loaded:
+
+```powershell
+Import-PrivateEnvironment '.\target\agentrix-dev\agentrix-dev.env'
+Import-PrivateEnvironment '.\target\agentrix-dev\m11-provider.env'
+$env:AGENTRIX_CONSOLE_COORDINATOR_URL = 'http://127.0.0.1:8081'
+uv run python scripts/dev/run_studio_api.py
+```
+
+The RAG lab defaults to deterministic local embeddings for offline use. A RAG
+answer generation request is an explicit provider call and requires the
+browser's operator session, a registered provider/model, and its explicit
+data-sharing acknowledgment. No provider call is made at startup. Persistent
+RAG documents, chunks, embeddings, and run evidence are stored in PostgreSQL;
+the `.agentrix/studio` directory remains for bounded local lab artifacts.
+
+M11.6.3 local acceptance verified migrations 0020–0021 on the development
+database, persistent pgvector retrieval, local fixture generation, and browser
+history after an API restart. Interrupted ingestion is marked
+`FAILED/SERVICE_RESTARTED` and can be retried from the RAG document list. The
+acceptance record is `docs/M11_6_3_RAG_RUNTIME_ACCEPTANCE.md`. The local Redis
+container may answer `PING` while remaining unconfigured in the coordinator;
+check `/v1/console/health` and expect PostgreSQL polling fallback until Redis is
+explicitly configured.
 
 In another terminal, start Vite with explicit loopback targets:
 

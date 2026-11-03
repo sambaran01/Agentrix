@@ -51,11 +51,21 @@ export function RagLabPage() {
   async function uploadDocument(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError(null);
     if (!selectedCollection || !file) { setError("Select a collection and a TXT, Markdown, or text-based PDF file."); return; }
-    if (file.size < 1 || file.size > 10 * 1024 * 1024) { setError("Document size must be between 1 byte and 10 MiB."); return; }
+    if (file.size < 1 || file.size > 1 * 1024 * 1024) { setError("Document size must be between 1 byte and 1 MiB."); return; }
     setBusy(true);
     try { await studioApi.uploadRagDocument(selectedCollection.collection_id, file); setFile(null); const input = document.getElementById("rag-document-file") as HTMLInputElement | null; if (input) input.value = ""; await queryClient.invalidateQueries({ queryKey: ["persistent-rag-documents"] }); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Document upload failed."); }
     finally { setBusy(false); }
+  }
+
+  async function retryIngestion(jobId: string) {
+    setError(null); setBusy(true);
+    try {
+      await studioApi.retryRagIngestion(jobId);
+      await queryClient.invalidateQueries({ queryKey: ["persistent-rag-documents"] });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Ingestion retry failed.");
+    } finally { setBusy(false); }
   }
 
   async function retrieve() {
@@ -94,7 +104,7 @@ export function RagLabPage() {
     <section className="llm-lab-run-panel" aria-labelledby="rag-documents-heading"><h2 id="rag-documents-heading">Documents and ingestion</h2>
       <form className="rag-inline-form" onSubmit={(event) => void uploadDocument(event)}><label>Upload TXT, Markdown, or PDF<input id="rag-document-file" type="file" accept=".txt,.md,.markdown,.pdf,text/plain,text/markdown,application/pdf" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label><button className="button button--primary" disabled={busy || !selectedCollection || !file}>Upload and index</button></form>
       {documents.isError ? <ErrorState title="Documents could not be loaded" onRetry={() => void documents.refetch()} /> : null}
-      <div className="rag-document-list">{(documents.data?.items ?? []).map((item) => <article key={item.document_id}><strong>{item.filename}</strong><span>{item.status} · {item.chunk_count} chunks · {item.file_size} bytes</span><small>Job {item.ingestion_job_id} · sha256:{item.content_sha256}</small></article>)}</div>
+      <div className="rag-document-list">{(documents.data?.items ?? []).map((item) => <article key={item.document_id}><strong>{item.filename}</strong><span>{item.status} · {item.chunk_count} chunks · {item.file_size} bytes</span><small>Job {item.ingestion_job_id} · sha256:{item.content_sha256}</small>{item.status === "FAILED" ? <button className="button button--quiet" type="button" disabled={busy} onClick={() => void retryIngestion(item.ingestion_job_id)}>Retry ingestion</button> : null}</article>)}</div>
       <p className="llm-lab-run-note">Accepted files are size-limited and parsed as text; upload contents are treated as untrusted data. Ingestion progress refreshes while jobs are active.</p>
     </section>
     <section className="llm-lab-run-panel" aria-labelledby="rag-query-heading"><h2 id="rag-query-heading">Retrieve and generate</h2>

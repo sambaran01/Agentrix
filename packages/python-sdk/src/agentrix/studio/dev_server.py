@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from uuid import UUID
 
 import uvicorn
 
@@ -44,19 +43,9 @@ def build_settings() -> StudioSettings:
         allow_live_provider_calls=_live_calls_enabled(),
         rag_embedding_provider=embedding_provider,
         allow_test_embeddings=allow_test_embeddings,
-        rag_owner_id=_rag_owner_id(),
         rag_database_url=os.environ.get("AGENTRIX_DATABASE_URL"),
+        rag_coordinator_url=os.environ.get("AGENTRIX_CONSOLE_COORDINATOR_URL"),
     )
-
-
-def _rag_owner_id() -> UUID | None:
-    raw = os.environ.get("AGENTRIX_STUDIO_RAG_OWNER_ID")
-    if raw is None:
-        return None
-    try:
-        return UUID(raw)
-    except ValueError:
-        raise ValueError("AGENTRIX_STUDIO_RAG_OWNER_ID must be a UUID") from None
 
 
 def main() -> None:

@@ -19,6 +19,7 @@ use sha2::Digest;
 use tokio::time::timeout;
 use tower_http::trace::TraceLayer;
 use tracing::{Level, Span, field};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use agentrix_core::{
@@ -1037,6 +1038,7 @@ fn is_mutating(method: &axum::http::Method) -> bool {
 
 #[derive(Serialize)]
 struct ProviderSessionResponse {
+    owner_id: Uuid,
     csrf_token: String,
     expires_at: DateTime<Utc>,
 }
@@ -1063,6 +1065,7 @@ async fn start_provider_session(
     let mut response = (
         StatusCode::CREATED,
         Json(ProviderSessionResponse {
+            owner_id: operator.credential_id,
             csrf_token,
             expires_at,
         }),
@@ -1092,6 +1095,7 @@ async fn read_provider_session(
         .csrf_for(&identity)
         .ok_or(ApiError::OperatorUnauthorized)?;
     Ok(Json(ProviderSessionResponse {
+        owner_id: identity.operator.credential_id,
         csrf_token,
         expires_at: identity.expires_at_utc,
     }))

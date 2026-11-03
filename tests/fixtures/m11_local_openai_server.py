@@ -23,6 +23,11 @@ class ProviderHandler(BaseHTTPRequestHandler):
         return
 
     def do_POST(self) -> None:
+        # Consume the request body before rejecting authentication. Leaving
+        # unread bytes on a Windows TCP socket can make the server's close send
+        # an RST, hiding the intended 401 response from the test client.
+        size = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(size)
         expected = os.environ.get("AGENTRIX_TEST_PROVIDER_KEY", "").encode()
         supplied = (
             self.headers.get("Authorization", "").removeprefix("Bearer ").encode()
@@ -36,8 +41,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             self.send_error(404)
             return
-        size = int(self.headers.get("Content-Length", "0"))
-        request = json.loads(self.rfile.read(size))
+        request = json.loads(body)
         model = request.get("model")
         counter_path = Path(os.environ["AGENTRIX_TEST_PROVIDER_COUNTER"])
         request_id: str
@@ -157,7 +161,10 @@ def _completion_content(request: object) -> str:
         if "highly_relevant (4)" in system_text:
             return json.dumps({"score": 4, "label": "highly_relevant"})
         return json.dumps({"score": 4, "label": "fully_supported"})
-    if "Answer the user using the supplied evidence." in system_text:
+    if (
+        "Answer the user using the supplied evidence." in system_text
+        or "Answer only from supplied evidence." in system_text
+    ):
         user_text = next(
             (
                 item.get("content")
@@ -172,16 +179,20 @@ def _completion_content(request: object) -> str:
             payload = json.loads(user_text) if isinstance(user_text, str) else {}
         except (json.JSONDecodeError, RecursionError):
             payload = {}
-        evidence = (
-            payload.get("retrieved_evidence") if isinstance(payload, dict) else None
-        )
+        evidence = None
+        if isinstance(payload, dict):
+            evidence = payload.get("retrieved_evidence", payload.get("evidence"))
         first = evidence[0] if isinstance(evidence, list) and evidence else None
-        document_id = first.get("document_id") if isinstance(first, dict) else None
-        if isinstance(document_id, str):
+        citation_id = (
+            first.get("chunk_id", first.get("document_id"))
+            if isinstance(first, dict)
+            else None
+        )
+        if isinstance(citation_id, str):
             return json.dumps(
                 {
                     "answer": "The return window is thirty days.",
-                    "citations": [document_id],
+                    "citations": [citation_id],
                 }
             )
         return json.dumps(

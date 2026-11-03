@@ -6,9 +6,9 @@ import ipaddress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
 
 from agentrix.rag.embeddings import EmbeddingProvider
+from agentrix.studio.operator_session import validate_loopback_coordinator_url
 from agentrix.studio.providers import StudioProviderBinding
 
 DEFAULT_ALLOWED_ORIGINS = (
@@ -40,8 +40,8 @@ class StudioSettings:
     allow_live_provider_calls: bool = False
     rag_embedding_provider: EmbeddingProvider | None = None
     allow_test_embeddings: bool = False
-    rag_owner_id: UUID | None = None
     rag_database_url: str | None = None
+    rag_coordinator_url: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -96,14 +96,16 @@ class StudioSettings:
             raise ValueError("allow_live_provider_calls must be a boolean")
         if type(self.allow_test_embeddings) is not bool:
             raise ValueError("allow_test_embeddings must be a boolean")
-        if self.rag_owner_id is not None and not isinstance(self.rag_owner_id, UUID):
-            raise ValueError("rag_owner_id must be a trusted UUID or None")
         if self.rag_database_url is not None and (
             not isinstance(self.rag_database_url, str)
             or not self.rag_database_url.strip()
             or len(self.rag_database_url) > 4096
         ):
             raise ValueError("rag_database_url must be a bounded trusted URL or None")
+        if self.rag_coordinator_url is not None:
+            if not isinstance(self.rag_coordinator_url, str):
+                raise ValueError("rag_coordinator_url must be a loopback URL")
+            validate_loopback_coordinator_url(self.rag_coordinator_url)
         if self.rag_embedding_provider is not None and any(
             not callable(getattr(self.rag_embedding_provider, name, None))
             for name in ("embed_query", "embed_documents")

@@ -50,7 +50,8 @@ impl TestDatabase {
             .await
             .expect("create unique isolated PostgreSQL test schema");
 
-        let schema_options = options.options([("search_path", schema.as_str())]);
+        let search_path = format!("{schema},public");
+        let schema_options = options.options([("search_path", search_path.as_str())]);
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(schema_options)
@@ -89,8 +90,8 @@ impl TestDatabase {
         assert!(options.get_database().is_some());
         let separator = if database_url.contains('?') { '&' } else { '?' };
         format!(
-            "{database_url}{separator}options=-c%20search_path%3D{}",
-            self.schema
+            "{database_url}{separator}options=-c%20search_path%3D{}%2Cpublic",
+            self.schema,
         )
     }
 }

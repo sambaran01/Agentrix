@@ -1,7 +1,7 @@
 mod support;
 
 use agentrix_coordinator::{
-    app::build_router_with_execution,
+    app::{build_router_with_execution, build_router_with_repository},
     config::AppConfig,
     execution::{WorkerReadiness, reference_handlers},
     persistence::{StepCreate, WorkflowCreate, WorkflowRepository},
@@ -53,6 +53,65 @@ async fn json_response(response: axum::response::Response) -> (StatusCode, Value
 
 async fn send_json(router: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
     json_response(router.clone().oneshot(request).await.unwrap()).await
+}
+
+#[tokio::test]
+async fn provider_session_exposes_only_its_authenticated_owner_id() {
+    let database = support::TestDatabase::migrated().await;
+    let token = database.provision_test_operator().await;
+    let (owner_id, _, _) = database
+        .repository
+        .operator_authority()
+        .await
+        .unwrap()
+        .unwrap();
+    let config = AppConfig::from_pairs([
+        ("AGENTRIX_PERSISTENCE_MODE", "postgres"),
+        ("AGENTRIX_DATABASE_URL", database.connection_url().as_str()),
+        ("AGENTRIX_EXECUTION_MODE", "disabled"),
+    ])
+    .unwrap();
+    let router = build_router_with_repository(
+        config,
+        Some(WorkflowRepository::new(database.repository.pool().clone())),
+    );
+    let start = router
+        .clone()
+        .oneshot(
+            Request::post("/v1/provider-sessions")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::CREATED);
+    let cookie = start
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (_, started) = json_response(start).await;
+    assert_eq!(started["owner_id"], owner_id.to_string());
+
+    let current = router
+        .oneshot(
+            Request::get("/v1/provider-sessions")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, current) = json_response(current).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["owner_id"], owner_id.to_string());
+    database.cleanup().await;
 }
 
 fn authorized_post(path: String, body: Value) -> Request<Body> {

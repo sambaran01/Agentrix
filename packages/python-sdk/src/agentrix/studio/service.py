@@ -13,12 +13,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -142,6 +142,10 @@ from agentrix.studio.middleware import (
     OriginCheckMiddleware,
     RequestBodyLimitMiddleware,
     SecurityHeadersMiddleware,
+)
+from agentrix.studio.operator_session import (
+    OperatorSessionError,
+    authenticate_operator_session,
 )
 from agentrix.studio.persistent_rag import (
     PersistentRagError,
@@ -547,6 +551,16 @@ class StudioRuntime:
         )
 
 
+def _persistent_rag_run_contract(values: dict[str, Any]) -> PersistentRagRun:
+    """Normalize database JSON arrays to the immutable public response contract."""
+    normalized = dict(values)
+    for field in ("citations", "retrieved_chunks"):
+        value = normalized.get(field)
+        if isinstance(value, list):
+            normalized[field] = tuple(value)
+    return PersistentRagRun(**normalized)
+
+
 def create_app(settings: StudioSettings | None = None) -> FastAPI:
     """Create an in-process API app; the CLI binds it only to loopback."""
     active_settings = settings or StudioSettings()
@@ -560,21 +574,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     )
     app.state.studio = runtime
 
-    rag_owner_id = active_settings.rag_owner_id
     rag_database_url = active_settings.rag_database_url
-    if rag_owner_id is not None and rag_database_url:
-
-        @app.on_event("startup")
-        async def recover_persistent_rag_jobs() -> None:
-            try:
-                await asyncio.to_thread(
-                    recover_interrupted_ingestions,
-                    rag_database_url,
-                    rag_owner_id,
-                )
-            except PersistentRagError:
-                # Do not leak DSNs or database details through startup logs.
-                raise RuntimeError("Persistent RAG startup recovery failed") from None
+    rag_coordinator_url = active_settings.rag_coordinator_url
+    recovered_rag_owners: set[UUID] = set()
+    rag_recovery_lock = asyncio.Lock()
 
     app.add_middleware(
         TrustedHostMiddleware,
@@ -588,6 +591,72 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         max_bytes=active_settings.request_body_limit_bytes,
     )
     app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.middleware("http")
+    async def authenticate_persistent_rag(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.url.path == "/api/v1/rag" or request.url.path.startswith(
+            "/api/v1/rag/"
+        ):
+            if rag_coordinator_url is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "code": "RAG_SESSION_AUTH_UNCONFIGURED",
+                            "message": "Operator session validation is unavailable.",
+                        }
+                    },
+                )
+            try:
+                owner = await asyncio.to_thread(
+                    authenticate_operator_session,
+                    rag_coordinator_url,
+                    request.headers.get("cookie"),
+                    csrf_header=request.headers.get("x-agentrix-csrf"),
+                    mutating=request.method.upper()
+                    in {"POST", "PUT", "PATCH", "DELETE"},
+                )
+            except OperatorSessionError as error:
+                status = {
+                    "UNAUTHORIZED": 401,
+                    "CSRF_REQUIRED": 403,
+                    "SESSION_AUTHORITY_UNAVAILABLE": 503,
+                    "INVALID_SESSION": 401,
+                }.get(error.code, 401)
+                return JSONResponse(
+                    status_code=status,
+                    content={
+                        "error": {
+                            "code": error.code,
+                            "message": "A valid local operator session is required.",
+                        }
+                    },
+                )
+            request.state.rag_owner_id = owner
+            if rag_database_url is not None and owner not in recovered_rag_owners:
+                async with rag_recovery_lock:
+                    if owner not in recovered_rag_owners:
+                        try:
+                            await asyncio.to_thread(
+                                recover_interrupted_ingestions,
+                                rag_database_url,
+                                owner,
+                            )
+                        except PersistentRagError:
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": {
+                                        "code": "RAG_RECOVERY_UNAVAILABLE",
+                                        "message": "RAG recovery is unavailable.",
+                                    }
+                                },
+                            )
+                        recovered_rag_owners.add(owner)
+        return await call_next(request)
 
     @app.exception_handler(StudioAPIError)
     async def studio_error_handler(_: Request, error: StudioAPIError) -> JSONResponse:
@@ -639,16 +708,15 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             provider_count=len(runtime.provider_page().items),
         )
 
-    def persistent_rag_context() -> tuple[UUID, str, EmbeddingProvider]:
-        owner = active_settings.rag_owner_id
+    def persistent_rag_context(request: Request) -> tuple[UUID, str, EmbeddingProvider]:
+        owner = getattr(request.state, "rag_owner_id", None)
         dsn = active_settings.rag_database_url
         embedder = active_settings.rag_embedding_provider
-        if owner is None or dsn is None:
+        if not isinstance(owner, UUID) or dsn is None:
             raise StudioAPIError(
                 503,
                 "PERSISTENT_RAG_UNCONFIGURED",
-                "Persistent RAG requires trusted local owner and database "
-                "configuration.",
+                "Persistent RAG requires trusted local database configuration.",
             )
         if embedder is None:
             raise StudioAPIError(
@@ -663,8 +731,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         return StudioAPIError(status, error.code, "Persistent RAG operation failed.")
 
     @app.get("/api/v1/rag/collections", response_model=PersistentRagCollectionPage)
-    async def persistent_rag_collections() -> PersistentRagCollectionPage:
-        owner, dsn, embedder = persistent_rag_context()
+    async def persistent_rag_collections(
+        request: Request,
+    ) -> PersistentRagCollectionPage:
+        owner, dsn, embedder = persistent_rag_context(request)
         del embedder
         try:
             items = await asyncio.to_thread(list_persistent_rag_collections, dsn, owner)
@@ -683,7 +753,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         request: Request,
     ) -> PersistentRagCollection:
         body = await _parse_json_body(request, PersistentRagCollectionRequest)
-        owner, dsn, embedder = persistent_rag_context()
+        owner, dsn, embedder = persistent_rag_context(request)
         try:
             result = await asyncio.to_thread(
                 create_persistent_rag_collection,
@@ -708,7 +778,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         chunk_size: int = Query(default=16_384, ge=256, le=16_384),
         overlap: int = Query(default=512, ge=0, le=4096),
     ) -> PersistentRagDocument:
-        owner, dsn, embedder = persistent_rag_context()
+        owner, dsn, embedder = persistent_rag_context(request)
         try:
             active_collection = UUID(collection_id)
         except ValueError:
@@ -758,8 +828,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         "/api/v1/rag/collections/{collection_id}/documents",
         response_model=PersistentRagDocumentPage,
     )
-    async def persistent_rag_documents(collection_id: str) -> PersistentRagDocumentPage:
-        owner, dsn, _embedder = persistent_rag_context()
+    async def persistent_rag_documents(
+        collection_id: str, request: Request
+    ) -> PersistentRagDocumentPage:
+        owner, dsn, _embedder = persistent_rag_context(request)
         try:
             items = await asyncio.to_thread(
                 list_persistent_rag_documents, dsn, owner, UUID(collection_id)
@@ -778,8 +850,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         "/api/v1/rag/collections/{collection_id}/documents/{document_id}",
         status_code=204,
     )
-    async def delete_rag_document(collection_id: str, document_id: str) -> None:
-        owner, dsn, _embedder = persistent_rag_context()
+    async def delete_rag_document(
+        collection_id: str, document_id: str, request: Request
+    ) -> None:
+        owner, dsn, _embedder = persistent_rag_context(request)
         try:
             await asyncio.to_thread(
                 delete_persistent_rag_document,
@@ -796,8 +870,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             raise persistent_rag_error(error) from None
 
     @app.get("/api/v1/rag/ingestions/{job_id}", response_model=PersistentRagIngestion)
-    async def persistent_rag_ingestion(job_id: str) -> PersistentRagIngestion:
-        owner, dsn, _embedder = persistent_rag_context()
+    async def persistent_rag_ingestion(
+        job_id: str, request: Request
+    ) -> PersistentRagIngestion:
+        owner, dsn, _embedder = persistent_rag_context(request)
         try:
             result = await asyncio.to_thread(
                 get_persistent_rag_ingestion, dsn, owner, UUID(job_id)
@@ -814,8 +890,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         "/api/v1/rag/ingestions/{job_id}/retry",
         response_model=PersistentRagRetryResponse,
     )
-    async def retry_rag_ingestion(job_id: str) -> PersistentRagRetryResponse:
-        owner, dsn, embedder = persistent_rag_context()
+    async def retry_rag_ingestion(
+        job_id: str, request: Request
+    ) -> PersistentRagRetryResponse:
+        owner, dsn, embedder = persistent_rag_context(request)
         try:
             active_job = UUID(job_id)
         except ValueError:
@@ -842,7 +920,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         collection_id: str, request: Request
     ) -> PersistentRagSearchResult:
         body = await _parse_json_body(request, PersistentRagSearchRequest)
-        owner, dsn, embedder = persistent_rag_context()
+        owner, dsn, embedder = persistent_rag_context(request)
         try:
             active_collection = UUID(collection_id)
         except ValueError:
@@ -869,12 +947,13 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 ) from None
             except PersistentRagError as error:
                 raise persistent_rag_error(error) from None
+        result["items"] = tuple(result["items"])
         return PersistentRagSearchResult(**result)
 
     @app.post("/api/v1/rag/runs", response_model=PersistentRagRun, status_code=201)
     async def create_persistent_rag_run(request: Request) -> PersistentRagRun:
         body = await _parse_json_body(request, PersistentRagRunRequest)
-        owner, dsn, embedder = persistent_rag_context()
+        owner, dsn, embedder = persistent_rag_context(request)
         binding = runtime.provider_bindings.get(body.provider_id)
         if binding is None or body.model_id not in binding.model_ids:
             raise StudioAPIError(
@@ -936,13 +1015,14 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 ) from None
             except PersistentRagError as error:
                 raise persistent_rag_error(error) from None
-        return PersistentRagRun(**result)
+        return _persistent_rag_run_contract(result)
 
     @app.get("/api/v1/rag/runs", response_model=PersistentRagRunPage)
     async def persistent_rag_runs(
+        request: Request,
         collection_id: str = Query(min_length=36, max_length=36),
     ) -> PersistentRagRunPage:
-        owner, dsn, _embedder = persistent_rag_context()
+        owner, dsn, _embedder = persistent_rag_context(request)
         try:
             items = await asyncio.to_thread(
                 list_persistent_rag_runs, dsn, owner, UUID(collection_id)
@@ -952,12 +1032,12 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                 422, "INVALID_IDENTIFIER", "Collection ID is invalid."
             ) from None
         return PersistentRagRunPage(
-            items=tuple(PersistentRagRun(**item) for item in items)
+            items=tuple(_persistent_rag_run_contract(item) for item in items)
         )
 
     @app.get("/api/v1/rag/runs/{run_id}", response_model=PersistentRagRun)
-    async def persistent_rag_run(run_id: str) -> PersistentRagRun:
-        owner, dsn, _embedder = persistent_rag_context()
+    async def persistent_rag_run(run_id: str, request: Request) -> PersistentRagRun:
+        owner, dsn, _embedder = persistent_rag_context(request)
         try:
             result = await asyncio.to_thread(
                 get_persistent_rag_run, dsn, owner, UUID(run_id)
@@ -968,7 +1048,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             ) from None
         except PersistentRagError as error:
             raise persistent_rag_error(error) from None
-        return PersistentRagRun(**result)
+        return _persistent_rag_run_contract(result)
 
     @app.get("/api/v1/agents", response_model=AgentPage)
     async def agents(

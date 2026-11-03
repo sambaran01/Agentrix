@@ -14,6 +14,7 @@ vi.mock("@/lib/studio-api", () => ({
     listProviders: vi.fn(),
     listRagCollections: vi.fn(),
     listRagDocuments: vi.fn(),
+    retryRagIngestion: vi.fn(),
     listPersistentRagRuns: vi.fn(),
     createPersistentRagRun: vi.fn(),
     listPromptInjectionCases: vi.fn(),
@@ -62,6 +63,24 @@ describe("LLM lab execution views", () => {
     await user.click(screen.getByRole("button", { name: "Generate and save answer" }));
     expect(await screen.findByText(/Persisted answer · COMPLETED/)).toBeInTheDocument();
     expect(studioApi.createPersistentRagRun).toHaveBeenCalledWith({ collection_id: "collection-1", provider_id: "fixture", model_id: "model-v1", question: "How long do I have to return an eligible item?", top_k: 5, acknowledge_provider_data_sharing: true });
+  });
+
+  it("offers a bounded retry for a failed persisted ingestion job", async () => {
+    vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider] });
+    const collection = { collection_id: "collection-1", name: "Local", description: null, embedding_provider: "fixture", embedding_model_id: "hash-v1", embedding_dimensions: 16, status: "READY" as const, created_at: "2026-11-03T00:00:00Z" };
+    const failedDocument = { document_id: "document-1", collection_id: "collection-1", filename: "policy.md", mime_type: "text/markdown", file_size: 18, content_sha256: "a".repeat(64), status: "FAILED" as const, chunk_count: 0, ingestion_job_id: "job-1", created_at: "2026-11-03T00:00:00Z" };
+    vi.mocked(studioApi.listRagCollections).mockResolvedValue({ items: [collection] });
+    vi.mocked(studioApi.listRagDocuments).mockResolvedValue({ items: [failedDocument] });
+    vi.mocked(studioApi.listPersistentRagRuns).mockResolvedValue({ items: [] });
+    vi.mocked(studioApi.retryRagIngestion).mockResolvedValue({
+      document: { ...failedDocument, status: "COMPLETED", chunk_count: 1 },
+      ingestion: { job_id: "job-1", document_id: "document-1", status: "COMPLETED", progress: 100, error_code: null, created_at: "2026-11-03T00:00:00Z", completed_at: "2026-11-03T00:00:01Z" },
+    });
+    const user = userEvent.setup();
+    renderPage(<RagLabPage />);
+    const retry = await screen.findByRole("button", { name: "Retry ingestion" });
+    await user.click(retry);
+    expect(studioApi.retryRagIngestion).toHaveBeenCalledWith("job-1");
   });
 
   it("runs only selected registered attacks and labels absence narrowly", async () => {
