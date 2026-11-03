@@ -130,6 +130,28 @@ describe("Studio API client", () => {
     );
   });
 
+  it("uploads the original document bytes to the persistent RAG route without JSON encoding", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      document_id: "doc-1", collection_id: "col-1", filename: "guide.md", mime_type: "text/markdown",
+      file_size: 12, content_sha256: "a".repeat(64), status: "QUEUED", chunk_count: 0,
+      ingestion_job_id: "job-1", created_at: "2026-11-03T00:00:00Z",
+    }), { status: 201, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const file = new File(["# guide"], "guide.md", { type: "text/markdown" });
+
+    const response = await studioApi.uploadRagDocument("col/1", file);
+
+    expect(response.ingestion_job_id).toBe("job-1");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/studio-api/api/v1/rag/collections/col%2F1/documents",
+      expect.objectContaining({ method: "POST", body: file, credentials: "omit", cache: "no-store" }),
+    );
+    const options = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(new Headers(options.headers).get("content-type")).toBe("text/markdown");
+    expect(new Headers(options.headers).get("x-filename")).toBe("guide.md");
+    expect(new Headers(options.headers).has("authorization")).toBe(false);
+  });
+
   it("reports only bounded status and error code from failures", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(

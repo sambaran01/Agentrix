@@ -123,6 +123,115 @@ class RagLabArtifact(StudioContract):
     result: StudioRagEvidence
 
 
+class PersistentRagCollectionRequest(StudioContract):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2048)
+
+
+class PersistentRagCollection(StudioContract):
+    collection_id: str
+    name: str
+    description: str
+    embedding_provider: str
+    embedding_model_id: str
+    embedding_dimensions: int
+    status: Literal["READY"]
+    created_at: datetime
+
+
+class PersistentRagCollectionPage(StudioContract):
+    items: tuple[PersistentRagCollection, ...] = Field(max_length=100)
+
+
+class PersistentRagDocument(StudioContract):
+    document_id: str
+    collection_id: str
+    filename: str
+    mime_type: Literal["text/plain", "text/markdown", "application/pdf"]
+    file_size: int
+    content_sha256: str
+    status: Literal[
+        "QUEUED", "PARSING", "CHUNKING", "EMBEDDING", "INDEXING", "COMPLETED", "FAILED"
+    ]
+    chunk_count: int
+    ingestion_job_id: str
+    created_at: datetime
+
+
+class PersistentRagDocumentPage(StudioContract):
+    items: tuple[PersistentRagDocument, ...] = Field(max_length=100)
+
+
+class PersistentRagIngestion(StudioContract):
+    job_id: str
+    document_id: str
+    status: Literal[
+        "QUEUED", "PARSING", "CHUNKING", "EMBEDDING", "INDEXING", "COMPLETED", "FAILED"
+    ]
+    progress: int = Field(ge=0, le=100)
+    error_code: str | None
+    created_at: datetime
+    completed_at: datetime | None
+
+
+class PersistentRagRetryResponse(StudioContract):
+    document: PersistentRagDocument
+    ingestion: PersistentRagIngestion
+
+
+class PersistentRagSearchRequest(StudioContract):
+    query: str = Field(min_length=1, max_length=16_000)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class PersistentRagRetrievedChunk(StudioContract):
+    chunk_id: str
+    document_id: str
+    filename: str
+    content: str
+    start_char: int
+    end_char: int
+    score: float
+
+
+class PersistentRagSearchResult(StudioContract):
+    collection_id: str
+    query: str
+    items: tuple[PersistentRagRetrievedChunk, ...] = Field(max_length=20)
+    latency_ms: float = Field(ge=0)
+
+
+class PersistentRagRunRequest(StudioContract):
+    collection_id: str
+    provider_id: str = Field(min_length=1, max_length=64)
+    model_id: str = Field(min_length=1, max_length=256)
+    question: str = Field(min_length=1, max_length=16_000)
+    top_k: int = Field(default=5, ge=1, le=20)
+    acknowledge_provider_data_sharing: bool
+
+
+class PersistentRagRun(StudioContract):
+    run_id: str
+    collection_id: str
+    question: str
+    status: Literal["COMPLETED", "FAILED"]
+    error_code: str | None = None
+    evaluation: dict[str, object]
+    answer: str | None
+    citations: tuple[dict[str, object], ...] = Field(max_length=20)
+    retrieved_chunks: tuple[PersistentRagRetrievedChunk, ...] = Field(max_length=20)
+    retrieval_latency_ms: float | None
+    generation_latency_ms: float | None
+    usage: dict[str, int] | None
+    provider_id: str
+    model_id: str
+    created_at: datetime
+
+
+class PersistentRagRunPage(StudioContract):
+    items: tuple[PersistentRagRun, ...] = Field(max_length=100)
+
+
 EvaluationArtifactKind = Literal[
     "rag_evaluation",
     "groundedness",

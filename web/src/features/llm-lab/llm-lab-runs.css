@@ -28,4 +28,17 @@
 .llm-lab-case-results { display:grid; gap:7px; margin:14px 0; }
 .llm-lab-case-results article { display:grid; grid-template-columns:minmax(120px,1fr) auto auto auto minmax(140px,1.3fr); gap:10px; align-items:center; border-top:1px solid var(--border); padding:9px 0; color:var(--muted); font-size:10px; overflow-wrap:anywhere; }
 .llm-lab-case-results article strong { color:var(--ink); }
+.rag-inline-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) auto; gap:10px; align-items:end; margin:12px 0; }
+.rag-inline-form label,.rag-select-label { display:grid; gap:6px; color:var(--ink); font-size:11px; }
+.rag-inline-form input,.rag-select-label select,.llm-lab-run-page>section>label input,.llm-lab-run-page>section>label textarea,.rag-actions select { min-width:0; border:1px solid var(--border); border-radius:6px; padding:9px; background:var(--surface-raised); color:var(--ink); font:inherit; }
+.rag-document-list,.rag-chunk-list,.rag-history-list { display:grid; gap:8px; margin-top:12px; }
+.rag-document-list article,.rag-chunk-list article,.rag-run-result { display:grid; gap:6px; padding:12px; border:1px solid var(--border); border-radius:6px; color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
+.rag-document-list strong,.rag-chunk-list strong,.rag-run-result h3 { color:var(--ink); }
+.rag-document-list small,.rag-chunk-list small { font-family:var(--mono); }
+.rag-chunk-list article header { display:flex; justify-content:space-between; gap:12px; }
+.rag-chunk-list article p,.rag-run-result p { margin:0; white-space:pre-wrap; }
+.rag-actions { display:flex; flex-wrap:wrap; gap:10px; align-items:end; margin:12px 0; }
+.rag-actions label { display:grid; gap:6px; min-width:220px; color:var(--ink); font-size:11px; }
+.rag-history-list button { text-align:left; }
+@media(max-width:750px) { .rag-inline-form { grid-template-columns:1fr; }.rag-actions { align-items:stretch; flex-direction:column; }.rag-actions label { min-width:0; }.rag-chunk-list article header { flex-direction:column; } }
 @media(max-width:750px) { .llm-lab-run-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }.llm-lab-case-results article { grid-template-columns:1fr 1fr; }.llm-lab-run-load { align-items:stretch; flex-direction:column; } }

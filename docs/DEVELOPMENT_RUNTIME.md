@@ -149,6 +149,14 @@ an external provider without intentionally authorizing the call and its cost.
 The browser cannot supply a provider URL, credential, shell command, or worker
 token.
 
+The persistent RAG routes additionally require `AGENTRIX_DATABASE_URL` and a
+trusted UUID in `AGENTRIX_STUDIO_RAG_OWNER_ID`. This is a local single-owner
+configuration; do not take the owner ID from browser request data. Apply the
+coordinator migrations only after validating them on an isolated pgvector test
+database. The M11.6.2 migration/browser acceptance is still pending, so do not
+use the RAG persistence routes against development data until that acceptance
+is completed.
+
 In another terminal, start Vite with explicit loopback targets:
 
 ```powershell

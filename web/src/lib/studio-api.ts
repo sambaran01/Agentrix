@@ -438,6 +438,79 @@ export interface StudioRagLabCapabilities {
   live_provider_calls_enabled: boolean;
 }
 
+export interface StudioRagCollection {
+  collection_id: string;
+  name: string;
+  description: string | null;
+  embedding_provider: string;
+  embedding_model_id: string;
+  embedding_dimensions: number;
+  status: "READY" | "INGESTING" | "FAILED";
+  created_at: string;
+}
+
+export interface StudioRagCollectionPage { items: StudioRagCollection[] }
+export interface StudioRagDocument {
+  document_id: string;
+  collection_id: string;
+  filename: string;
+  mime_type: string;
+  file_size: number;
+  content_sha256: string;
+  status: "QUEUED" | "PARSING" | "CHUNKING" | "EMBEDDING" | "INDEXING" | "COMPLETED" | "FAILED";
+  chunk_count: number;
+  ingestion_job_id: string;
+  created_at: string;
+}
+export interface StudioRagDocumentPage { items: StudioRagDocument[] }
+export interface StudioRagIngestion {
+  job_id: string;
+  document_id: string;
+  status: StudioRagDocument["status"];
+  progress: number;
+  error_code: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+export interface StudioRagRetrievedChunk {
+  chunk_id: string;
+  document_id: string;
+  filename: string;
+  content: string;
+  start_char: number;
+  end_char: number;
+  score: number;
+}
+export interface StudioRagSearchResult {
+  collection_id: string;
+  query: string;
+  items: StudioRagRetrievedChunk[];
+  latency_ms: number;
+}
+export interface StudioRagCitation {
+  chunk_id: string;
+  document_id: string;
+  filename: string;
+  start_char: number;
+  end_char: number;
+}
+export interface StudioPersistentRagRun {
+  run_id: string;
+  collection_id: string;
+  question: string;
+  status: "COMPLETED" | "FAILED";
+  answer: string | null;
+  citations: StudioRagCitation[];
+  retrieved_chunks: StudioRagRetrievedChunk[];
+  retrieval_latency_ms: number | null;
+  generation_latency_ms: number | null;
+  usage: { input_tokens: number; output_tokens: number; total_tokens: number } | null;
+  provider_id: string;
+  model_id: string;
+  created_at: string;
+}
+export interface StudioPersistentRagRunPage { items: StudioPersistentRagRun[] }
+
 export interface StudioGroundednessRequest {
   provider_id: string;
   model_id: string;
@@ -749,6 +822,38 @@ export const studioApi = {
   },
   getRagLabCapabilities(signal?: AbortSignal): Promise<StudioRagLabCapabilities> {
     return request("/evaluations/rag-lab/capabilities", { signal });
+  },
+  listRagCollections(signal?: AbortSignal): Promise<StudioRagCollectionPage> {
+    return request("/rag/collections", { signal });
+  },
+  createRagCollection(body: { name: string; description?: string }, signal?: AbortSignal): Promise<StudioRagCollection> {
+    return request("/rag/collections", { method: "POST", body: JSON.stringify(body), signal });
+  },
+  listRagDocuments(collectionId: string, signal?: AbortSignal): Promise<StudioRagDocumentPage> {
+    return request(`/rag/collections/${segment(collectionId)}/documents`, { signal });
+  },
+  uploadRagDocument(collectionId: string, file: File, signal?: AbortSignal): Promise<StudioRagDocument> {
+    return request(`/rag/collections/${segment(collectionId)}/documents`, {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": file.type || "application/octet-stream", "X-Filename": file.name },
+      signal,
+    });
+  },
+  getRagIngestion(jobId: string, signal?: AbortSignal): Promise<StudioRagIngestion> {
+    return request(`/rag/ingestions/${segment(jobId)}`, { signal });
+  },
+  searchRagCollection(collectionId: string, body: { query: string; top_k: number; metadata_filter?: Record<string, string | number | boolean> }, signal?: AbortSignal): Promise<StudioRagSearchResult> {
+    return request(`/rag/collections/${segment(collectionId)}/search`, { method: "POST", body: JSON.stringify(body), signal });
+  },
+  createPersistentRagRun(body: { collection_id: string; provider_id: string; model_id: string; question: string; top_k: number; acknowledge_provider_data_sharing: boolean }, signal?: AbortSignal): Promise<StudioPersistentRagRun> {
+    return request("/rag/runs", { method: "POST", body: JSON.stringify(body), signal });
+  },
+  listPersistentRagRuns(collectionId: string, signal?: AbortSignal): Promise<StudioPersistentRagRunPage> {
+    return request(`/rag/runs${queryString({ collection_id: collectionId, limit: 50 })}`, { signal });
+  },
+  getPersistentRagRun(runId: string, signal?: AbortSignal): Promise<StudioPersistentRagRun> {
+    return request(`/rag/runs/${segment(runId)}`, { signal });
   },
   runPromptInjection(
     body: StudioPromptInjectionRequest,

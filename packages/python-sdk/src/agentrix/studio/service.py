@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
+from uuid import UUID
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -64,6 +65,7 @@ from agentrix.plugins import (
 from agentrix.rag.embeddings import (
     DeterministicFakeEmbeddings,
     EmbeddingContractError,
+    EmbeddingProvider,
     RemoteEmbeddings,
     configured_embedding_provider,
 )
@@ -103,6 +105,7 @@ from agentrix.studio.contracts import (
     ScenarioValidationResponse,
     StudioHealth,
 )
+from agentrix.studio.document_parser import DocumentParseError
 from agentrix.studio.lab_contracts import (
     CampaignCasePage,
     CampaignCaseSummary,
@@ -111,6 +114,18 @@ from agentrix.studio.lab_contracts import (
     EvaluationArtifactHistoryItem,
     EvaluationArtifactHistoryPage,
     EvaluationArtifactKind,
+    PersistentRagCollection,
+    PersistentRagCollectionPage,
+    PersistentRagCollectionRequest,
+    PersistentRagDocument,
+    PersistentRagDocumentPage,
+    PersistentRagIngestion,
+    PersistentRagRetryResponse,
+    PersistentRagRun,
+    PersistentRagRunPage,
+    PersistentRagRunRequest,
+    PersistentRagSearchRequest,
+    PersistentRagSearchResult,
     RagLabArtifact,
     RagLabCapabilities,
     RagLabRequest,
@@ -127,6 +142,39 @@ from agentrix.studio.middleware import (
     OriginCheckMiddleware,
     RequestBodyLimitMiddleware,
     SecurityHeadersMiddleware,
+)
+from agentrix.studio.persistent_rag import (
+    PersistentRagError,
+    generate_rag_answer,
+    recover_interrupted_ingestions,
+    upload_and_ingest,
+)
+from agentrix.studio.persistent_rag import (
+    create_collection as create_persistent_rag_collection,
+)
+from agentrix.studio.persistent_rag import (
+    delete_document as delete_persistent_rag_document,
+)
+from agentrix.studio.persistent_rag import (
+    get_run as get_persistent_rag_run,
+)
+from agentrix.studio.persistent_rag import (
+    ingestion_status as get_persistent_rag_ingestion,
+)
+from agentrix.studio.persistent_rag import (
+    list_collections as list_persistent_rag_collections,
+)
+from agentrix.studio.persistent_rag import (
+    list_documents as list_persistent_rag_documents,
+)
+from agentrix.studio.persistent_rag import (
+    list_runs as list_persistent_rag_runs,
+)
+from agentrix.studio.persistent_rag import (
+    retry_ingestion as retry_persistent_rag_ingestion,
+)
+from agentrix.studio.persistent_rag import (
+    search_collection as search_persistent_rag_collection,
 )
 from agentrix.studio.providers import (
     default_bedrock_provider_binding,
@@ -512,6 +560,22 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     )
     app.state.studio = runtime
 
+    rag_owner_id = active_settings.rag_owner_id
+    rag_database_url = active_settings.rag_database_url
+    if rag_owner_id is not None and rag_database_url:
+
+        @app.on_event("startup")
+        async def recover_persistent_rag_jobs() -> None:
+            try:
+                await asyncio.to_thread(
+                    recover_interrupted_ingestions,
+                    rag_database_url,
+                    rag_owner_id,
+                )
+            except PersistentRagError:
+                # Do not leak DSNs or database details through startup logs.
+                raise RuntimeError("Persistent RAG startup recovery failed") from None
+
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost", "::1", "[::1]"],
@@ -574,6 +638,337 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             agent_count=len(runtime.agent_ids),
             provider_count=len(runtime.provider_page().items),
         )
+
+    def persistent_rag_context() -> tuple[UUID, str, EmbeddingProvider]:
+        owner = active_settings.rag_owner_id
+        dsn = active_settings.rag_database_url
+        embedder = active_settings.rag_embedding_provider
+        if owner is None or dsn is None:
+            raise StudioAPIError(
+                503,
+                "PERSISTENT_RAG_UNCONFIGURED",
+                "Persistent RAG requires trusted local owner and database "
+                "configuration.",
+            )
+        if embedder is None:
+            raise StudioAPIError(
+                503,
+                "EMBEDDING_PROVIDER_UNCONFIGURED",
+                "Configure a supported embedding provider on the local Studio server.",
+            )
+        return owner, dsn, embedder
+
+    def persistent_rag_error(error: PersistentRagError) -> StudioAPIError:
+        status = 404 if error.code.endswith("NOT_FOUND") else 409
+        return StudioAPIError(status, error.code, "Persistent RAG operation failed.")
+
+    @app.get("/api/v1/rag/collections", response_model=PersistentRagCollectionPage)
+    async def persistent_rag_collections() -> PersistentRagCollectionPage:
+        owner, dsn, embedder = persistent_rag_context()
+        del embedder
+        try:
+            items = await asyncio.to_thread(list_persistent_rag_collections, dsn, owner)
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+        return PersistentRagCollectionPage(
+            items=tuple(PersistentRagCollection(**item) for item in items)
+        )
+
+    @app.post(
+        "/api/v1/rag/collections",
+        response_model=PersistentRagCollection,
+        status_code=201,
+    )
+    async def create_persistent_rag_collection_route(
+        request: Request,
+    ) -> PersistentRagCollection:
+        body = await _parse_json_body(request, PersistentRagCollectionRequest)
+        owner, dsn, embedder = persistent_rag_context()
+        try:
+            result = await asyncio.to_thread(
+                create_persistent_rag_collection,
+                dsn,
+                owner,
+                body.name,
+                body.description,
+                embedder,
+            )
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+        return PersistentRagCollection(**result)
+
+    @app.post(
+        "/api/v1/rag/collections/{collection_id}/documents",
+        response_model=PersistentRagDocument,
+        status_code=201,
+    )
+    async def upload_persistent_rag_document(
+        collection_id: str,
+        request: Request,
+        chunk_size: int = Query(default=16_384, ge=256, le=16_384),
+        overlap: int = Query(default=512, ge=0, le=4096),
+    ) -> PersistentRagDocument:
+        owner, dsn, embedder = persistent_rag_context()
+        try:
+            active_collection = UUID(collection_id)
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Collection ID is invalid."
+            ) from None
+        filename = request.headers.get("x-filename", "")
+        mime_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
+        data = await request.body()
+        if len(data) > 1 * 1024 * 1024:
+            raise StudioAPIError(
+                413, "UPLOAD_TOO_LARGE", "Document exceeds the 1 MiB upload limit."
+            )
+        if overlap >= chunk_size:
+            raise StudioAPIError(
+                422,
+                "INVALID_CHUNKING",
+                "Chunk overlap must be smaller than chunk size.",
+            )
+        async with runtime.operations.slot():
+            try:
+                document, _job = await asyncio.to_thread(
+                    upload_and_ingest,
+                    dsn,
+                    owner,
+                    active_collection,
+                    filename,
+                    mime_type,
+                    data,
+                    embedder,
+                    chunk_size=chunk_size,
+                    overlap=overlap,
+                )
+            except DocumentParseError:
+                raise StudioAPIError(
+                    422, "INVALID_DOCUMENT", "Document could not be parsed safely."
+                ) from None
+            except PersistentRagError as error:
+                raise persistent_rag_error(error) from None
+            except ValueError:
+                raise StudioAPIError(
+                    422, "INVALID_DOCUMENT", "Document ingestion input is invalid."
+                ) from None
+        return PersistentRagDocument(**document)
+
+    @app.get(
+        "/api/v1/rag/collections/{collection_id}/documents",
+        response_model=PersistentRagDocumentPage,
+    )
+    async def persistent_rag_documents(collection_id: str) -> PersistentRagDocumentPage:
+        owner, dsn, _embedder = persistent_rag_context()
+        try:
+            items = await asyncio.to_thread(
+                list_persistent_rag_documents, dsn, owner, UUID(collection_id)
+            )
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Collection ID is invalid."
+            ) from None
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+        return PersistentRagDocumentPage(
+            items=tuple(PersistentRagDocument(**item) for item in items)
+        )
+
+    @app.delete(
+        "/api/v1/rag/collections/{collection_id}/documents/{document_id}",
+        status_code=204,
+    )
+    async def delete_rag_document(collection_id: str, document_id: str) -> None:
+        owner, dsn, _embedder = persistent_rag_context()
+        try:
+            await asyncio.to_thread(
+                delete_persistent_rag_document,
+                dsn,
+                owner,
+                UUID(collection_id),
+                UUID(document_id),
+            )
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Document identifier is invalid."
+            ) from None
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+
+    @app.get("/api/v1/rag/ingestions/{job_id}", response_model=PersistentRagIngestion)
+    async def persistent_rag_ingestion(job_id: str) -> PersistentRagIngestion:
+        owner, dsn, _embedder = persistent_rag_context()
+        try:
+            result = await asyncio.to_thread(
+                get_persistent_rag_ingestion, dsn, owner, UUID(job_id)
+            )
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Ingestion ID is invalid."
+            ) from None
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+        return PersistentRagIngestion(**result)
+
+    @app.post(
+        "/api/v1/rag/ingestions/{job_id}/retry",
+        response_model=PersistentRagRetryResponse,
+    )
+    async def retry_rag_ingestion(job_id: str) -> PersistentRagRetryResponse:
+        owner, dsn, embedder = persistent_rag_context()
+        try:
+            active_job = UUID(job_id)
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Ingestion ID is invalid."
+            ) from None
+        async with runtime.operations.slot():
+            try:
+                document, ingestion = await asyncio.to_thread(
+                    retry_persistent_rag_ingestion, dsn, owner, active_job, embedder
+                )
+            except PersistentRagError as error:
+                raise persistent_rag_error(error) from None
+        return PersistentRagRetryResponse(
+            document=PersistentRagDocument(**document),
+            ingestion=PersistentRagIngestion(**ingestion),
+        )
+
+    @app.post(
+        "/api/v1/rag/collections/{collection_id}/search",
+        response_model=PersistentRagSearchResult,
+    )
+    async def persistent_rag_search(
+        collection_id: str, request: Request
+    ) -> PersistentRagSearchResult:
+        body = await _parse_json_body(request, PersistentRagSearchRequest)
+        owner, dsn, embedder = persistent_rag_context()
+        try:
+            active_collection = UUID(collection_id)
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Collection ID is invalid."
+            ) from None
+        async with runtime.operations.slot():
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        search_persistent_rag_collection,
+                        dsn,
+                        owner,
+                        active_collection,
+                        body.query,
+                        body.top_k,
+                        embedder,
+                    ),
+                    timeout=active_settings.operation_timeout_seconds,
+                )
+            except TimeoutError:
+                raise StudioAPIError(
+                    408, "RAG_SEARCH_TIMEOUT", "RAG search timed out."
+                ) from None
+            except PersistentRagError as error:
+                raise persistent_rag_error(error) from None
+        return PersistentRagSearchResult(**result)
+
+    @app.post("/api/v1/rag/runs", response_model=PersistentRagRun, status_code=201)
+    async def create_persistent_rag_run(request: Request) -> PersistentRagRun:
+        body = await _parse_json_body(request, PersistentRagRunRequest)
+        owner, dsn, embedder = persistent_rag_context()
+        binding = runtime.provider_bindings.get(body.provider_id)
+        if binding is None or body.model_id not in binding.model_ids:
+            raise StudioAPIError(
+                422, "MODEL_NOT_REGISTERED", "Selected model is not registered."
+            )
+        if not body.acknowledge_provider_data_sharing:
+            raise StudioAPIError(
+                422,
+                "PROVIDER_CALL_NOT_ACKNOWLEDGED",
+                "Acknowledge provider data sharing before generation.",
+            )
+        if (
+            binding.requires_live_opt_in
+            and not active_settings.allow_live_provider_calls
+        ):
+            raise StudioAPIError(
+                409, "LIVE_CALLS_DISABLED", "Live provider calls are disabled."
+            )
+        if (
+            isinstance(embedder, RemoteEmbeddings)
+            and not active_settings.allow_live_provider_calls
+        ):
+            raise StudioAPIError(
+                409, "LIVE_CALLS_DISABLED", "Live embedding calls are disabled."
+            )
+        if (
+            isinstance(embedder, DeterministicFakeEmbeddings)
+            and not active_settings.allow_test_embeddings
+        ):
+            raise StudioAPIError(
+                409,
+                "TEST_EMBEDDINGS_DISABLED",
+                "Deterministic embeddings are disabled.",
+            )
+        try:
+            collection = UUID(body.collection_id)
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Collection ID is invalid."
+            ) from None
+        async with runtime.operations.slot():
+            try:
+                result = await asyncio.wait_for(
+                    generate_rag_answer(
+                        dsn,
+                        owner,
+                        collection,
+                        body.question,
+                        body.top_k,
+                        embedder,
+                        binding,
+                        body.model_id,
+                    ),
+                    timeout=active_settings.operation_timeout_seconds,
+                )
+            except TimeoutError:
+                raise StudioAPIError(
+                    408, "RAG_RUN_TIMEOUT", "RAG run timed out."
+                ) from None
+            except PersistentRagError as error:
+                raise persistent_rag_error(error) from None
+        return PersistentRagRun(**result)
+
+    @app.get("/api/v1/rag/runs", response_model=PersistentRagRunPage)
+    async def persistent_rag_runs(
+        collection_id: str = Query(min_length=36, max_length=36),
+    ) -> PersistentRagRunPage:
+        owner, dsn, _embedder = persistent_rag_context()
+        try:
+            items = await asyncio.to_thread(
+                list_persistent_rag_runs, dsn, owner, UUID(collection_id)
+            )
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Collection ID is invalid."
+            ) from None
+        return PersistentRagRunPage(
+            items=tuple(PersistentRagRun(**item) for item in items)
+        )
+
+    @app.get("/api/v1/rag/runs/{run_id}", response_model=PersistentRagRun)
+    async def persistent_rag_run(run_id: str) -> PersistentRagRun:
+        owner, dsn, _embedder = persistent_rag_context()
+        try:
+            result = await asyncio.to_thread(
+                get_persistent_rag_run, dsn, owner, UUID(run_id)
+            )
+        except ValueError:
+            raise StudioAPIError(
+                422, "INVALID_IDENTIFIER", "Run ID is invalid."
+            ) from None
+        except PersistentRagError as error:
+            raise persistent_rag_error(error) from None
+        return PersistentRagRun(**result)
 
     @app.get("/api/v1/agents", response_model=AgentPage)
     async def agents(

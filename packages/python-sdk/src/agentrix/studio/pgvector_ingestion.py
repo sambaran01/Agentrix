@@ -43,6 +43,8 @@ class PgVectorIngestionResult:
 @dataclass(frozen=True, slots=True)
 class _ChunkRow:
     owner_id: UUID
+    collection_id: UUID | None
+    document_id: UUID | None
     corpus_id: str
     corpus_version: str
     source_id: str
@@ -67,6 +69,8 @@ def persist_corpus_pgvector(
     corpus: CorpusBuild,
     *,
     owner_id: UUID | str,
+    collection_id: UUID | str | None = None,
+    document_id: UUID | str | None = None,
     dsn: str,
     embedding_provider: EmbeddingProvider,
     embeddings: object,
@@ -81,6 +85,10 @@ def persist_corpus_pgvector(
     back the whole batch. No SQL identifier or owner value is interpolated.
     """
     active_owner = _owner_uuid(owner_id)
+    active_collection = None if collection_id is None else _owner_uuid(collection_id)
+    active_document = None if document_id is None else _owner_uuid(document_id)
+    if (active_collection is None) != (active_document is None):
+        raise ValueError("collection and document IDs must be supplied together")
     if not isinstance(corpus, CorpusBuild):
         raise ValueError("corpus must be a validated CorpusBuild")
     # CorpusBuild is frozen, but chunk metadata values are nested mutable JSON.
@@ -153,6 +161,8 @@ def persist_corpus_pgvector(
         rows.append(
             _ChunkRow(
                 owner_id=active_owner,
+                collection_id=active_collection,
+                document_id=active_document,
                 corpus_id=corpus.manifest.corpus_id,
                 corpus_version=corpus.manifest.corpus_version,
                 source_id=chunk.source_id,
@@ -260,6 +270,8 @@ def _parameters(
 ) -> tuple[object, ...]:
     return (
         row.owner_id,
+        row.collection_id,
+        row.document_id,
         row.corpus_id,
         row.corpus_version,
         row.source_id,
@@ -283,6 +295,8 @@ def _parameters(
 
 def _identity_fingerprints(row: _ChunkRow) -> tuple[object, ...]:
     return (
+        row.collection_id,
+        row.document_id,
         row.corpus_version,
         row.source_id,
         row.source_version,
@@ -299,19 +313,21 @@ def _identity_fingerprints(row: _ChunkRow) -> tuple[object, ...]:
 
 _INSERT_SQL = """\
 INSERT INTO public.agentrix_rag_chunks (
-    owner_id, corpus_id, corpus_version, source_id, source_version, chunk_id,
+    owner_id, collection_id, document_id, corpus_id, corpus_version,
+    source_id, source_version, chunk_id,
     start_char, end_char, content, content_sha256, source_sha256,
     metadata_sha256, metadata, embedding_provider, embedding_model_id,
     embedding_normalization, embedding_dimensions, embedding_sha256, embedding
 ) VALUES (
-    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
     %s::vector
 ) ON CONFLICT (owner_id, corpus_id, chunk_id) DO NOTHING
 RETURNING chunk_id
 """
 
 _MATCHING_ROW_SQL = """\
-SELECT corpus_version, source_id, source_version, content_sha256, source_sha256,
+SELECT collection_id, document_id, corpus_version, source_id, source_version,
+       content_sha256, source_sha256,
        metadata_sha256, embedding_provider, embedding_model_id,
        embedding_normalization, embedding_dimensions, embedding_sha256
 FROM public.agentrix_rag_chunks

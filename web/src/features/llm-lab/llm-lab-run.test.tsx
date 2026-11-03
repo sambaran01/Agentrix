@@ -12,9 +12,10 @@ import { RagLabPage } from "./rag-lab-page";
 vi.mock("@/lib/studio-api", () => ({
   studioApi: {
     listProviders: vi.fn(),
-    getRagLabCapabilities: vi.fn(),
-    runRagLab: vi.fn(),
-    getRagLab: vi.fn(),
+    listRagCollections: vi.fn(),
+    listRagDocuments: vi.fn(),
+    listPersistentRagRuns: vi.fn(),
+    createPersistentRagRun: vi.fn(),
     listPromptInjectionCases: vi.fn(),
     runPromptInjection: vi.fn(),
     getPromptInjection: vi.fn(),
@@ -30,7 +31,7 @@ const provider: StudioProviderSummary = {
   supports_seed: false,
   configured: true,
   secret_configured: false,
-  live_calls_enabled: false,
+  live_calls_enabled: true,
   health_status: "not_checked",
 };
 
@@ -42,35 +43,25 @@ function renderPage(page: React.ReactNode) {
 describe("LLM lab execution views", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("runs the RAG form only after explicit data-sharing acknowledgement", async () => {
+  it("submits a persistent RAG run only after explicit data-sharing acknowledgement", async () => {
     vi.mocked(studioApi.listProviders).mockResolvedValue({ items: [provider] });
-    vi.mocked(studioApi.getRagLabCapabilities).mockResolvedValue({
-      embedding_configured: true,
-      embedding_provider: "fixture",
-      embedding_model_id: "hash-v1",
-      embedding_dimension: 16,
-      embedding_evidence_scope: "deterministic_fake_embeddings",
-      test_embeddings_enabled: true,
-      qdrant_available: true,
-      live_provider_calls_enabled: false,
-    });
-    vi.mocked(studioApi.runRagLab).mockResolvedValue({ artifact_id: "artifact", artifact_schema_version: 1, result: {
-      corpus_manifest_digest: "sha256:abc", embedding_provider: "fixture", embedding_model_id: "hash-v1", embedding_dimension: 16,
-      embedding_evidence_scope: "deterministic_fake_embeddings", chunk_ids: [], retrieved_document_ids: [],
-      retrieval_metrics: { k: 5, status: "UNAVAILABLE", recall_at_k: null, precision_at_k: null, hit_rate_at_k: null, mean_reciprocal_rank: null, ndcg_at_k: null, ranked_unique_document_ids: [], duplicate_count: 0, unjudged_document_ids: [] },
-      answer_validation: { passed: false, evidence_scope: "deterministic_fixture_checks", checks: [], retrieved_document_ids: [] },
-      citation_ids: [], answer_sha256: "a".repeat(64), latency_seconds: 0.2, usage: null, provider_id: "fixture", model_id: "model-v1",
-    } });
+    const collection = { collection_id: "collection-1", name: "Local", description: null, embedding_provider: "fixture", embedding_model_id: "hash-v1", embedding_dimensions: 16, status: "READY" as const, created_at: "2026-11-03T00:00:00Z" };
+    vi.mocked(studioApi.listRagCollections).mockResolvedValue({ items: [collection] });
+    vi.mocked(studioApi.listRagDocuments).mockResolvedValue({ items: [] });
+    vi.mocked(studioApi.listPersistentRagRuns).mockResolvedValue({ items: [] });
+    vi.mocked(studioApi.createPersistentRagRun).mockResolvedValue({ run_id: "rag-run-1", collection_id: "collection-1", question: "How long do I have to return an eligible item?", status: "COMPLETED", answer: "Thirty days.", citations: [], retrieved_chunks: [], retrieval_latency_ms: 3, generation_latency_ms: 8, usage: null, provider_id: "fixture", model_id: "model-v1", created_at: "2026-11-03T00:00:00Z" });
     const user = userEvent.setup();
     renderPage(<RagLabPage />);
     await screen.findByRole("option", { name: "fixture / model-v1" });
     await user.selectOptions(screen.getByLabelText("Answer model"), "fixture/model-v1");
-    await user.click(screen.getByRole("button", { name: "Run RAG test" }));
-    expect(studioApi.runRagLab).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("checkbox", { name: /I understand this run sends document text/ }));
-    await user.click(screen.getByRole("button", { name: "Run RAG test" }));
-    expect(await screen.findByText(/Persisted RAG execution evidence/)).toBeInTheDocument();
-    expect(studioApi.runRagLab).toHaveBeenCalledTimes(1);
+    await user.type(screen.getByLabelText("Question"), "How long do I have to return an eligible item?");
+    await user.click(screen.getByRole("button", { name: "Generate and save answer" }));
+    expect(studioApi.createPersistentRagRun).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Acknowledge that retrieved document text/);
+    await user.click(screen.getByRole("checkbox", { name: /I acknowledge that the question/ }));
+    await user.click(screen.getByRole("button", { name: "Generate and save answer" }));
+    expect(await screen.findByText(/Persisted answer · COMPLETED/)).toBeInTheDocument();
+    expect(studioApi.createPersistentRagRun).toHaveBeenCalledWith({ collection_id: "collection-1", provider_id: "fixture", model_id: "model-v1", question: "How long do I have to return an eligible item?", top_k: 5, acknowledge_provider_data_sharing: true });
   });
 
   it("runs only selected registered attacks and labels absence narrowly", async () => {
