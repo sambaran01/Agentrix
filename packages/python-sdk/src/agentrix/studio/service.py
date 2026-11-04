@@ -106,6 +106,13 @@ from agentrix.studio.contracts import (
     StudioHealth,
 )
 from agentrix.studio.document_parser import DocumentParseError
+from agentrix.studio.evaluation_lab import (
+    EvaluationLabError,
+)
+from agentrix.studio.evaluation_lab import (
+    recover_interrupted_jobs as recover_eval_jobs,
+)
+from agentrix.studio.evaluation_routes import evaluation_router
 from agentrix.studio.lab_contracts import (
     CampaignCasePage,
     CampaignCaseSummary,
@@ -573,11 +580,14 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         openapi_url=None,
     )
     app.state.studio = runtime
+    app.include_router(evaluation_router(runtime, active_settings.rag_database_url))
 
     rag_database_url = active_settings.rag_database_url
     rag_coordinator_url = active_settings.rag_coordinator_url
     recovered_rag_owners: set[UUID] = set()
     rag_recovery_lock = asyncio.Lock()
+    recovered_eval_owners: set[UUID] = set()
+    eval_recovery_lock = asyncio.Lock()
 
     app.add_middleware(
         TrustedHostMiddleware,
@@ -597,8 +607,11 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        if request.url.path == "/api/v1/rag" or request.url.path.startswith(
-            "/api/v1/rag/"
+        if (
+            request.url.path == "/api/v1/rag"
+            or request.url.path.startswith("/api/v1/rag/")
+            or request.url.path == "/api/v1/evaluation-lab"
+            or request.url.path.startswith("/api/v1/evaluation-lab/")
         ):
             if rag_coordinator_url is None:
                 return JSONResponse(
@@ -636,6 +649,28 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                     },
                 )
             request.state.rag_owner_id = owner
+            if (
+                rag_database_url is not None
+                and request.url.path.startswith("/api/v1/evaluation-lab")
+                and owner not in recovered_eval_owners
+            ):
+                async with eval_recovery_lock:
+                    if owner not in recovered_eval_owners:
+                        try:
+                            await asyncio.to_thread(
+                                recover_eval_jobs, rag_database_url, owner
+                            )
+                        except EvaluationLabError:
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": {
+                                        "code": "EVALUATION_RECOVERY_UNAVAILABLE",
+                                        "message": "Evaluation recovery unavailable.",
+                                    }
+                                },
+                            )
+                        recovered_eval_owners.add(owner)
             if rag_database_url is not None and owner not in recovered_rag_owners:
                 async with rag_recovery_lock:
                     if owner not in recovered_rag_owners:
@@ -688,6 +723,10 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             if status_code == 404
             else ("REQUEST_REJECTED", "The local request could not be completed.")
         )
+        if isinstance(error.detail, str) and re.fullmatch(
+            r"[A-Z][A-Z0-9_]{1,63}", error.detail
+        ):
+            code = error.detail
         body = ErrorResponse(error=ErrorBody(code=code, message=message))
         return JSONResponse(
             status_code=status_code, content=body.model_dump(mode="json")

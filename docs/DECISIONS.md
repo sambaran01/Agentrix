@@ -1585,3 +1585,76 @@ provide one shared transactional limiter store before enabling Groq there. No
 fallback to process-local counters is allowed as proof of aggregate quotas.
 Provider headers/errors can tighten local cooldowns, but local counters never
 claim exact provider-side remaining quota.
+
+## ADR-049 — Persist local Evaluation Lab evidence with explicit unknown outcomes (2026-11-03)
+
+### Status
+
+Accepted architecture for M11.7; implementation and acceptance remain pending.
+See [M11.7 acceptance](M11_7_EVALUATION_AND_JUDGE_ACCEPTANCE.md).
+
+### Decision
+
+Keep dataset evaluation and configurable model judging in the trusted local
+Python Studio service, using owner-scoped PostgreSQL records and the existing
+coordinator operator-session authority. These evaluation jobs are distinct from
+Rust durable workflow runs. Use immutable dataset and rubric revisions; pin
+generation and judge configuration to those revisions. Canonical dataset
+fingerprints identify input snapshots and make no quality claim.
+
+Persist an invocation claim before calling a registered model binding. A timeout
+or process interruption after invocation cannot prove that a remote effect did
+not occur. Preserve the attempt as `OUTCOME_UNKNOWN`; resume only unclaimed
+work, and require an explicit replacement decision before repeating ambiguous
+work. Preserve prior observations rather than overwriting their history. No
+exactly-once provider-call guarantee is implied.
+
+Explicit cancellation persists the parent job's `CANCELLED` state before
+cancelling local tasks. This parent state fences new case claims. Never-claimed
+cases remain `QUEUED`, meaning pending work that is not authorized to execute
+until explicit resume. Claimed calls interrupted by cancellation become
+`OUTCOME_UNKNOWN`. Explicit resume may reactivate a cancelled or interrupted
+job only when unclaimed cases remain, and executes only those queued cases;
+it leaves unknown attempts untouched. A completed resume still reports an
+unknown outcome if an earlier ambiguous case remains unresolved.
+
+Keep deterministic measurements separate from fallible judge assessments.
+Normalize configurable criterion ranges before combining weights, retain invalid
+responses in validity denominators, and record original answer positions in
+reversed pairwise comparisons. A position-sensitive outcome is an observation,
+not a general claim of provider bias. RAG evaluation links the original persisted
+owner-scoped evidence; missing relevance labels or verified price evidence
+remains unavailable rather than synthesized.
+
+Repeated-judge validity uses all requested observations as its denominator;
+score summaries use only valid observations. Population variance and standard
+deviation describe those observed scores. Score agreement is the fraction of
+valid observation pairs with equal normalized weighted scores; pass stability
+is the larger of the passing and failing valid counts divided by the valid
+count. A single valid observation has agreement and stability of one, without
+establishing repeatability; no valid observations yields unavailable summaries.
+Balanced pairwise checks retain each AB and BA response and its original
+position, mapped preference, validity, and error evidence. Rubric identity and
+version remain part of the persisted pairwise configuration.
+
+Judge requests use provider-neutral generation defaults, following ADR-044.
+The prompt carries the configured evidence policy and supported response
+schema, while server-side validation remains authoritative. Evidence is
+optional when the policy disables its requirement, rather than forbidden.
+
+Optional user-provided relevant chunk IDs are pinned in RAG judge configuration
+as relevance labels with explicit provenance. Precision and recall compare those
+labels with the original persisted retrieved chunk IDs; they do not perform a
+new retrieval. Missing labels or an undefined denominator remains unavailable.
+Configured quality criterion scores remain labelled model assessments, and a
+criterion score never becomes a fabricated count of unsupported claims.
+
+### Consequences and limits
+
+The local Studio process owns execution and restart classification; PostgreSQL
+owns persisted evidence. This does not introduce a multi-host evaluation worker
+protocol or change coordinator lease, approval, or external-effect semantics.
+Provider execution remains explicitly gated, and local deterministic fixtures
+must be deliberately configured and labelled. They verify plumbing and cannot
+establish live-provider quality. Acceptance requires isolated database tests,
+actual browser workflows, and restart evidence before a completion claim.
