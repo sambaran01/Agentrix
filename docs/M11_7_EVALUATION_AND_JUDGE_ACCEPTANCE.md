@@ -1,10 +1,9 @@
 # M11.7 Evaluation and Judge acceptance
 
-**Verdict: functionally accepted locally; Git delivery pending.** The scoped
-M11.7 workflow, physical Studio API restart, full Python and frontend suites,
-and broader offline Playwright checks have passed locally. The authorized push
-and remote verification remain pending. This report does not establish
-live-provider quality or production readiness.
+**Verdict: PASS — M11.7 local deterministic acceptance.** The browser-to-backend
+workflow, persistence, physical API restart, security checks, Python/Rust/frontend
+regressions, and authorized normal Git delivery were verified. Deterministic
+fixtures do not establish live-provider quality or production readiness.
 
 ## Architecture and scope
 
@@ -59,7 +58,7 @@ storage, and UI behavior only.
 | Python, Rust, frontend, Playwright, and dependency checks | Full Python/frontend suites, Rust checks, scoped M11.7 browser flow/restart, and broader eight-test offline Playwright suite passed; dependency audit findings recorded below |
 | Development migration and running local services | Migrations 0022â€“0023 and local PostgreSQL/coordinator/Studio/frontend runtime verified |
 | Acceptance evidence, limitations, and architecture decisions | Verified evidence and limits recorded here and in ADR-049; local functional gate passed |
-| Authorized commit/push and remote verification | Implementation commits `5f3a530`, `a9871c3`, `b228c89`, and `63d2093` exist locally; normal push and remote verification pending |
+| Authorized commit/push and remote verification | Normal push verified at `ee238ddf5cb0f82c727aac90bfa7fb4a62e2ce66`; local and remote HEAD matched. The final documentation follow-up is reverified in the delivery handoff |
 
 ## Database and runtime evidence
 
@@ -175,6 +174,8 @@ development RAG counts remain unchanged after migration 0023.
 - A locked workspace sync including all extras succeeded, and CLI help passed.
 - The focused schema and import suite passed **26 tests** in 3.79 seconds using
   the existing project interpreter. This does not replace the final Python run.
+- A controlled enum-guard mutation caused **4 expected failures**; after exact
+  byte restoration the focused run passed **8 tests, with 14 deselected**.
 - A later focused schema run passed **22 tests**, including recursive enum
   comparison that distinguishes JSON booleans from numbers while preserving
   numeric equality. Ruff lint and formatting checks passed for that schema slice.
@@ -255,9 +256,24 @@ or security blocker. After delegate usage limits prevented further agent turns,
 the coordinating assistant completed the remaining evidence verification,
 documentation, and authorized Git delivery using the available model.
 
+## Git delivery
+
+Validated implementation commits `5f3a530`, `a9871c3`, `b228c89`, and
+`63d2093`, plus acceptance report commit `ee238dd`, were pushed normally to
+`origin/main`. `git ls-remote origin refs/heads/main` matched local HEAD
+`ee238ddf5cb0f82c727aac90bfa7fb4a62e2ce66` after the push. No force push or
+history rewrite was used. The final documentation recording this result is
+committed and its remote HEAD rechecked before the handoff.
+
+Staged backend, frontend, launcher, and report files were scanned for credential
+patterns. No credentials, database dumps, private environment files, or generated
+browser artifacts were staged. The two original untracked
+`.agentrix/studio/campaign-injection/` and `.agentrix/studio/rag-lab/` directories
+were preserved. The tracked worktree was clean at remote verification.
+
 ## Current limitations
 
-Authorized Git push and remote verification are pending.
+Hosted CI results are not claimed by this local acceptance.
 Paid provider calls were not used for this acceptance. Deterministic fixture
 scores do not establish semantic RAG quality, judge correctness, provider
 reliability, or production readiness. The Rust lockfile RSA advisory and npm
