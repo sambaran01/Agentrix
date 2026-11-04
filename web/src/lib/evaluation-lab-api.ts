@@ -67,6 +67,7 @@ export interface EvaluationRubric {
   version: number;
   name: string;
   definition: {
+    description?: string;
     criteria: EvaluationCriterion[];
     pass_threshold: number;
     judge_instructions: string;
@@ -245,10 +246,10 @@ export const evaluationLabApi = {
     return request(`/datasets/${id(datasetId)}`, { method: "DELETE" });
   },
   listRubrics(): Promise<{ items: EvaluationRubric[] }> { return request("/rubrics"); },
-  createRubric(body: { name: string; criteria: EvaluationCriterion[]; pass_threshold: number; judge_instructions: string; require_evidence?: boolean; expected_json_schema?: Record<string, unknown> }): Promise<EvaluationRubric> {
+  createRubric(body: { name: string; description?: string; criteria: EvaluationCriterion[]; pass_threshold: number; judge_instructions: string; require_evidence?: boolean; expected_json_schema?: Record<string, unknown> }): Promise<EvaluationRubric> {
     return request("/rubrics", { method: "POST", body: JSON.stringify(body) });
   },
-  createRubricVersion(rubricId: string, body: { name: string; criteria: EvaluationCriterion[]; pass_threshold: number; judge_instructions: string; require_evidence?: boolean; expected_json_schema?: Record<string, unknown> }): Promise<EvaluationRubric> {
+  createRubricVersion(rubricId: string, body: { name: string; description?: string; criteria: EvaluationCriterion[]; pass_threshold: number; judge_instructions: string; require_evidence?: boolean; expected_json_schema?: Record<string, unknown> }): Promise<EvaluationRubric> {
     return request(`/rubrics/${id(rubricId)}/versions`, { method: "POST", body: JSON.stringify(body) });
   },
   listRubricVersions(rubricId: string): Promise<{ items: Array<{ version: number; name: string; definition: EvaluationRubric["definition"]; created_at: string }> }> {

@@ -31,6 +31,21 @@ describe("evaluation lab API boundary", () => {
     expect(headers.get("Content-Type")).toBe("application/json");
   });
 
+  it("preserves rubric descriptions when creating or versioning a rubric", async () => {
+    sessionMock.mockResolvedValue({ csrf_token: "c".repeat(64), expires_at: "2030-01-01T00:00:00Z" });
+    const saved = (version: number) => new Response(JSON.stringify({
+      rubric_id: "rubric-1", version, name: "Quality", definition: { description: "Checks grounded answers.", criteria: [], pass_threshold: 70, judge_instructions: "Score it.", require_evidence: true }, created_at: "2030-01-01T00:00:00Z",
+    }), { status: 201 });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(saved(1)).mockResolvedValueOnce(saved(2));
+    const body = { name: "Quality", description: "Checks grounded answers.", criteria: [], pass_threshold: 70, judge_instructions: "Score it." };
+
+    await evaluationLabApi.createRubric(body);
+    await evaluationLabApi.createRubricVersion("rubric-1", body);
+
+    expect(JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body))).toMatchObject({ description: body.description });
+    expect(JSON.parse(String((fetchMock.mock.calls[1]?.[1] as RequestInit).body))).toMatchObject({ description: body.description });
+  });
+
   it("fails closed when the operator session or service request fails", async () => {
     sessionMock.mockRejectedValue(new Error("session unavailable"));
     await expect(evaluationLabApi.archiveDataset("dataset")).rejects.toMatchObject({ code: "operator_session_unavailable" });

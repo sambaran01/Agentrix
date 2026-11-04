@@ -122,7 +122,9 @@ test("M11.7 Evaluation Lab persists datasets, runs, rubric judgments, pairwise e
   await page.goto("/llm-lab/judge");
   await expect(page.getByRole("heading", { name: "LLM-as-a-Judge" })).toBeVisible();
   const rubricName = `M11.7 rubric ${suffix}`;
+  const rubricDescription = `Checks grounded answers for ${suffix}.`;
   await page.getByLabel("Rubric name").fill(rubricName);
+  await page.getByLabel("Rubric description").fill(rubricDescription);
   const criterionIds = page.getByLabel("Criterion ID");
   await criterionIds.nth(0).fill("context_relevance");
   await page.getByLabel("Name", { exact: true }).nth(0).fill("Context relevance");
@@ -136,18 +138,24 @@ test("M11.7 Evaluation Lab persists datasets, runs, rubric judgments, pairwise e
   await page.getByRole("button", { name: "Save rubric version" }).click();
   const rubricResponse = await rubricResponsePromise;
   expect(rubricResponse.ok(), `rubric create returned ${rubricResponse.status()}`).toBeTruthy();
-  const rubric = await rubricResponse.json() as { rubric_id: string; version: number };
+  const rubric = await rubricResponse.json() as { rubric_id: string; version: number; definition: { description?: string } };
   expect(rubric.version).toBe(1);
+  expect(rubric.definition.description).toBe(rubricDescription);
   await expect(page.getByLabel("Active rubric")).toHaveValue(`${rubric.rubric_id}:1`);
+  await page.getByLabel("Rubric description").fill("");
+  await page.getByLabel("Active rubric").selectOption(`${rubric.rubric_id}:1`);
+  await expect(page.getByLabel("Rubric description")).toHaveValue(rubricDescription);
+  await expect(page.locator(".judge-lab-rubric").filter({ hasText: rubricDescription })).toBeVisible();
   await page.getByLabel("Pass threshold (0–100)").fill("75");
   await page.getByLabel("Require judge evidence for each score").uncheck();
   const rubricVersionResponsePromise = page.waitForResponse((response) => response.url().endsWith(`/api/v1/evaluation-lab/rubrics/${rubric.rubric_id}/versions`) && response.request().method() === "POST");
   await page.getByRole("button", { name: "Save rubric version" }).click();
   const rubricVersionResponse = await rubricVersionResponsePromise;
   expect(rubricVersionResponse.ok(), `rubric version returned ${rubricVersionResponse.status()}`).toBeTruthy();
-  const revisedRubric = await rubricVersionResponse.json() as { version: number; definition: { require_evidence: boolean } };
+  const revisedRubric = await rubricVersionResponse.json() as { version: number; definition: { require_evidence: boolean; description?: string } };
   expect(revisedRubric.version).toBe(2);
   expect(revisedRubric.definition.require_evidence).toBe(false);
+  expect(revisedRubric.definition.description).toBe(rubricDescription);
   await expect(page.getByLabel("Active rubric")).toHaveValue(`${rubric.rubric_id}:2`);
 
   const judgeOptions = await page.getByLabel("Judge provider and model").first().locator("option").evaluateAll((options) => options
