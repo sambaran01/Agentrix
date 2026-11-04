@@ -54,11 +54,11 @@ describe("LLM engineering hub", () => {
     expect(await screen.findByRole("heading", { name: "LLM Engineering" })).toBeInTheDocument();
     const expectedRoutes: Array<[string, string]> = [
       ["Agent execution", "/workflows/new"],
-      ["Model Evaluation Lab", "/evaluations?mode=rag"],
-      ["LLM-as-a-Judge", "/evaluations?mode=groundedness"],
+      ["Model Evaluation Lab", "/llm-lab/evaluation"],
+      ["LLM-as-a-Judge", "/llm-lab/judge"],
       ["RAG Testing Lab", "/llm-lab/rag"],
       ["Prompt Injection & Guardrail Testing", "/llm-lab/prompt-injection"],
-      ["Cross-Provider Model Comparison", "/evaluations?mode=comparison"],
+      ["Cross-Provider Model Comparison", "/llm-lab/evaluation#comparison"],
       ["Failure & Recovery Testing Matrix", "/llm-lab/failure-recovery"],
     ];
     for (const [label, href] of expectedRoutes) {
@@ -68,7 +68,8 @@ describe("LLM engineering hub", () => {
     expect(screen.getByText("Available", { selector: ".llm-lab-status" })).toBeInTheDocument();
     expect(screen.getAllByText("Requires server opt-in")).toHaveLength(3);
     expect(screen.getByText("Configured providers required")).toBeInTheDocument();
-    expect(screen.getAllByText("Partial")).toHaveLength(2);
+    expect(screen.getByText("Available locally")).toBeInTheDocument();
+    expect(screen.getAllByText("Partial")).toHaveLength(1);
     expect(screen.getByText("Inspect persisted ambiguous provider attempts and per-workflow recovery evidence. Aggregate scenario outcomes are unavailable.")).toBeInTheDocument();
     expect(await screen.findByText("Disabled")).toBeInTheDocument();
     expect(studioApi.listProviders).toHaveBeenCalledTimes(1);

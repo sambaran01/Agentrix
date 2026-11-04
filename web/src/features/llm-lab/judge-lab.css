@@ -1,0 +1,3 @@
+.judge-lab-panel,.judge-lab-list,.judge-lab-form,.judge-lab-criteria,.judge-lab-result{min-width:0}
+.judge-lab-page input:not([type=checkbox]):not([type=file]),.judge-lab-page select,.judge-lab-page textarea{width:100%;min-width:0;box-sizing:border-box}
+.judge-lab-rubric strong,.judge-lab-rubric span,.judge-lab-rubric small{overflow-wrap:anywhere}

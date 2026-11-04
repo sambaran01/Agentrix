@@ -1,0 +1,24 @@
+.evaluation-lab-compare{display:grid;gap:10px;padding:13px;border-top:1px solid var(--border)}
+.evaluation-lab-compare h3{margin:0;color:var(--ink);font-size:12px}
+.evaluation-lab-compare form{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}
+.evaluation-lab-compare label{display:grid;gap:5px;min-width:200px;color:var(--muted);font-size:10px}
+.evaluation-lab-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.evaluation-lab-metrics article{display:grid;gap:5px;padding:10px;border:1px solid var(--border);border-radius:7px}
+.evaluation-lab-metrics strong{color:var(--ink);font-size:11px}
+.evaluation-lab-metrics span,.evaluation-lab-metrics p{color:var(--muted);font-size:10px}
+.evaluation-lab-metrics p{grid-column:1/-1;margin:0}
+.evaluation-lab-output-cases{grid-column:1/-1;display:grid;gap:8px}
+.evaluation-lab-output-cases>article{display:grid;gap:7px;padding:10px;border:1px solid var(--border);border-radius:7px}
+.evaluation-lab-output-cases>article>div{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.evaluation-lab-output-cases section{display:grid;gap:5px;min-width:0}
+.evaluation-lab-output-cases section span{color:var(--muted);font:10px var(--mono)}
+.evaluation-lab-output-cases pre{max-height:220px;overflow:auto;margin:0;padding:8px;border-radius:5px;background:var(--surface);color:var(--ink);font:10px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.evaluation-lab-score-comparisons{grid-column:1/-1;display:grid;gap:8px}
+.evaluation-lab-score-comparisons>article{display:grid;gap:8px;padding:10px;border:1px solid var(--border);border-radius:7px}
+.evaluation-lab-score-comparisons h4,.evaluation-lab-score-comparisons p{margin:0;color:var(--muted);font-size:10px}
+.evaluation-lab-score-comparisons h4{color:var(--ink);font-size:11px}
+.evaluation-lab-score-models,.evaluation-lab-score-cases{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.evaluation-lab-score-models p,.evaluation-lab-score-cases p{display:grid;gap:3px;padding:7px;border:1px solid var(--border);border-radius:5px}
+@media(max-width:600px){.evaluation-lab-metrics{grid-template-columns:1fr}}
+@media(max-width:600px){.evaluation-lab-output-cases>article>div{grid-template-columns:1fr}}
+@media(max-width:600px){.evaluation-lab-score-models,.evaluation-lab-score-cases{grid-template-columns:1fr}}

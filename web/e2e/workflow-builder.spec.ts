@@ -1,6 +1,19 @@
 import { expect, test } from "@playwright/test";
 
+const operatorCredential = process.env.AGENTRIX_TEST_OPERATOR_CREDENTIAL;
+
+async function unlockWorkflowCreation(page: import("@playwright/test").Page) {
+  test.skip(!operatorCredential, "Requires the isolated local operator credential to create workflows.");
+  await page.goto("/providers");
+  await page.getByRole("button", { name: "Unlock provider management" }).click();
+  const unlock = page.getByRole("dialog", { name: "Unlock provider management" });
+  await unlock.getByLabel("Local operator credential").fill(operatorCredential!);
+  await unlock.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(unlock).toBeHidden();
+}
+
 test("visual workflow canvas edits, saves, validates, and submits a real coordinator DAG", async ({ page }) => {
+  await unlockWorkflowCreation(page);
   const pageErrors: string[] = [];
   const failedApiResponses: string[] = [];
   let submittedBody: Record<string, unknown> | null = null;
@@ -18,7 +31,7 @@ test("visual workflow canvas edits, saves, validates, and submits a real coordin
   expect(handlerResponse.ok()).toBeTruthy();
   const handlers = (await handlerResponse.json() as { items: string[] }).items;
   expect(handlers.length).toBeGreaterThan(0);
-  const handler = handlers.find((id) => id === "python.agent.echo") ?? handlers.find((id) => id === "json.identity") ?? handlers[0]!;
+  const handler = handlers.find((id) => id === "python.agent.echo") ?? handlers.find((id) => id === "python.agentrix.workflow_output") ?? handlers.find((id) => id === "json.identity") ?? handlers[0]!;
   const libraryItem = page.locator(".workflow-handler").filter({ has: page.locator("code", { hasText: handler }) });
   const canvas = page.getByRole("application", { name: "Workflow canvas", exact: true });
   await expect(canvas).toBeVisible();
@@ -77,7 +90,7 @@ test("visual workflow canvas edits, saves, validates, and submits a real coordin
   expect(response.ok()).toBeTruthy();
   const submittedWorkflow = await response.json() as { id?: string };
   expect(submittedWorkflow.id).toMatch(/^[0-9a-f-]{36}$/i);
-  console.info(`Coordinator DAG execution ID: ${submittedWorkflow.id}`);
+  console.info(`Coordinator DAG execution ID: ${submittedWorkflow.id}; handlers=${handlers[0]},${handler}`);
   const requestBody = submittedBody as { steps: Array<Record<string, unknown>> } | null;
   expect(requestBody?.steps).toHaveLength(2);
   expect(requestBody?.steps[1]?.depends_on).toHaveLength(1);

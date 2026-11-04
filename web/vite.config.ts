@@ -72,6 +72,15 @@ const proxy: Record<string, ProxyOptions> = {
       });
     },
   },
+  "/api/v1/evaluation-lab": {
+    target: studioTarget(),
+    changeOrigin: false,
+    configure: (proxyServer) => {
+      proxyServer.on("proxyReq", (proxyRequest) => {
+        proxyRequest.removeHeader("authorization");
+      });
+    },
+  },
   "/api": {
     target: coordinatorTarget(),
     changeOrigin: false,

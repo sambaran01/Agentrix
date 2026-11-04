@@ -1,5 +1,17 @@
 import { expect, test } from "@playwright/test";
 
+const operatorCredential = process.env.AGENTRIX_TEST_OPERATOR_CREDENTIAL;
+
+async function unlockWorkflowCreation(page: import("@playwright/test").Page) {
+  test.skip(!operatorCredential, "Requires the isolated local operator credential to create workflows.");
+  await page.goto("/providers");
+  await page.getByRole("button", { name: "Unlock provider management" }).click();
+  const unlock = page.getByRole("dialog", { name: "Unlock provider management" });
+  await unlock.getByLabel("Local operator credential").fill(operatorCredential!);
+  await unlock.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(unlock).toBeHidden();
+}
+
 test("implemented Studio pages load against the local coordinator", async ({ page }) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -27,6 +39,7 @@ test("implemented Studio pages load against the local coordinator", async ({ pag
 });
 
 test("creates, executes, persists, and opens trace for a dependent Rust/Python workflow", async ({ page }) => {
+  await unlockWorkflowCreation(page);
   const failedResponses: string[] = [];
   page.on("response", (response) => {
     if (response.url().includes("/v1/") && response.status() >= 400) {
@@ -41,14 +54,18 @@ test("creates, executes, persists, and opens trace for a dependent Rust/Python w
 
   const name = `playwright-e2e-${Date.now()}`;
   await page.getByLabel("Workflow name").fill(name);
-  await expect(page.getByRole("heading", { name: "Workflow canvas" })).toBeVisible();
-  await page.getByRole("button", { name: "Add", exact: true }).nth(0).click();
+  await expect(page.getByRole("application", { name: "Workflow canvas", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Add step", exact: true }).click();
   await page.getByLabel("Step 1 name").fill("Identity step");
+  await page.getByLabel("Step 1 handler").selectOption("json.identity");
   await page.getByLabel("Step 1 input JSON").fill('{"value":"from-rust"}');
-  await page.getByRole("button", { name: "Add", exact: true }).nth(2).click();
+  await page.getByRole("button", { name: "Add step", exact: true }).click();
   await page.getByLabel("Step 2 name").fill("Echo step");
+  const pythonHandler = page.getByLabel("Step 2 handler");
+  await expect(pythonHandler.locator('option[value="python.agentrix.workflow_output"]')).toHaveCount(1);
+  await pythonHandler.selectOption("python.agentrix.workflow_output");
   await page.getByLabel("Step 2 input JSON").fill('{"value":"from-python"}');
-  await page.getByLabel("Step 2 depends on Step 1").check();
+  await expect(page.getByLabel("Step 2 depends on Step 1")).toBeChecked();
   await page.getByRole("button", { name: "Validate" }).click();
   await expect(page.getByRole("alert")).toHaveCount(0);
 
@@ -56,6 +73,9 @@ test("creates, executes, persists, and opens trace for a dependent Rust/Python w
   await page.getByRole("button", { name: "Create workflow" }).click();
   const createResponse = await created;
   expect(createResponse.ok()).toBeTruthy();
+  const submittedWorkflow = await createResponse.json() as { id?: string };
+  expect(submittedWorkflow.id).toMatch(/^[0-9a-f-]{36}$/i);
+  console.info(`Local-stack workflow ID: ${submittedWorkflow.id}; handlers=json.identity,python.agentrix.workflow_output`);
   await expect(page.getByText("COMPLETED", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(name, { exact: true }).first()).toBeVisible();
 
@@ -104,12 +124,20 @@ test("records a deterministic supplied-evidence RAG evaluation through Studio AP
 });
 
 test("worker refresh and invalid approval credentials remain bounded and explicit", async ({ page }) => {
+  const workersResponsePromise = page.waitForResponse((response) => response.url().includes("/v1/console/workers") && response.request().method() === "GET");
   await page.goto("/workers");
-  await expect(page.getByRole("table", { name: "Registered workers and lease evidence" })).toBeVisible();
-  await expect(page.getByRole("row")).toHaveCount(4);
+  const workersTable = page.getByRole("table", { name: "Registered workers and lease evidence" });
+  await expect(workersTable).toBeVisible();
+  const initialWorkers = await workersResponsePromise;
+  expect(initialWorkers.ok()).toBeTruthy();
+  const initialWorkerItems = (await initialWorkers.json() as { items: unknown[] }).items;
+  await expect(workersTable.getByRole("row")).toHaveCount(initialWorkerItems.length + 1);
   const workersRefresh = page.waitForResponse((response) => response.url().includes("/v1/console/workers"));
   await page.getByRole("button", { name: "Refresh" }).click();
-  expect((await workersRefresh).ok()).toBeTruthy();
+  const refreshedWorkers = await workersRefresh;
+  expect(refreshedWorkers.ok()).toBeTruthy();
+  const refreshedWorkerItems = (await refreshedWorkers.json() as { items: unknown[] }).items;
+  await expect(workersTable.getByRole("row")).toHaveCount(refreshedWorkerItems.length + 1);
 
   await page.goto("/approvals");
   await page.getByLabel("Local operator credential").fill("invalid-browser-credential");

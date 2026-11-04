@@ -1,0 +1,10 @@
+.evaluation-lab-sidebar,.evaluation-lab-editor,.evaluation-lab-run-form,.evaluation-lab-job-list,.evaluation-lab-job,.evaluation-lab-compare,.evaluation-lab-job header>div{min-width:0}
+.evaluation-lab-page input:not([type=checkbox]):not([type=file]),.evaluation-lab-page textarea,.evaluation-lab-page select{width:100%;min-width:0;box-sizing:border-box}
+.evaluation-lab-dataset strong,.evaluation-lab-dataset span,.evaluation-lab-job-case-list,.evaluation-lab-job>p,.evaluation-lab-case-list summary span{min-width:0;overflow-wrap:anywhere}
+.evaluation-lab-page,.evaluation-lab-panel{min-width:0;max-width:100%}
+.evaluation-lab-grid{display:grid;grid-template-columns:minmax(180px,230px) minmax(0,1fr);gap:12px}
+.evaluation-lab-grid>*{min-width:0;max-width:100%}
+.evaluation-lab-dataset{width:100%;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
+.evaluation-lab-run-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+@media(max-width:850px){.evaluation-lab-grid{grid-template-columns:minmax(0,1fr)}.evaluation-lab-run-form{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.evaluation-lab-run-form{grid-template-columns:minmax(0,1fr)}}

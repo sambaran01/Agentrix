@@ -19,18 +19,18 @@ const WORKFLOWS = [
   },
   {
     title: "Model Evaluation Lab",
-    description: "Run deterministic supplied-evidence checks and review bounded evaluation artifacts.",
-    status: "Partial",
-    kind: "partial",
-    destination: "/evaluations?mode=rag",
+    description: "Run configured models against immutable dataset versions and review persisted per-case outputs.",
+    status: "Available locally",
+    kind: "available",
+    destination: "/llm-lab/evaluation",
     icon: Braces,
   },
   {
     title: "LLM-as-a-Judge",
-    description: "Request an explicitly acknowledged provider judgment; this sends query, answer, and evidence to the selected model.",
+    description: "Version weighted rubrics, inspect repeated judgments, reverse pairwise answer order, and judge saved RAG evidence.",
     status: "Requires server opt-in",
     kind: "gated",
-    destination: "/evaluations?mode=groundedness",
+    destination: "/llm-lab/judge",
     icon: CircleGauge,
   },
   {
@@ -51,10 +51,10 @@ const WORKFLOWS = [
   },
   {
     title: "Cross-Provider Model Comparison",
-    description: "Compare registered models; runs require configured targets and explicit server live-call opt-in.",
+    description: "Compare persisted outputs from the same dataset version; cost remains unavailable without verified price evidence.",
     status: "Requires server opt-in",
     kind: "gated",
-    destination: "/evaluations?mode=comparison",
+    destination: "/llm-lab/evaluation#comparison",
     icon: GitCompareArrows,
   },
   {

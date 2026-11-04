@@ -1,0 +1,11 @@
+.judge-lab-history-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px;border-top:1px solid var(--border)}
+.judge-lab-history-grid section{display:grid;align-content:start;gap:7px}
+.judge-lab-history-grid h3{margin:0 0 2px;color:var(--ink);font-size:11px}
+.judge-lab-history-item{display:grid;gap:4px;padding:8px;text-align:left;border:1px solid var(--border);border-radius:6px;background:var(--surface-raised);cursor:pointer}
+.judge-lab-history-item strong{color:var(--ink);font:10px var(--mono)}
+.judge-lab-history-item span{color:var(--muted);font-size:10px;overflow-wrap:anywhere}
+.judge-lab-metric-row{display:grid;gap:8px;padding:9px;border:1px solid var(--border);border-radius:6px}
+.judge-lab-metric-row summary{color:var(--ink);font-size:10px;cursor:pointer}
+.judge-lab-metric-row p{line-height:1.6}
+.judge-lab-metric-row pre{max-height:240px}
+@media(max-width:700px){.judge-lab-history-grid{grid-template-columns:1fr}}
