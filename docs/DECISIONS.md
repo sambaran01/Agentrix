@@ -1658,3 +1658,20 @@ Provider execution remains explicitly gated, and local deterministic fixtures
 must be deliberately configured and labelled. They verify plumbing and cannot
 establish live-provider quality. Acceptance requires isolated database tests,
 actual browser workflows, and restart evidence before a completion claim.
+
+## M11.8 — Scoped security campaign boundaries
+
+The initial Security Lab persists owner-scoped immutable cases, policies and
+campaign attempts in PostgreSQL. Its Studio campaign target is the existing
+persistent RAG path; policy checks run before retrieval, before model use of
+retrieved context, and before an answer is returned. Existing M7 tool-loop
+checks are optional hooks, not a Studio tool executor. The coordinator's pure
+remote-handler contract cannot safely stand in for a durable authorized tool
+effect, so that target remains unavailable pending a real approval and effect
+protocol. Unknown external outcomes are retained without automatic retry.
+
+Literal indicators and fixed redaction patterns provide reproducible local
+checks, not comprehensive injection detection or PII protection. Unrecognized
+sensitive values can remain in stored text. Controlled fixtures and narrowly
+stated evidence are required; see M11_8_LLM_SECURITY_ACCEPTANCE.md for the
+partial acceptance and outstanding work.

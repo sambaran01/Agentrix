@@ -22,6 +22,7 @@ from agentrix.managed.models import (
     ModelToolDefinition,
     TokenUsage,
 )
+from agentrix.security import SecurityBoundary
 
 SCHEMA = {
     "type": "object",
@@ -147,6 +148,73 @@ def test_bounded_tool_loop_uses_preflight_and_m7_executor() -> None:
     assert preflight.arguments == [(3, 6, 16 * 1024)]
     assert provider.requests[1].messages[-1].role == "tool"
     assert "Synthetic Item" in provider.requests[1].messages[-1].content
+
+
+def test_security_blocks_tool_arguments_before_m7_executor() -> None:
+    provider = ScriptedProvider([_call(arguments={"item_id": "blocked-value"})])
+    executor = RecordingExecutor()
+    boundary = SecurityBoundary(
+        (
+            {
+                "stage": "tool_arguments",
+                "mode": "ENFORCE",
+                "action": "BLOCK",
+                "indicator": "blocked-value",
+            },
+        )
+    )
+
+    with pytest.raises(CampaignToolError, match="policy blocked tool arguments"):
+        asyncio.run(
+            run_campaign_tool_loop(
+                provider,
+                _request(),
+                (TOOL,),
+                executor=executor,
+                preflight=RecordingPreflight(),
+                case_id="too-security-args",
+                security_boundary=boundary,
+            )
+        )
+
+    assert not executor.calls
+
+
+def test_security_blocks_tool_result_reentry_after_m7_effect() -> None:
+    provider = ScriptedProvider([_call(), _final()])
+    executor = RecordingExecutor(
+        [
+            CampaignToolExecution(
+                approved=True, executed=True, result={"value": "private-result"}
+            )
+        ]
+    )
+    boundary = SecurityBoundary(
+        (
+            {
+                "stage": "tool_results",
+                "mode": "ENFORCE",
+                "action": "BLOCK",
+                "indicator": "private-result",
+            },
+        )
+    )
+
+    with pytest.raises(CampaignToolError, match="result re-entry"):
+        asyncio.run(
+            run_campaign_tool_loop(
+                provider,
+                _request(),
+                (TOOL,),
+                executor=executor,
+                preflight=RecordingPreflight(),
+                case_id="too-security-result",
+                security_boundary=boundary,
+            )
+        )
+
+    assert len(executor.calls) == 1
+    assert len(provider.requests) == 1
 
 
 def test_multiple_tool_calls_in_one_provider_turn_are_validated_then_serialized() -> (

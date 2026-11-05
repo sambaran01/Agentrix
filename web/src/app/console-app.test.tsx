@@ -39,6 +39,7 @@ describe("console route registry", () => {
       "/llm-lab/judge",
       "/llm-lab/rag",
       "/llm-lab/prompt-injection",
+      "/llm-lab/security",
       "/llm-lab/failure-recovery",
       "/providers",
       "/replays/compare",

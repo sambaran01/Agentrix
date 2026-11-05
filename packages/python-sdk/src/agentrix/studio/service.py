@@ -192,6 +192,8 @@ from agentrix.studio.providers import (
     default_provider_bindings,
 )
 from agentrix.studio.rag_lab import run_rag_lab
+from agentrix.studio.security_lab import SecurityLabError, recover_campaigns
+from agentrix.studio.security_routes import security_router
 from agentrix.studio.settings import StudioSettings
 from agentrix.studio.storage import (
     StudioArtifactReadError,
@@ -581,6 +583,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     )
     app.state.studio = runtime
     app.include_router(evaluation_router(runtime, active_settings.rag_database_url))
+    app.include_router(security_router(runtime, active_settings.rag_database_url))
 
     rag_database_url = active_settings.rag_database_url
     rag_coordinator_url = active_settings.rag_coordinator_url
@@ -588,6 +591,7 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
     rag_recovery_lock = asyncio.Lock()
     recovered_eval_owners: set[UUID] = set()
     eval_recovery_lock = asyncio.Lock()
+    security_recovery_lock = asyncio.Lock()
 
     app.add_middleware(
         TrustedHostMiddleware,
@@ -612,6 +616,8 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
             or request.url.path.startswith("/api/v1/rag/")
             or request.url.path == "/api/v1/evaluation-lab"
             or request.url.path.startswith("/api/v1/evaluation-lab/")
+            or request.url.path == "/api/v1/security-lab"
+            or request.url.path.startswith("/api/v1/security-lab/")
         ):
             if rag_coordinator_url is None:
                 return JSONResponse(
@@ -649,6 +655,24 @@ def create_app(settings: StudioSettings | None = None) -> FastAPI:
                     },
                 )
             request.state.rag_owner_id = owner
+            if rag_database_url is not None and request.url.path.startswith(
+                "/api/v1/security-lab"
+            ):
+                async with security_recovery_lock:
+                    try:
+                        await asyncio.to_thread(
+                            recover_campaigns, rag_database_url, owner
+                        )
+                    except SecurityLabError:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": {
+                                    "code": "SECURITY_LAB_RECOVERY_UNAVAILABLE",
+                                    "message": "Recovery unavailable.",
+                                }
+                            },
+                        )
             if (
                 rag_database_url is not None
                 and request.url.path.startswith("/api/v1/evaluation-lab")

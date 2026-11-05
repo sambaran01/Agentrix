@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { ArrowUpRight, Braces, CircleGauge, FlaskConical, GitCompareArrows, History, SearchCheck, Server, Settings2, Workflow } from "lucide-react";
+import { ArrowUpRight, Braces, CircleGauge, FlaskConical, GitCompareArrows, History, SearchCheck, Server, Settings2, ShieldCheck, Workflow } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { EmptyState, ErrorState, LoadingState } from "@/components/shared-states";
@@ -48,6 +48,14 @@ const WORKFLOWS = [
     kind: "gated",
     destination: "/llm-lab/prompt-injection",
     icon: FlaskConical,
+  },
+  {
+    title: "Security Lab",
+    description: "Persist versioned attack datasets and guardrail policies, run bounded campaigns against registered RAG targets, and inspect redacted findings and comparable history.",
+    status: "Local authenticated API",
+    kind: "available",
+    destination: "/llm-lab/security",
+    icon: ShieldCheck,
   },
   {
     title: "Cross-Provider Model Comparison",
@@ -130,7 +138,7 @@ export function LlmLabPage() {
             <h2 id="llm-lab-workflows-heading">Engineering workflows</h2>
             <p>Each link opens the current workflow surface and its supported evidence.</p>
           </div>
-          <span className="llm-lab-count">07 use cases</span>
+          <span className="llm-lab-count">08 use cases</span>
         </div>
         <div className="llm-lab-grid">
           {WORKFLOWS.map(({ title, description, status, kind, destination, icon: Icon }) => (

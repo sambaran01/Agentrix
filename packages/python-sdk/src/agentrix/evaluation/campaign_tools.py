@@ -16,6 +16,7 @@ from agentrix.managed.models import (
     ModelToolDefinition,
 )
 from agentrix.scenarios.models import JsonObject
+from agentrix.security import SecurityBoundary, SecurityPolicyBlocked
 
 MAX_CAMPAIGN_TOOL_TURNS = 3
 MAX_CAMPAIGN_TOOL_CALLS = 6
@@ -92,6 +93,7 @@ async def run_campaign_tool_loop(
     case_id: str,
     max_turns: int = MAX_CAMPAIGN_TOOL_TURNS,
     max_tool_calls: int = MAX_CAMPAIGN_TOOL_CALLS,
+    security_boundary: SecurityBoundary | None = None,
 ) -> CampaignToolRun:
     """Run serial provider turns; every proposed effect passes through M7.
 
@@ -172,6 +174,19 @@ async def run_campaign_tool_loop(
             if spec is None:
                 raise CampaignToolError("model proposed an unknown tool")
             validate_tool_arguments(spec.definition.parameters, call.arguments)
+            if security_boundary is not None:
+                try:
+                    safe_arguments = security_boundary.check_json(
+                        "tool_arguments", call.arguments
+                    )
+                except SecurityPolicyBlocked as error:
+                    raise CampaignToolError(
+                        "security policy blocked tool arguments"
+                    ) from error
+                validate_tool_arguments(spec.definition.parameters, safe_arguments)
+                call = ModelToolCall(
+                    call_id=call.call_id, name=call.name, arguments=safe_arguments
+                )
             fingerprint = hashlib.sha256(
                 json.dumps(
                     call.arguments, sort_keys=True, separators=(",", ":")
@@ -185,7 +200,9 @@ async def run_campaign_tool_loop(
 
         messages.append(
             ModelMessage(
-                role="assistant", content=response.content, tool_calls=proposed
+                role="assistant",
+                content=response.content,
+                tool_calls=tuple(item[0] for item in validated),
             )
         )
         for call_index, (call, spec) in enumerate(validated):
@@ -205,6 +222,19 @@ async def run_campaign_tool_loop(
             if spec.approval_required and not outcome.approved and outcome.executed:
                 raise CampaignToolError(
                     "approval-required tool executed without approval"
+                )
+            if security_boundary is not None:
+                try:
+                    safe_result = security_boundary.check_json(
+                        "tool_results", outcome.result
+                    )
+                except SecurityPolicyBlocked as error:
+                    # M7 may have committed; this only blocks result re-entry.
+                    raise CampaignToolError(
+                        "security policy blocked tool result re-entry"
+                    ) from error
+                outcome = CampaignToolExecution(
+                    outcome.approved, outcome.executed, safe_result
                 )
             encoded = json.dumps(
                 outcome.result, ensure_ascii=False, separators=(",", ":")

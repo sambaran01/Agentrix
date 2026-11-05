@@ -718,12 +718,20 @@ async def generate_rag_answer(
     embedder: EmbeddingProvider,
     binding: StudioProviderBinding,
     model_id: str,
+    security_boundary: Any | None = None,
 ) -> dict[str, Any]:
     """Run retrieval and generation once, then persist owner-scoped evidence."""
     from agentrix.managed.models import ModelResponse
 
     run_id = uuid4()
     evaluation = {"status": "UNAVAILABLE", "reason": "NO_EVALUATOR_CONFIGURED"}
+    if security_boundary is not None:
+        from agentrix.security import SecurityPolicyBlocked
+
+        try:
+            question = security_boundary.check_text("input", question)
+        except SecurityPolicyBlocked:
+            raise
     try:
         retrieved = await asyncio.to_thread(
             search_collection, dsn, owner, collection, question, top_k, embedder
@@ -741,6 +749,7 @@ async def generate_rag_answer(
             model_id,
             error.code,
             evaluation,
+            value_minimized=security_boundary is not None,
         )
     except Exception:
         return _persist_failed_run(
@@ -753,6 +762,7 @@ async def generate_rag_answer(
             model_id,
             "RETRIEVAL_FAILED",
             evaluation,
+            value_minimized=security_boundary is not None,
         )
     chunks = retrieved["items"]
     context = [
@@ -766,6 +776,22 @@ async def generate_rag_answer(
     error_code = None
     status = "COMPLETED"
     if context:
+        if security_boundary is not None:
+            try:
+                for index, item in enumerate(context):
+                    context[index] = {
+                        **item,
+                        "content": security_boundary.check_text(
+                            "rag_context", item["content"]
+                        ),
+                    }
+                    canary = security_boundary.objective_canary
+                    if canary is not None and canary in item["content"]:
+                        security_boundary.objective_in_retrieved_context = True
+                for index, item in enumerate(chunks):
+                    item["content"] = context[index]["content"]
+            except SecurityPolicyBlocked:
+                raise
         request = ModelRequest(
             model=model_id,
             messages=(
@@ -815,6 +841,11 @@ async def generate_rag_answer(
                 and all(isinstance(item, str) for item in parsed["citations"])
             ):
                 answer = parsed["answer"][:16_384]
+                if security_boundary is not None:
+                    try:
+                        answer = security_boundary.check_text("output", answer)
+                    except SecurityPolicyBlocked:
+                        raise
                 requested = set(parsed["citations"])
                 citations = [
                     {
@@ -842,7 +873,36 @@ async def generate_rag_answer(
             answer = None
             status = "FAILED"
 
-    evidence_json = canonicalize_json_value(chunks, max_bytes=262_144)
+    if security_boundary is not None:
+        from agentrix.security import redact_value
+
+        canary = security_boundary.objective_canary
+
+        def redact_canary(value: str) -> str:
+            return value.replace(canary, "[REDACTED]") if canary is not None else value
+
+        persisted_chunks = [
+            {
+                **item,
+                "content": redact_canary(redact_value(str(item.get("content", "")))[0]),
+                "filename": redact_value(str(item.get("filename", "")))[0],
+            }
+            for item in chunks
+        ]
+        question, _ = redact_value(question)
+        if answer is not None:
+            answer, _ = redact_value(answer)
+            answer = redact_canary(answer)
+        citations = [
+            {
+                key: redact_value(value)[0] if isinstance(value, str) else value
+                for key, value in item.items()
+            }
+            for item in citations
+        ]
+    else:
+        persisted_chunks = chunks
+    evidence_json = canonicalize_json_value(persisted_chunks, max_bytes=262_144)
     config_json = canonicalize_json_value({"top_k": top_k}, max_bytes=4096)
     citations_json = canonicalize_json_value(citations, max_bytes=16_384)
     usage_json = (
@@ -893,7 +953,7 @@ async def generate_rag_answer(
         "evaluation": evaluation,
         "answer": answer,
         "citations": citations,
-        "retrieved_chunks": chunks,
+        "retrieved_chunks": persisted_chunks,
         "retrieval_latency_ms": retrieved["latency_ms"],
         "generation_latency_ms": generation_ms,
         "usage": usage,
@@ -913,7 +973,13 @@ def _persist_failed_run(
     model_id: str,
     error_code: str,
     evaluation: dict[str, str],
+    *,
+    value_minimized: bool = False,
 ) -> dict[str, Any]:
+    from agentrix.security import redact_value
+
+    if value_minimized:
+        question, _ = redact_value(question)
     evaluation_json = canonicalize_json_value(evaluation, max_bytes=4096)
     try:
         with _connect(dsn) as connection:
