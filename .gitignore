@@ -158,6 +158,8 @@ activemq-data/
 .agentrix/*.sqlite
 .agentrix/*.sqlite3
 .agentrix/studio/evaluations/
+.agentrix/studio/campaign-injection/
+.agentrix/studio/rag-lab/
 env/
 venv/
 ENV/
