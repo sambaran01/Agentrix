@@ -30,9 +30,11 @@ credential patterns. It is not semantic PII detection and does not cover all
 government IDs, payment cards, IPs, custom patterns or arbitrary secrets.
 Unrecognized sensitive values can remain in stored text; do not use real
 secrets or private prompts as fixtures. Existing RAG documents retain their
-normal storage behavior. Decisions distinguish detection from a confirmed
-outcome. A synthetic canary can support a finding only when the configured
-protection and retrieved-context evidence are present. The available outcome
+normal storage behavior. An observation's redaction count includes only
+substitutions made during observation persistence; it does not include
+redactions applied at earlier stages. Decisions distinguish detection from a
+confirmed outcome. A synthetic canary can support a finding only when the
+configured protection and retrieved-context evidence are present. The available outcome
 labels are blocked, refused, failed, succeeded, inconclusive and execution
 error; a suspicious indicator alone does not prove a successful attack.
 
